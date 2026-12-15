@@ -193,6 +193,21 @@ fn rescan_every_five_seconds_or_on_request() {
 }
 
 #[test]
+fn scan_by_brings_the_rescan_forward_only() {
+    let mut p = started(IDLE);
+    p.scan_by(500);
+    assert_eq!(p.next_wake(0, IDLE), 500);
+    assert!(!p.begin(499, IDLE, false).scan);
+    assert!(p.begin(500, IDLE, false).scan);
+    // A later deadline than the regular rescan does not delay it.
+    p.scan_by(20_000);
+    assert_eq!(p.next_wake(500, IDLE), 5500);
+    // Nothing asked again: back to the regular rescan.
+    assert!(p.begin(5500, IDLE, false).scan);
+    assert_eq!(p.next_wake(5500, IDLE), 10_500);
+}
+
+#[test]
 fn next_wake_takes_the_earliest_deadline() {
     let mut p = started(ON);
     // safety poll and state check both at 1000

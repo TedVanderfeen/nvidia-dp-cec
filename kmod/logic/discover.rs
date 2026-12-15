@@ -2,8 +2,25 @@
 
 //! Adapter bookkeeping of the in-kernel RM backend's display scan: the
 //! adapter name and physical address the helper derives (`src/service.c`
-//! `add_adapter()`, `rescan()`), and when an adapter whose display went away
+//! `add_adapter()`, `rescan()`), when an adapter is registered relative to its
+//! DRM connector ([`Slot::seen`]), and when an adapter whose display went away
 //! is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`).
+//!
+//! # Connector info
+//!
+//! The CEC framework fixes an adapter's name and capabilities (with or without
+//! `CEC_CAP_CONNECTOR_INFO`) when it is allocated; `cec_s_conn_info()` can only
+//! fill in the connector of an adapter allocated with that capability, and the
+//! name would stay wrong. So the connector has to be known at registration.
+//! The RM reports a replugged display about 0.6 s before nvidia-drm has read
+//! its EDID, and at boot the DRM card may still be probing its connectors.
+//! Hence:
+//! - a new display's adapter waits up to [`CONNECTOR_WAIT_MS`] for a DRM
+//!   connector with its EDID (the scan runs every [`CONNECTOR_RESCAN_MS`]
+//!   meanwhile), then is registered without connector info;
+//! - an adapter registered without connector info is registered again, with
+//!   it, as soon as a later scan finds the connector;
+//! - while the GPU has no DRM card at all, registration waits for it.
 
 use core::fmt::{self, Write};
 
@@ -78,22 +95,103 @@ pub(crate) fn name_str(name: &[u8]) -> &str {
     core::str::from_utf8(&name[..end]).unwrap_or("?")
 }
 
-/// Whether a registered adapter's display is still there, across scans.
+/// How long a new display's adapter waits for a DRM connector with its EDID
+/// before it is registered without connector info (module documentation).
+pub(crate) const CONNECTOR_WAIT_MS: u64 = 10_000;
+
+/// Rescan interval while an adapter waits for its DRM connector.
+pub(crate) const CONNECTOR_RESCAN_MS: u64 = 500;
+
+/// Result of looking up the DRM connector that shows a display's EDID
+/// (`nvdpcec_shim_drm_find_connector()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// Exactly one connector has the EDID.
+    Found,
+    /// The GPU has no DRM card yet (`ENODEV`).
+    NoDevice,
+    /// No connector has the EDID (`ENOENT`; always so without an RM EDID).
+    NotFound,
+    /// Several connectors have it (`EEXIST`); waiting does not help.
+    Ambiguous,
+}
+
+/// The display's adapter, as the scan sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Registration {
+    /// Not registered (yet).
+    Pending,
+    /// Registered without connector info.
+    WithoutConnector,
+    /// Registered with connector info.
+    WithConnector,
+}
+
+/// What to do with a display the scan found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Nothing.
+    Keep,
+    /// Register the adapter, with the connector if the lookup found one.
+    Register,
+    /// The adapter has no connector info and the lookup found the connector:
+    /// unregister it and register it again.
+    Reregister,
+    /// Do not register yet; scan again within [`CONNECTOR_RESCAN_MS`].
+    WaitConnector,
+    /// Do not register yet (no DRM card); scan again at the regular rescan.
+    WaitDevice,
+}
+
+/// A CEC-capable display's state across scans: how long its adapter has
+/// waited for the DRM connector, and how long the display has been missing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Presence {
+pub(crate) struct Slot {
+    connector_wait_since: Option<u64>,
     missing_since: Option<u64>,
 }
 
-impl Presence {
-    /// The scan found the display, CEC-capable.
-    pub(crate) fn seen(&mut self) {
+impl Slot {
+    /// The scan at `now` found the display, CEC-capable, with its adapter in
+    /// `reg`. `lookup` looks up the DRM connector; it is called only when the
+    /// answer matters (not for an adapter that has its connector info).
+    pub(crate) fn seen(
+        &mut self,
+        now: u64,
+        reg: Registration,
+        lookup: impl FnOnce() -> Lookup,
+    ) -> Action {
         self.missing_since = None;
+        match reg {
+            Registration::WithConnector => Action::Keep,
+            Registration::WithoutConnector => match lookup() {
+                Lookup::Found => Action::Reregister,
+                _ => Action::Keep,
+            },
+            Registration::Pending => match lookup() {
+                Lookup::Found | Lookup::Ambiguous => Action::Register,
+                Lookup::NoDevice => Action::WaitDevice,
+                Lookup::NotFound => {
+                    let since = *self.connector_wait_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= CONNECTOR_WAIT_MS {
+                        Action::Register
+                    } else {
+                        Action::WaitConnector
+                    }
+                }
+            },
+        }
     }
 
     /// The scan at `now` did not find the display (disconnected, no longer
-    /// CEC-capable, or its DPCD unreadable). Returns true once it has been
-    /// missing for at least [`UNREGISTER_DELAY_MS`]: unregister the adapter.
-    pub(crate) fn missing(&mut self, now: u64) -> bool {
+    /// CEC-capable, or its DPCD unreadable). Returns true when the display is
+    /// to be forgotten (and its adapter unregistered): at once while it is
+    /// [`Registration::Pending`] (if it comes back, it waits for its connector
+    /// afresh), else once it has been missing for [`UNREGISTER_DELAY_MS`].
+    pub(crate) fn missing(&mut self, now: u64, reg: Registration) -> bool {
+        if reg == Registration::Pending {
+            return true;
+        }
         let since = *self.missing_since.get_or_insert(now);
         now.saturating_sub(since) >= UNREGISTER_DELAY_MS
     }

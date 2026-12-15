@@ -15,8 +15,8 @@
 //! - State check ([`super::tunnel::ensure_state`]) every [`STATE_CHECK_MS`], per
 //!   adapter only once its state has been stable for [`STATE_CHECK_MS`] (the
 //!   CH7218 can read back stale values right after a write).
-//! - Rescan (connected displays, EDID) every [`RESCAN_MS`], or at once after
-//!   [`Pump::request_scan`].
+//! - Rescan (connected displays, EDID) every [`RESCAN_MS`], at once after
+//!   [`Pump::request_scan`], or sooner if [`Pump::scan_by`] asks.
 //! - A transmit without a result after [`TX_TIMEOUT_MS`] fails
 //!   ([`AdapterClock::tx_expired`]).
 //!
@@ -122,6 +122,13 @@ impl Pump {
     /// Rescan at the next [`Pump::begin`] (hotplug notification).
     pub(crate) fn request_scan(&mut self) {
         self.next_scan = 0;
+    }
+
+    /// Rescan at `at` (absolute ms) at the latest, e.g. while an adapter waits
+    /// for its DRM connector. Call it after [`Pump::begin`] in a run that
+    /// scanned, which sets the regular rescan.
+    pub(crate) fn scan_by(&mut self, at: u64) {
+        self.next_scan = self.next_scan.min(at);
     }
 
     /// Start a run at `now`. `irq`: a DP IRQ arrived since the last run

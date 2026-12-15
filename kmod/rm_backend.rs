@@ -7,12 +7,14 @@
 //!
 //! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`]: every connected DP
 //! display of every GPU is probed ([`tunnel::probe`]); a CEC-capable one gets an adapter, keyed
-//! by (GPU, display id) like the helper's key. Its DRM connector is looked up from the RM EDID
-//! when the adapter is registered; while the GPU has no DRM card yet (`ENODEV`) registration
-//! waits for a later scan. The physical address comes from the RM EDID and is invalid while the
-//! display is gone or has no EDID. An adapter whose display stays missing (disconnected, no
-//! longer CEC-capable, unreadable) for [`discover::UNREGISTER_DELAY_MS`] is unregistered; one
-//! whose CEC capabilities change is registered again (`drm_dp_cec_attach()`).
+//! by (GPU, display id) like the helper's key. Its DRM connector is looked up from the RM EDID;
+//! when the adapter is registered relative to it is [`discover::Slot::seen`]'s decision (wait for
+//! the connector up to [`discover::CONNECTOR_WAIT_MS`], rescanning every
+//! [`discover::CONNECTOR_RESCAN_MS`]; register again once a late connector shows up). The
+//! physical address comes from the RM EDID and is invalid while the display is gone or has no
+//! EDID. An adapter whose display stays missing (disconnected, no longer CEC-capable, unreadable)
+//! for [`discover::UNREGISTER_DELAY_MS`] is unregistered; one whose CEC capabilities change is
+//! registered again (`drm_dp_cec_attach()`).
 //!
 //! # Event flow
 //!
@@ -52,7 +54,7 @@ use kernel::sync::{Arc, Mutex};
 use kernel::time::{Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
-use crate::logic::discover::{self, name_str, Presence};
+use crate::logic::discover::{self, name_str, Action, Lookup, Registration, Slot};
 use crate::logic::pump::{self, Activity, AdapterClock, Pump};
 use crate::logic::tunnel::{self, Control, Probe};
 use crate::logic::uapi::{
@@ -153,16 +155,28 @@ struct Entry {
     reg: Option<Registered>,
     /// Physical address last given to the framework.
     pa: u16,
-    presence: Presence,
+    slot: Slot,
     seen: bool,
     /// Last registration error logged, so that a retry every scan logs it once.
     last_err: Option<Error>,
+}
+
+impl Entry {
+    fn registration(&self) -> Registration {
+        match &self.reg {
+            None => Registration::Pending,
+            Some(r) if r.connector => Registration::WithConnector,
+            Some(_) => Registration::WithoutConnector,
+        }
+    }
 }
 
 struct Registered {
     // Dropped first: the adapter is unregistered before its callback data is freed.
     cec: Cec,
     adapter: Pin<KBox<Adapter>>,
+    /// Registered with DRM connector info.
+    connector: bool,
 }
 
 /// The `priv` of a registered adapter's CEC callbacks.
@@ -360,6 +374,7 @@ impl RmBackend {
         for e in st.entries.iter_mut() {
             e.seen = false;
         }
+        let mut connector_wait = false;
         for (gi, gpu) in rm.gpus().iter().enumerate() {
             if !gpu.owns_display() {
                 continue;
@@ -389,7 +404,7 @@ impl RmBackend {
                             caps,
                             reg: None,
                             pa: NVDPCEC_PHYS_ADDR_INVALID,
-                            presence: Presence::default(),
+                            slot: Slot::default(),
                             seen: false,
                             last_err: None,
                         };
@@ -401,7 +416,6 @@ impl RmBackend {
                 };
                 let e = &mut st.entries[i];
                 e.seen = true;
-                e.presence.seen();
                 if e.caps != caps {
                     if let Some(reg) = e.reg.take() {
                         pr_info!(
@@ -412,9 +426,54 @@ impl RmBackend {
                     }
                     e.caps = caps;
                 }
-                if e.reg.is_none() {
-                    e.reg = self.register(gpu, e, &probe, &edid);
-                    e.pa = NVDPCEC_PHYS_ADDR_INVALID;
+                let pci = gpu.pci();
+                let reg = e.registration();
+                // Set by the lookup, which `seen` runs for every action that registers.
+                let mut found = Err(ENOENT);
+                let action = e.slot.seen(now, reg, || {
+                    found = shim::drm_find_connector(pci, &edid);
+                    match &found {
+                        Ok(_) => Lookup::Found,
+                        Err(err) if *err == ENODEV => Lookup::NoDevice,
+                        Err(err) if *err == EEXIST => Lookup::Ambiguous,
+                        Err(_) => Lookup::NotFound,
+                    }
+                });
+                match action {
+                    Action::Keep => {}
+                    Action::WaitDevice | Action::WaitConnector => {
+                        connector_wait |= action == Action::WaitConnector;
+                        if let Err(err) = found {
+                            if e.last_err != Some(err) {
+                                if err == ENODEV {
+                                    pr_info!(
+                                        "GPU {} display {:#x}: no DRM device yet; registering at a later scan\n",
+                                        format_args!("{}", Pci(pci)),
+                                        e.display_id
+                                    );
+                                } else {
+                                    pr_info!(
+                                        "GPU {} display {:#x}: no DRM connector has its EDID yet; waiting up to {} s for it\n",
+                                        format_args!("{}", Pci(pci)),
+                                        e.display_id,
+                                        discover::CONNECTOR_WAIT_MS / 1000
+                                    );
+                                }
+                                e.last_err = Some(err);
+                            }
+                        }
+                    }
+                    Action::Register | Action::Reregister => {
+                        if let Some(reg) = e.reg.take() {
+                            pr_info!(
+                                "{}: DRM connector found, registering again with connector info\n",
+                                name_str(&reg.adapter.name)
+                            );
+                            Self::unregister(rm, reg, true);
+                        }
+                        e.reg = self.register(gpu, e, &probe, found);
+                        e.pa = NVDPCEC_PHYS_ADDR_INVALID;
+                    }
                 }
                 if let Some(reg) = &e.reg {
                     if e.pa != pa {
@@ -440,7 +499,8 @@ impl RmBackend {
                     log_phys_addr(&reg.adapter, NVDPCEC_PHYS_ADDR_INVALID, &[]);
                 }
             }
-            if e.reg.is_some() && !e.presence.missing(now) {
+            let reg = e.registration();
+            if !e.slot.missing(now, reg) {
                 i += 1;
                 continue;
             }
@@ -454,41 +514,25 @@ impl RmBackend {
                 }
             }
         }
+        if connector_wait {
+            st.pump.scan_by(now + discover::CONNECTOR_RESCAN_MS);
+        }
     }
 
-    /// Registers the adapter of `e` (on `gpu`); `None` to retry at the next scan.
-    fn register(&self, gpu: &Gpu, e: &mut Entry, probe: &Probe, edid: &[u8]) -> Option<Registered> {
+    /// Registers the adapter of `e` (on `gpu`) with the result of its DRM connector lookup
+    /// (without connector info on an error); `None` to retry at the next scan.
+    fn register(
+        &self,
+        gpu: &Gpu,
+        e: &mut Entry,
+        probe: &Probe,
+        found: Result<shim::Connector>,
+    ) -> Option<Registered> {
         let pci = gpu.pci();
-        let conn = match shim::drm_find_connector(pci, edid) {
-            Ok(c) => Some(c),
-            Err(err) if err == ENODEV => {
-                if e.last_err != Some(err) {
-                    pr_info!(
-                        "GPU {} display {:#x}: no DRM device yet; registering at a later scan\n",
-                        format_args!("{}", Pci(pci)),
-                        e.display_id
-                    );
-                    e.last_err = Some(err);
-                }
-                return None;
-            }
-            Err(err) => {
-                if e.last_err != Some(err) {
-                    let why = if err == EEXIST {
-                        "several DRM connectors have its EDID"
-                    } else {
-                        "no DRM connector has its EDID"
-                    };
-                    pr_info!(
-                        "GPU {} display {:#x}: {}; registering without connector info\n",
-                        format_args!("{}", Pci(pci)),
-                        e.display_id,
-                        why
-                    );
-                    e.last_err = Some(err);
-                }
-                None
-            }
+        let (conn, no_conn_why) = match found {
+            Ok(c) => (Some(c), ""),
+            Err(err) if err == EEXIST => (None, "several DRM connectors have its EDID"),
+            Err(_) => (None, "no DRM connector has its EDID"),
         };
         let name = discover::adapter_name(conn.as_ref().map(|c| &c.name[..]), e.display_id);
         let (gpu_index, display_id) = (e.gpu, e.display_id);
@@ -551,10 +595,11 @@ impl RmBackend {
                 c.id
             ),
             None => pr_info!(
-                "{}: GPU {} display {:#x}, DRM connector unknown\n",
+                "{}: GPU {} display {:#x}, {}; registered without connector info\n",
                 name_str(&name),
                 format_args!("{}", Pci(pci)),
-                e.display_id
+                e.display_id,
+                no_conn_why
             ),
         }
         pr_info!(
@@ -571,13 +616,14 @@ impl RmBackend {
             rev,
             probe.cec_cap
         );
-        Some(Registered { cec, adapter })
+        let connector = conn.is_some();
+        Some(Registered { cec, adapter, connector })
     }
 
     /// Unregisters an adapter, then (`idle`: its display is still there) leaves the hardware
     /// idle as `drm_dp_cec.c` does; the framework does not disable an unregistered adapter.
     fn unregister(rm: &Rm, reg: Registered, idle: bool) {
-        let Registered { cec, adapter } = reg;
+        let Registered { cec, adapter, .. } = reg;
         drop(cec);
         let io = adapter.io.lock();
         if idle && io.ctl.enabled {
