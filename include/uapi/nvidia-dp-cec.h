@@ -22,7 +22,9 @@
  * address re-attaches it: same id, same /dev/cecN, followed by the CEC
  * framework's last ENABLE, MONITOR_ALL and LOG_ADDR_MASK requests. If any of
  * those differ, the old adapter is unregistered and a new one registered.
- * ADD_ADAPTER with the key of an attached adapter fails with EEXIST.
+ * ADD_ADAPTER with the key of an attached adapter fails with EEXIST. With
+ * NVDPCEC_ADD_REATTACH_ONLY, only the re-attach happens; every other case
+ * fails with ENOENT and changes nothing.
  *
  * Retired ioctl numbers: 0x02-0x04 (version 1), 0x05-0x06 (version 2).
  */
@@ -51,6 +53,12 @@ struct nvdpcec_hello {                  /* 4 bytes */
 
 /* nvdpcec_adapter_add.flags; any other bit is EINVAL */
 #define NVDPCEC_ADD_HAS_CONNECTOR (1u << 0) /* drm_card_no, drm_connector_id valid */
+/*
+ * Re-attach an orphan with exactly these facts (HAS_CONNECTOR included, this
+ * bit excluded), or fail with ENOENT; never registers or removes. For a
+ * restarted helper that can't find a display's DRM connector yet.
+ */
+#define NVDPCEC_ADD_REATTACH_ONLY (1u << 1)
 
 /*
  * Text fields are NUL-terminated within their arrays:
@@ -61,7 +69,8 @@ struct nvdpcec_hello {                  /* 4 bytes */
  * id (out) is used in every other record and never reused while the module is
  * loaded. EINVAL for an empty key or an unknown flags bit, ENODEV if no PCI
  * device has the address or the adapter's parent device can't bind, EEXIST for
- * the key of an attached adapter, otherwise the CEC framework's errors.
+ * the key of an attached adapter, ENOENT with NVDPCEC_ADD_REATTACH_ONLY and no
+ * matching orphan, otherwise the CEC framework's errors.
  */
 struct nvdpcec_adapter_add {            /* 256 bytes */
 	char key[NVDPCEC_KEY_LEN];          /*   0 */

@@ -419,9 +419,10 @@ err_parent:
 /* With st.lock held */
 static int add_adapter(struct nvdpcec_adapter_add *add)
 {
+	bool reattach_only = add->flags & NVDPCEC_ADD_REATTACH_ONLY;
 	const struct nvdpcec_facts f = {
 		.caps = add->caps,
-		.flags = add->flags,
+		.flags = add->flags & NVDPCEC_ADD_HAS_CONNECTOR,
 		.drm_card_no = add->drm_card_no,
 		.drm_connector_id = add->drm_connector_id,
 		.pci_domain = add->pci_domain,
@@ -433,24 +434,27 @@ static int add_adapter(struct nvdpcec_adapter_add *add)
 	add->key[sizeof(add->key) - 1] = '\0';
 	add->name[sizeof(add->name) - 1] = '\0';
 	add->status[sizeof(add->status) - 1] = '\0';
-	if (!add->key[0] || add->flags & ~NVDPCEC_ADD_HAS_CONNECTOR)
+	if (!add->key[0] ||
+	    add->flags & ~(NVDPCEC_ADD_HAS_CONNECTOR | NVDPCEC_ADD_REATTACH_ONLY))
 		return -EINVAL;
 
 	list_for_each_entry(a, &st.adapters, node) {
 		if (strcmp(a->key, add->key))
 			continue;
 		if (a->state == NVDPCEC_ATTACHED)
-			return -EEXIST;
+			return reattach_only ? -ENOENT : -EEXIST;
 		if (!memcmp(&a->facts, &f, sizeof(f))) {
 			reattach(a, add->status);
 			add->id = a->id;
 			return 0;
 		}
+		if (reattach_only)
+			return -ENOENT;
 		/* fresh registration, no replay: drivers/media/cec configures it from scratch */
 		remove_adapter(a, "re-added with other caps, flags, connector or PCI address");
 		break;
 	}
-	return register_adapter(add, &f);
+	return reattach_only ? -ENOENT : register_adapter(add, &f);
 }
 
 static void nvdpcec_orphan_work(struct work_struct *work)
