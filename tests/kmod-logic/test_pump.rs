@@ -77,6 +77,20 @@ fn poll_every_20ms_without_events() {
 }
 
 #[test]
+fn gpu_without_events_after_start_switches_to_polling() {
+    // Started with events (no GPU yet); a GPU without DP IRQ events appears.
+    let mut p = started(ON);
+    assert_eq!(p.next_wake(0, ON), IRQ_SAFETY_MS);
+    p.events_unavailable();
+    assert!(!p.irq_mode());
+    assert_eq!(p.next_wake(0, ON), POLL_MS);
+    assert!(p.begin(POLL_MS, ON, false).poll);
+    // IRQs no longer matter, and polling stays on.
+    assert!(!p.polled(true, true));
+    assert_eq!(p.next_wake(POLL_MS, ON), 2 * POLL_MS);
+}
+
+#[test]
 fn nothing_enabled_nothing_polled() {
     let mut p = started(IDLE);
     assert_eq!(p.next_wake(0, IDLE), RESCAN_MS);

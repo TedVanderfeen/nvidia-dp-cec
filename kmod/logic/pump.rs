@@ -119,6 +119,12 @@ impl Pump {
         self.irq_mode
     }
 
+    /// A GPU set up after [`Pump::new`] could not arm its DP IRQ notification:
+    /// poll every [`POLL_MS`] from now on, as without events.
+    pub(crate) fn events_unavailable(&mut self) {
+        self.irq_mode = false;
+    }
+
     /// Rescan at the next [`Pump::begin`] (hotplug notification).
     pub(crate) fn request_scan(&mut self) {
         self.next_scan = 0;

@@ -17,9 +17,27 @@ for context, and keep human-facing material there, not here.
 
 ## Architecture
 
-One kernel module, `nvidia-dp-cec.ko`, in Rust plus a thin C shim (D18). It
-picks one of two backends at load time; the `backend` module parameter
-overrides the choice (`0` auto, `1` RM only, `2` helper only).
+One kernel module, `nvidia-dp-cec.ko`, in Rust plus a thin C shim (D18), with
+two backends. The installer picks one once (D21), from the module's
+`nvidia_branches` modinfo field, the driver type and branch, and the kernel's
+kCFI setting, and writes `options nvidia_dp_cec backend=rm|helper` to
+modprobe.d. The module never switches at run time.
+
+- **`backend` parameter** (string, read-only): `rm` (default) or `helper`.
+  Anything else, including the removed `0`/`1`/`2` and `auto`, fails the load
+  with `-EINVAL`.
+- **`backend=rm` refuses to load** when RM can't be used, with an error that
+  names the cause and says to re-run the installer: proprietary taint
+  `-EPERM`; `nvidia_get_rm_ops` missing or not GPL-only `-ENOENT`; branch not
+  allowlisted or a kCFI kernel `-EOPNOTSUPP`. Never fall back to the helper.
+  No GPU attached yet (nvidia-drm hasn't opened it, e.g. at boot) is not a
+  refusal: the module stays loaded, re-checks at every scan (every 5 s and on
+  hotplug) and sets GPUs up as RM attaches them (`kmod/logic/attach.rs`).
+- **`backend=helper`** never touches RM (no `symbol_get`); it only exposes
+  `/dev/nvidia-dp-cec`.
+- The allowlist exists once, `ALLOWED_BRANCHES` in `kmod/rm/abi.rs`; the
+  `nvidia_branches` modinfo field is generated from it.
+- `softdep: pre: nvidia nvidia-drm` (modprobe ignores missing softdeps).
 
 - **RM backend:** used when the Minimums below are met. No userspace service.
   - Gets the RM ops from `nvidia_get_rm_ops()` with the version handshake
@@ -31,10 +49,10 @@ overrides the choice (`0` auto, `1` RM only, `2` helper only).
   - Wakes on the `NV2080_NOTIFIERS_DP_IRQ` kernel callback, with D17's
     polling fallback.
   - Pumps the CEC tunneling registers as `drm_dp_cec.c` does.
-- **Helper backend:** the closed driver, open drivers older than 565, and
-  kCFI kernels. The module exposes `/dev/nvidia-dp-cec` (uapi v1,
-  `include/uapi/`). The root helper in `src/` does the AUX I/O through the RM
-  ioctls on `/dev/nvidiactl`.
+- **Helper backend:** the closed driver, open drivers older than 565 or on a
+  branch outside the allowlist, and kCFI kernels. The module exposes
+  `/dev/nvidia-dp-cec` (uapi v1, `include/uapi/`). The root helper in `src/`
+  does the AUX I/O through the RM ioctls on `/dev/nvidiactl`.
 
 Code split inside the module:
 - **Rust:** the RM client, adapter discovery, the tunneling pump, adapter
@@ -51,8 +69,8 @@ Project state: the README's Status section and the tracker.
 
 |Path|Driver|Kernel|
 |---|---|---|
-|RM backend|Open kernel modules, allowlisted branches 565, 570, 575, 580, 590, 595, 610, 615, 620, 621 (D19)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20)|
-|Helper backend|535+, open or closed (D15)|Same as the module|
+|RM backend (`backend=rm`)|Open kernel modules, no proprietary taint, allowlisted branches 565, 570, 575, 580, 590, 595, 610, 615, 620, 621 (D19, `modinfo -F nvidia_branches`)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20), without kCFI (`CONFIG_CFI`/`CONFIG_CFI_CLANG`)|
+|Helper backend (`backend=helper`)|535+, open or closed (D15)|6.17+ as above; kCFI is fine|
 
 ## Layout
 

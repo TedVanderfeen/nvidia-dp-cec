@@ -17,8 +17,14 @@
 //!   commit 66794f5).
 //! - [`discover`]: adapter names, physical addresses and unregistering for the
 //!   in-kernel RM backend's display scan (`src/service.c`, `drm_dp_cec.c`).
+//! - [`attach`]: which GPUs the in-kernel RM backend sets up as RM attaches
+//!   them, and the waiting state at boot (D21).
+//! - [`backend`]: the `backend` module parameter and the `nvidia_branches`
+//!   modinfo string (D21).
 
+pub(crate) mod attach;
 pub(crate) mod aux;
+pub(crate) mod backend;
 pub(crate) mod ctl;
 pub(crate) mod discover;
 pub(crate) mod dpcd;

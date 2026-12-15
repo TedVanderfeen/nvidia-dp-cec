@@ -5,8 +5,11 @@
 //!
 //! # Discovery
 //!
-//! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`]: every connected DP
-//! display of every GPU is probed ([`tunnel::probe`]); a CEC-capable one gets an adapter, keyed
+//! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`] the pump work scans.
+//! First it sets up the GPUs RM newly attached ([`Rm::attach`], [`crate::logic::attach`]): at
+//! boot the module can load before nvidia-drm has opened the GPU, and then it waits, logging
+//! once that it waits and once when a GPU appears. Then every connected DP display of every
+//! GPU is probed ([`tunnel::probe`]); a CEC-capable one gets an adapter, keyed
 //! by (GPU, display id) like the helper's key. Its DRM connector is looked up from the RM EDID;
 //! when the adapter is registered relative to it is [`discover::Slot::seen`]'s decision (wait for
 //! the connector up to [`discover::CONNECTOR_WAIT_MS`], rescanning every
@@ -54,6 +57,7 @@ use kernel::sync::{Arc, Mutex};
 use kernel::time::{Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
+use crate::logic::attach::Note;
 use crate::logic::discover::{self, name_str, Action, Lookup, Registration, Slot};
 use crate::logic::pump::{self, Activity, AdapterClock, Pump};
 use crate::logic::tunnel::{self, Control, Probe};
@@ -214,13 +218,15 @@ struct Serviced {
 }
 
 impl RmBackend {
-    /// Opens RM and starts the pump. Logs why if RM is unusable.
+    /// Opens RM and starts the pump, whose first run sets up the GPUs. The caller explains an
+    /// error (see [`OpenError`]).
     pub(crate) fn start() -> Result<Arc<Self>, OpenError> {
         let wq = Queue::new().map_err(OpenError::Rm)?;
         let this = Arc::pin_init(
             pin_init!(RmBackend {
                 work <- new_delayed_work!("nvidia_dp_cec_pump"),
-                state <- new_mutex!(State { pump: Pump::new(false), entries: KVec::new() }),
+                // Events armed until a GPU without DP IRQ events shows up (`attach_gpus`).
+                state <- new_mutex!(State { pump: Pump::new(true), entries: KVec::new() }),
                 rm: UnsafeCell::new(None),
                 wq,
                 t0: Instant::now(),
@@ -245,34 +251,10 @@ impl RmBackend {
             }
         };
 
-        let (mut irq_all, mut hotplug_all) = (true, true);
-        for gpu in rm.gpus() {
-            let (irq, hotplug) = gpu.events_armed();
-            irq_all &= irq;
-            hotplug_all &= hotplug;
-            pr_info!(
-                "GPU {} (RM id {:#x}): DP IRQ events {}, hotplug events {}\n",
-                format_args!("{}", Pci(gpu.pci())),
-                gpu.gpu_id(),
-                if irq { "armed" } else { "unavailable" },
-                if hotplug { "armed" } else { "unavailable" }
-            );
-        }
-        {
-            let mut st = this.state.lock();
-            st.pump = Pump::new(irq_all);
-            pr_info!(
-                "using the in-kernel RM backend (NVIDIA driver {}, {} GPU(s)); {}{}\n",
-                rm.driver_version(),
-                rm.gpus().len(),
-                if st.pump.irq_mode() {
-                    "waking on DisplayPort IRQ events"
-                } else {
-                    "polling every 20 ms while tunneling is enabled"
-                },
-                if hotplug_all { "" } else { "; rescanning every 5 s" }
-            );
-        }
+        pr_info!(
+            "using the in-kernel RM backend (NVIDIA driver {})\n",
+            rm.driver_version()
+        );
         // SAFETY: not ready yet: the pump work returns before reading `rm`, and no adapter (so no
         // CEC callback) exists.
         unsafe { *this.rm.get() = Some(rm) };
@@ -369,8 +351,46 @@ impl RmBackend {
         }
     }
 
+    /// Sets up the GPUs RM newly attached and logs them (module documentation, "Discovery").
+    fn attach_gpus(rm: &Rm, st: &mut State) {
+        let att = rm.attach();
+        for gpu in &rm.gpus()[att.added] {
+            let (irq, hotplug) = gpu.events_armed();
+            if !irq {
+                st.pump.events_unavailable();
+            }
+            pr_info!(
+                "GPU {} (RM id {:#x}): DP IRQ events {}, hotplug events {}\n",
+                format_args!("{}", Pci(gpu.pci())),
+                gpu.gpu_id(),
+                if irq { "armed" } else { "unavailable" },
+                if hotplug { "armed" } else { "unavailable" }
+            );
+        }
+        let mode = if st.pump.irq_mode() {
+            "waking on DisplayPort IRQ events"
+        } else {
+            "polling every 20 ms while tunneling is enabled"
+        };
+        match att.note {
+            Some(Note::Ready) => pr_info!("{} GPU(s) with a display; {}\n", rm.gpus().len(), mode),
+            Some(Note::Appeared) => pr_info!(
+                "a GPU with a display was attached; {} GPU(s), {}\n",
+                rm.gpus().len(),
+                mode
+            ),
+            Some(Note::Waiting) => pr_info!(
+                "no GPU with a display is attached yet (nvidia-drm not loaded or still probing); \
+                 checking again every {} s\n",
+                pump::RESCAN_MS / 1000
+            ),
+            Some(Note::CheckFailed) | None => {}
+        }
+    }
+
     /// Rescan (module documentation, "Discovery").
     fn scan(&self, rm: &Rm, st: &mut State, now: u64) {
+        Self::attach_gpus(rm, st);
         for e in st.entries.iter_mut() {
             e.seen = false;
         }

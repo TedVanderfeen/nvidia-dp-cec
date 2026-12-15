@@ -8,22 +8,24 @@
 | `rm_backend.rs` | In-kernel RM backend: display discovery, the CEC callbacks' AUX I/O, the tunneling pump |
 | `helper.rs` | Helper backend: the `/dev/nvidia-dp-cec` protocol (`include/uapi/`, v1) |
 | `rm/` | In-kernel NVIDIA RM access through `nvidia_get_rm_ops()` (layouts per driver branch, events) |
-| `logic/` | Pure Rust (`core` only), host-tested in `tests/kmod-logic`: AUX, tunneling registers, EDID, pump scheduling, helper protocol, discovery bookkeeping |
+| `logic/` | Pure Rust (`core` only), host-tested in `tests/kmod-logic`: AUX, tunneling registers, EDID, pump scheduling, helper protocol, discovery bookkeeping, GPU attach and waiting, the `backend` parameter and the `nvidia_branches` modinfo string |
 | `shim.rs` | Rust declarations of the C shim (`shim.h`) and thin wrappers |
 | `wq.rs` | The backends' workqueue and delayed work items |
-| `shim.c`, `shim.h` | C shim: the CEC framework and the adapters' parent devices, DRM connector lookup, `symbol_get(nvidia_get_rm_ops)`, the control device's file operations, the `backend` parameter. `shim.h` is the C ↔ Rust ABI |
+| `shim.c`, `shim.h` | C shim: the CEC framework and the adapters' parent devices, DRM connector lookup, `symbol_get(nvidia_get_rm_ops)`, the control device's file operations, the `backend` parameter and the softdep. `shim.h` is the C ↔ Rust ABI |
 | `Kbuild`, `Makefile` | Build |
 
-Backends, chosen at load time with the `backend` parameter:
-- `0` (default): in-kernel RM if usable, else the helper.
-- `1`: in-kernel RM only; the load fails if RM is unusable.
-- `2`: helper only.
+The backend is the `backend` parameter, a string the installer sets once in modprobe.d (`options nvidia_dp_cec backend=rm|helper`, tracker D21); the module never switches at run time:
+- `rm` (default): in-kernel RM. If the driver or kernel can't be used, the load fails with an error naming the cause and asking to re-run the installer: proprietary taint `EPERM`; `nvidia_get_rm_ops` missing or not GPL-only `ENOENT`; driver branch not in `nvidia_branches`, or kernel CFI, `EOPNOTSUPP`.
+- `helper`: only `/dev/nvidia-dp-cec`; RM is never touched.
+- Anything else fails the load with `EINVAL`.
 
-**In-kernel RM** (open driver 565+, an allowlisted branch, no proprietary taint, no kernel CFI): the module does the DP AUX I/O itself. It finds CEC-capable DP displays at load, on RM hotplug events and every 5 s, registers one adapter per display (named after its DRM connector, e.g. `NVIDIA DP-1`; a new display waits up to 10 s for nvidia-drm to show its EDID, tracker F33), and wakes on DisplayPort IRQ events, falling back to 20 ms polling if they don't arrive.
+`modinfo` shows `parm: backend` (charp), `softdep: pre: nvidia nvidia-drm` and `nvidia_branches` (the RM backend's driver-branch allowlist, generated from `ALLOWED_BRANCHES` in `rm/abi.rs`; the installer reads it with `modinfo -F nvidia_branches`).
 
-**Helper** (closed driver, or older than 565): the module exposes `/dev/nvidia-dp-cec` and the helper in `src/` does the AUX I/O.
+**In-kernel RM** (open driver 565+, an allowlisted branch, no proprietary taint, no kernel CFI): the module does the DP AUX I/O itself. RM lists a GPU only once nvidia-drm has opened it; until then (at boot) the module stays loaded, logs once that it waits, and checks again at every scan. It scans at load, on RM hotplug events and every 5 s: it sets up newly attached GPUs, finds CEC-capable DP displays, registers one adapter per display (named after its DRM connector, e.g. `NVIDIA DP-1`; a new display waits up to 10 s for nvidia-drm to show its EDID, tracker F33), and wakes on DisplayPort IRQ events, falling back to 20 ms polling if they don't arrive.
 
-The kernel log says which backend is in use and why.
+**Helper** (closed driver, older than 565, an unlisted branch, or kernel CFI): the module exposes `/dev/nvidia-dp-cec` and the helper in `src/` does the AUX I/O.
+
+The kernel log says which backend is in use.
 
 Each adapter's sysfs parent is an auxiliary device `nvidia_dp_cec.cec.N` under the GPU, so an open `/dev/cecN` keeps this module loaded (tracker F21).
 

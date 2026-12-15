@@ -3,14 +3,17 @@
 //! nvidia-dp-cec: kernel CEC adapters (`/dev/cecN`) for DisplayPort CEC-Tunneling-over-AUX
 //! adapters on NVIDIA GPUs (tracker D18).
 //!
-//! One of two backends runs, chosen at load time by the `backend` parameter (`shim.c`):
-//! - [`rm_backend`]: the module does the DP AUX I/O itself through nvidia.ko's in-kernel RM
-//!   interface ([`rm`]; open driver 565+, D19);
-//! - [`helper`]: the module exposes `/dev/nvidia-dp-cec` and the userspace helper in `src/` does
-//!   the AUX I/O (closed driver, older open drivers).
+//! One of two backends runs, chosen by the installer through the `backend` parameter (`shim.c`,
+//! [`logic::backend`], D21):
+//! - `rm` (the default) → [`rm_backend`]: the module does the DP AUX I/O itself through
+//!   nvidia.ko's in-kernel RM interface ([`rm`]; open driver 565+ on an allowlisted branch, no
+//!   kernel CFI; D19);
+//! - `helper` → [`helper`]: the module exposes `/dev/nvidia-dp-cec` and the userspace helper in
+//!   `src/` does the AUX I/O (closed driver, other branches, kCFI kernels). RM is never touched.
 //!
-//! `auto` (0) tries the RM backend and falls back to the helper; `1` fails the load when RM is
-//! unusable; `2` uses the helper only.
+//! There is no fallback: with `rm`, a driver or kernel the RM backend can't use fails the load
+//! with an error that names the cause. RM without an attached GPU is not such a case: the
+//! backend stays loaded and waits for one ([`logic::attach`]).
 //!
 //! Modules: [`shim`] (the C shim's ABI), [`wq`] (workqueue and work items), [`logic`] (pure
 //! logic, host-tested in `tests/kmod-logic`).
@@ -21,6 +24,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use kernel::ffi::c_int;
 use kernel::prelude::*;
 use kernel::sync::Arc;
+
+use logic::backend::Param;
 
 mod helper;
 mod logic;
@@ -55,33 +60,45 @@ struct NvidiaDpCec {
     _shim: shim::ShimInit,
 }
 
-/// Why the in-kernel RM backend is not used.
+/// Why the in-kernel RM backend can't run.
 enum RmUnusable {
     Kcfi,
     Open(rm::OpenError),
+}
+
+impl RmUnusable {
+    /// The load's error (D21).
+    fn errno(self) -> Error {
+        match self {
+            RmUnusable::Kcfi => Error::from_errno(shim::EOPNOTSUPP),
+            RmUnusable::Open(e) => e.into(),
+        }
+    }
 }
 
 impl fmt::Display for RmUnusable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RmUnusable::Kcfi => f.write_str(
-                "kernel CFI (CONFIG_CFI) is enabled, and calls into nvidia.ko through its ops table \
-                 would fail the type checks",
+                "the kernel has control-flow integrity (CONFIG_CFI) enabled, and calls into \
+                 nvidia.ko through its ops table would fail the type checks",
             ),
-            RmUnusable::Open(rm::OpenError::Unavailable(e)) if *e == EPERM => {
-                f.write_str("a proprietary module taints the kernel (closed NVIDIA driver?)")
-            }
+            RmUnusable::Open(rm::OpenError::Unavailable(e)) if *e == EPERM => f.write_str(
+                "a proprietary module taints the kernel (the closed NVIDIA driver?), so nvidia.ko \
+                 can't be used",
+            ),
             RmUnusable::Open(rm::OpenError::Unavailable(_)) => f.write_str(
-                "nvidia_get_rm_ops() is not available: nvidia.ko is not loaded, or is older than \
-                 the open driver 565",
+                "nvidia.ko is not loaded or does not export nvidia_get_rm_ops() GPL-only (the \
+                 open driver before 565, or the closed driver)",
             ),
             RmUnusable::Open(rm::OpenError::Handshake) => {
                 f.write_str("the nvidia_get_rm_ops() version handshake failed")
             }
             RmUnusable::Open(rm::OpenError::Unsupported { major }) => write!(
                 f,
-                "NVIDIA driver branch {} is not verified for in-kernel RM access",
-                major
+                "NVIDIA driver branch {} is not one this module was checked against ({})",
+                major,
+                rm::allowed_branches()
             ),
             RmUnusable::Open(rm::OpenError::Rm(e)) => write!(f, "RM setup failed ({:?})", e),
         }
@@ -112,34 +129,29 @@ fn start_helper() -> Result<Backend> {
 
 impl kernel::Module for NvidiaDpCec {
     fn init(_module: &'static ThisModule) -> Result<Self> {
+        let value = shim::backend_param();
+        let Some(param) = Param::parse(value) else {
+            pr_err!(
+                "invalid backend=\"{}\": use backend=rm (in-kernel RM, the default) or \
+                 backend=helper\n",
+                core::str::from_utf8(value).unwrap_or("?")
+            );
+            return Err(EINVAL);
+        };
         let shim = shim::ShimInit::new()?;
-        let param = shim::backend_param();
         let backend = match param {
-            shim::BACKEND_AUTO | shim::BACKEND_RM => match start_rm() {
+            Param::Rm => match start_rm() {
                 Ok(rm) => Backend::Rm(rm),
-                Err(why) if param == shim::BACKEND_AUTO => {
-                    pr_info!("in-kernel RM backend not used: {}\n", format_args!("{}", why));
-                    start_helper()?
-                }
                 Err(why) => {
-                    pr_err!("backend=1: in-kernel RM backend unusable: {}\n", format_args!("{}", why));
-                    return Err(match why {
-                        RmUnusable::Kcfi => Error::from_errno(shim::EOPNOTSUPP),
-                        RmUnusable::Open(e) => e.into(),
-                    });
+                    pr_err!(
+                        "backend=rm: the in-kernel RM backend can't run: {}. Re-run the \
+                         nvidia-dp-cec installer to pick the backend for this driver and kernel\n",
+                        format_args!("{}", why)
+                    );
+                    return Err(why.errno());
                 }
             },
-            shim::BACKEND_HELPER => {
-                pr_info!("backend=2: helper backend requested\n");
-                start_helper()?
-            }
-            other => {
-                pr_err!(
-                    "invalid backend={} (0 auto, 1 in-kernel RM, 2 helper)\n",
-                    other
-                );
-                return Err(EINVAL);
-            }
+            Param::Helper => start_helper()?,
         };
         Ok(NvidiaDpCec {
             backend: Some(backend),

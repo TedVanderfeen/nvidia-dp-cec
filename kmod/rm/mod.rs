@@ -10,12 +10,18 @@
 //! # API
 //!
 //! - [`Rm::open`]`(sink: Arc<dyn EventSink>) -> Result<Rm, OpenError>`: version handshake,
-//!   allowlist, then one RM client with, per GPU, a device, a display-common object, a subdevice
-//!   and the DP IRQ and hotplug event callbacks.
+//!   allowlist, then one RM client, with no GPU yet.
+//! - [`Rm::attach`]`(&self) -> Attach`: sets up every GPU RM newly lists as attached
+//!   (`logic::attach`, D21): per GPU a device, a display-common object, a subdevice and the DP
+//!   IRQ and hotplug event callbacks. Call it at every display scan; RM attaches a GPU only
+//!   once nvidia-drm/nvidia-modeset has opened it, which at boot can be after this module
+//!   loaded.
 //! - [`Rm::driver_version`]`(&self) -> &str`: the running driver, e.g. `"620.85.02"`. A `&str`
 //!   rather than `&CStr` because `kernel::str::CStr` became `core::ffi::CStr` after 6.17.
-//! - [`Rm::gpus`]`(&self) -> &[Gpu]`: the GPUs that have a display. Indices into this slice
-//!   are the `gpu` arguments of [`EventSink`].
+//! - [`Rm::gpus`]`(&self) -> &[Gpu]`: the GPUs set up so far that have a display. The list
+//!   only grows; indices into it are the `gpu` arguments of [`EventSink`].
+//! - [`allowed_branches`]: the driver-branch allowlist, also in the module's `nvidia_branches`
+//!   modinfo field for the installer.
 //! - [`Gpu::gpu_id`], [`Gpu::pci`], [`Gpu::connected_dp_displays`], [`Gpu::edid`],
 //!   [`Gpu::aux`] (a [`GpuAux`], the `logic::aux::AuxBackend`), [`Gpu::events_armed`].
 //! - Dropping the [`Rm`] frees the RM client (and every object under it), closes the GPUs,
@@ -54,17 +60,44 @@
 mod abi;
 mod api;
 
+use core::ops::Range;
 use core::pin::Pin;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel::ffi::c_void;
 use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{Arc, Mutex};
 use kernel::time::{delay::fsleep, Delta};
 
+use crate::logic::attach::{GpuWatch, Note, MAX_GPUS};
 use crate::logic::aux::{AuxBackend, AuxReply};
+use crate::logic::backend;
 use abi::{RmParams, NV_OK};
 use api::{Api, ModuleRef, Stack};
+
+const _: () = assert!(MAX_GPUS == abi::NV0000_CTRL_GPU_MAX_ATTACHED_GPUS);
+
+const BRANCHES_KEY: &[u8] = b"nvidia_branches";
+const BRANCHES_LEN: usize = backend::modinfo_len(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
+const BRANCHES_ENTRY: [u8; BRANCHES_LEN] =
+    backend::modinfo_entry(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
+
+/// `nvidia_branches=565,570,…`: [`abi::ALLOWED_BRANCHES`] in the module's modinfo, read by the
+/// installer with `modinfo -F nvidia_branches` to pick the backend (D21). The loader does not
+/// keep `.modinfo` in memory after the load, so code reads [`BRANCHES_TEXT`], never this.
+#[link_section = ".modinfo"]
+#[used(compiler)]
+static NVIDIA_BRANCHES: [u8; BRANCHES_LEN] = BRANCHES_ENTRY;
+
+/// The same string in ordinary read-only data.
+static BRANCHES_TEXT: [u8; BRANCHES_LEN] = BRANCHES_ENTRY;
+
+/// The driver-branch allowlist as `modinfo -F nvidia_branches` shows it, e.g. `"565,570"`.
+pub(crate) fn allowed_branches() -> &'static str {
+    let list = &BRANCHES_TEXT[BRANCHES_KEY.len() + 1..BRANCHES_LEN - 1];
+    core::str::from_utf8(list).unwrap_or("")
+}
 
 /// PCI address of a GPU, as the shim's `nvdpcec_shim_drm_find_connector()` takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +126,8 @@ pub(crate) trait EventSink: Send + Sync {
     fn hotplug(&self, gpu: usize);
 }
 
-/// Why [`Rm::open`] failed. Every case is logged by `open` itself; callers that fall back to
-/// the helper backend need no further detail.
+/// Why [`Rm::open`] failed. `open` logs the details of [`OpenError::Handshake`] and
+/// [`OpenError::Rm`]; the caller explains the others.
 #[derive(Debug)]
 pub(crate) enum OpenError {
     /// `nvdpcec_shim_rm_get()` failed: `EPERM` (proprietary taint) or `ENOENT` (nvidia.ko not
@@ -107,7 +140,7 @@ pub(crate) enum OpenError {
         /// Driver major version, e.g. 625.
         major: u32,
     },
-    /// RM refused (stack or client allocation), or no GPU with a display could be set up.
+    /// RM refused the stack or client allocation.
     Rm(Error),
 }
 
@@ -116,9 +149,17 @@ impl From<OpenError> for Error {
         match e {
             OpenError::Unavailable(e) | OpenError::Rm(e) => e,
             OpenError::Handshake => EIO,
-            OpenError::Unsupported { .. } => ENODEV,
+            OpenError::Unsupported { .. } => Error::from_errno(crate::shim::EOPNOTSUPP),
         }
     }
+}
+
+/// What one [`Rm::attach`] did.
+pub(crate) struct Attach {
+    /// The GPUs it set up, as indices into [`Rm::gpus`].
+    pub(crate) added: Range<usize>,
+    /// What to log about waiting for GPUs. [`Note::CheckFailed`] is logged by `attach` itself.
+    pub(crate) note: Option<Note>,
 }
 
 /// Longest accepted `NV_VERSION_STRING`, including the NUL.
@@ -133,7 +174,10 @@ pub(crate) struct Rm {
     api: Api,
     h_client: u32,
     stack: Pin<KBox<Mutex<Stack>>>,
-    gpus: KVec<Gpu>,
+    sink: Arc<dyn EventSink>,
+    /// GPUs tried so far; held for a whole [`Rm::attach`], which serialises appends to `gpus`.
+    watch: Pin<KBox<Mutex<GpuWatch>>>,
+    gpus: GpuList,
     version: [u8; VERSION_MAX],
     version_len: usize,
     // Dropped last: every stack is freed and every GPU closed before nvidia.ko is released.
@@ -141,16 +185,14 @@ pub(crate) struct Rm {
 }
 
 impl Rm {
-    /// Resolves RM, checks the driver branch and sets up every GPU that has a display.
+    /// Resolves RM, checks the driver branch and allocates the RM client. GPUs are set up by
+    /// [`Rm::attach`].
     ///
     /// Version handshake (F17): `nvidia_get_rm_ops()` is called with a string that never
     /// matches, which makes it write back only the running driver's version; the major is checked
     /// against [`abi::ALLOWED_BRANCHES`]; a second call with the running string fills the table.
     pub(crate) fn open(sink: Arc<dyn EventSink>) -> Result<Rm, OpenError> {
-        let (module, get_rm_ops) = ModuleRef::get().map_err(|e| {
-            pr_info!("NVIDIA RM entry point unavailable ({:?})\n", e);
-            OpenError::Unavailable(e)
-        })?;
+        let (module, get_rm_ops) = ModuleRef::get().map_err(OpenError::Unavailable)?;
 
         let mut ops = abi::NvidiaModesetRmOps::with_version(HANDSHAKE_VERSION.as_ptr());
         // SAFETY: `get_rm_ops` is `nvidia_get_rm_ops`; on a version mismatch it only reads the
@@ -169,11 +211,6 @@ impl Rm {
             OpenError::Handshake
         })?;
         if !abi::ALLOWED_BRANCHES.contains(&major) {
-            pr_info!(
-                "NVIDIA driver {}: branch {} is not verified for in-kernel RM access\n",
-                ver,
-                major
-            );
             return Err(OpenError::Unsupported { major });
         }
         if status != NV_OK {
@@ -197,11 +234,16 @@ impl Rm {
 
         let stack = api.alloc_stack().map_err(OpenError::Rm)?;
         let stack = KBox::pin_init(new_mutex!(stack), GFP_KERNEL).map_err(OpenError::Rm)?;
+        let watch =
+            KBox::pin_init(new_mutex!(GpuWatch::new()), GFP_KERNEL).map_err(OpenError::Rm)?;
+        let gpus = GpuList::new().map_err(OpenError::Rm)?;
         let mut rm = Rm {
             api,
             h_client: 0,
             stack,
-            gpus: KVec::new(),
+            sink,
+            watch,
+            gpus,
             version,
             version_len,
             _module: module,
@@ -219,32 +261,56 @@ impl Rm {
                 OpenError::Rm(EIO)
             })?;
         }
-
-        let ids = rm.attached_gpu_ids().map_err(OpenError::Rm)?;
-        // Reserved up front: a set-up GPU has armed callbacks and must not be dropped unreleased.
-        rm.gpus =
-            KVec::with_capacity(ids.len(), GFP_KERNEL).map_err(|e| OpenError::Rm(e.into()))?;
-        for &gpu_id in ids.iter() {
-            let index = rm.gpus.len();
-            match rm.setup_gpu(gpu_id, index, &sink) {
-                Ok(Some(gpu)) => {
-                    if let Err(e) = rm.gpus.push_within_capacity(gpu) {
-                        let mut gpu = e.0;
-                        gpu.release();
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => pr_warn!("GPU {:#x}: skipped ({:?})\n", gpu_id, e),
-            }
-        }
-        if rm.gpus.is_empty() {
-            pr_info!(
-                "NVIDIA driver {}: no GPU with a display\n",
-                rm.driver_version()
-            );
-            return Err(OpenError::Rm(ENODEV));
-        }
         Ok(rm)
+    }
+
+    /// Sets up every GPU RM lists as attached that was not tried before (module documentation,
+    /// `logic::attach`). Logs a failed attached-GPU query once per run of failures.
+    pub(crate) fn attach(&self) -> Attach {
+        let mut watch = self.watch.lock();
+        let first = self.gpus().len();
+        let ok = match self.attached_gpu_ids() {
+            Ok(p) => {
+                for &gpu_id in p
+                    .gpu_ids
+                    .iter()
+                    .take_while(|&&id| id != abi::NV0000_CTRL_GPU_INVALID_ID)
+                {
+                    if !watch.is_new(gpu_id) {
+                        continue;
+                    }
+                    let usable = match self.setup_gpu(gpu_id, self.gpus().len()) {
+                        // SAFETY: `watch` is locked, so no other push runs.
+                        Ok(Some(gpu)) => match unsafe { self.gpus.push(gpu) } {
+                            Ok(()) => true,
+                            Err(mut gpu) => {
+                                gpu.release();
+                                false
+                            }
+                        },
+                        Ok(None) => false,
+                        Err(e) => {
+                            pr_warn!("GPU {:#x}: skipped ({:?})\n", gpu_id, e);
+                            false
+                        }
+                    };
+                    watch.tried(gpu_id, usable);
+                }
+                Ok(())
+            }
+            Err(st) => Err(st),
+        };
+        let note = watch.checked(ok.is_ok());
+        if let (Err(st), Some(Note::CheckFailed)) = (ok, note) {
+            pr_warn!(
+                "GET_ATTACHED_IDS failed (status {:#x}); retrying at every scan\n",
+                st
+            );
+        }
+        Attach {
+            added: first..self.gpus().len(),
+            note,
+        }
     }
 
     /// The running driver's version, e.g. `"620.85.02"`.
@@ -252,14 +318,16 @@ impl Rm {
         core::str::from_utf8(&self.version[..self.version_len]).unwrap_or("")
     }
 
-    /// The GPUs with a display; [`EventSink`] indices refer to this slice.
+    /// The GPUs with a display set up so far; [`EventSink`] indices refer to this slice. It only
+    /// grows ([`Rm::attach`]); a slice taken earlier stays valid.
     pub(crate) fn gpus(&self) -> &[Gpu] {
-        &self.gpus
+        self.gpus.as_slice()
     }
 
     /// `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`: GPUs RM has initialised (nvkms enumerates the same
-    /// way, `OpenDevice()` in nvkms-rm.c). A GPU nobody has opened yet is not attached.
-    fn attached_gpu_ids(&self) -> Result<KVec<u32>> {
+    /// way, `OpenDevice()` in nvkms-rm.c). A GPU nobody has opened yet is not attached. `Err`:
+    /// the RM status.
+    fn attached_gpu_ids(&self) -> Result<abi::Nv0000CtrlGpuGetAttachedIdsParams, u32> {
         let mut p = abi::Nv0000CtrlGpuGetAttachedIdsParams::zeroed();
         let st = self.api.control(
             &mut self.stack.lock(),
@@ -269,27 +337,13 @@ impl Rm {
             &mut p,
         );
         if st != NV_OK {
-            pr_err!("GET_ATTACHED_IDS failed (status {:#x})\n", st);
-            return Err(EIO);
+            return Err(st);
         }
-        let mut ids = KVec::new();
-        for &id in p
-            .gpu_ids
-            .iter()
-            .take_while(|&&id| id != abi::NV0000_CTRL_GPU_INVALID_ID)
-        {
-            ids.push(id, GFP_KERNEL)?;
-        }
-        Ok(ids)
+        Ok(p)
     }
 
     /// Opens one GPU and allocates its objects. `Ok(None)`: the GPU has no display.
-    fn setup_gpu(
-        &self,
-        gpu_id: u32,
-        index: usize,
-        sink: &Arc<dyn EventSink>,
-    ) -> Result<Option<Gpu>> {
+    fn setup_gpu(&self, gpu_id: u32, index: usize) -> Result<Option<Gpu>> {
         let mut id = abi::Nv0000CtrlGpuGetIdInfoV2Params::zeroed();
         id.gpu_id = gpu_id;
         let mut pci = abi::Nv0000CtrlGpuGetPciInfoParams::zeroed();
@@ -364,9 +418,9 @@ impl Rm {
             dp_irq: None,
             hotplug: None,
         };
-        let res = match gpu.alloc_objects(&self.gpus) {
+        let res = match gpu.alloc_objects(self.gpus()) {
             Ok(true) => {
-                gpu.arm_events(sink);
+                gpu.arm_events(&self.sink);
                 return Ok(Some(gpu));
             }
             Ok(false) => Ok(None),
@@ -391,11 +445,69 @@ impl Drop for Rm {
                 pr_warn!("RM client free failed (status {:#x})\n", st);
             }
         }
-        for gpu in self.gpus.iter() {
+        for gpu in self.gpus() {
             self.api.close_gpu(&mut stack, gpu.gpu_id);
         }
         // Fields drop next: the stacks, the callback contexts (no longer referenced by RM), then
         // the nvidia.ko reference.
+    }
+}
+
+/// The set-up GPUs: room for [`MAX_GPUS`], allocated once; append-only, so elements never move
+/// and a `&[Gpu]` taken earlier stays valid while [`Rm::attach`] (the pump work) appends and CEC
+/// callbacks read.
+struct GpuList {
+    /// Raw parts of a `KVec<Gpu>` of capacity `cap`; elements `..len` are initialised.
+    ptr: *mut Gpu,
+    cap: usize,
+    len: AtomicUsize,
+}
+
+// SAFETY: `GpuList` owns its `Gpu`s, which are `Send`.
+unsafe impl Send for GpuList {}
+// SAFETY: shared access only reads published elements (`as_slice`), which are `Sync`; `push`
+// writes past them, serialised by its caller.
+unsafe impl Sync for GpuList {}
+
+impl GpuList {
+    fn new() -> Result<Self> {
+        let (ptr, _, cap) = KVec::<Gpu>::with_capacity(MAX_GPUS, GFP_KERNEL)?.into_raw_parts();
+        Ok(GpuList {
+            ptr,
+            cap,
+            len: AtomicUsize::new(0),
+        })
+    }
+
+    fn as_slice(&self) -> &[Gpu] {
+        let len = self.len.load(Ordering::Acquire);
+        // SAFETY: elements `..len` are initialised (published by `push` with `Release`) and are
+        // neither moved, changed nor dropped while `self` exists.
+        unsafe { core::slice::from_raw_parts(self.ptr, len) }
+    }
+
+    /// Appends `gpu`; gives it back when the list is full.
+    ///
+    /// # Safety
+    ///
+    /// No other `push` runs concurrently.
+    unsafe fn push(&self, gpu: Gpu) -> Result<(), Gpu> {
+        let len = self.len.load(Ordering::Relaxed);
+        if len == self.cap {
+            return Err(gpu);
+        }
+        // SAFETY: `len < cap`: the slot is allocated, uninitialised and not visible to readers,
+        // which see `..len`; no concurrent `push` writes it (caller).
+        unsafe { self.ptr.add(len).write(gpu) };
+        self.len.store(len + 1, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Drop for GpuList {
+    fn drop(&mut self) {
+        // SAFETY: the raw parts of the `KVec` from `new`, with `len` initialised elements.
+        drop(unsafe { KVec::from_raw_parts(self.ptr, *self.len.get_mut(), self.cap) });
     }
 }
 

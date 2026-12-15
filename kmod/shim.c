@@ -47,15 +47,18 @@ static_assert(NVDPCEC_PHYS_ADDR_INVALID == CEC_PHYS_ADDR_INVALID);
 
 /* -------------------------------------------------------------- module */
 
-static int backend = NVDPCEC_BACKEND_AUTO;
-module_param(backend, int, 0444);
+static char *backend = "rm";
+module_param(backend, charp, 0444);
 MODULE_PARM_DESC(backend,
-		 "0 = in-kernel RM if usable, else helper (default); 1 = in-kernel RM only; 2 = helper only");
+		 "rm = in-kernel NVIDIA RM (default), helper = /dev/nvidia-dp-cec for nvidia-dp-cec-helper; set by the installer, no fallback");
 
-/* nvidia.ko first, so the in-kernel RM backend finds nvidia_get_rm_ops() */
-MODULE_SOFTDEP("pre: nvidia");
+/*
+ * nvidia.ko first, so the in-kernel RM backend finds nvidia_get_rm_ops(), and
+ * nvidia-drm, which attaches the GPUs and provides the DRM connectors
+ */
+MODULE_SOFTDEP("pre: nvidia nvidia-drm");
 
-int nvdpcec_shim_param_backend(void)
+const char *nvdpcec_shim_param_backend(void)
 {
 	return backend;
 }

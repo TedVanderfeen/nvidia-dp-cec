@@ -23,14 +23,12 @@
  * Module parameter
  */
 
-enum nvdpcec_backend_param {
-	NVDPCEC_BACKEND_AUTO = 0,   /* in-kernel RM if usable, else helper */
-	NVDPCEC_BACKEND_RM = 1,     /* in-kernel RM only; fail to load otherwise */
-	NVDPCEC_BACKEND_HELPER = 2, /* helper only, even if RM is usable */
-};
-
-/* Value of the "backend" module parameter (read-only after load). */
-int nvdpcec_shim_param_backend(void);
+/*
+ * Value of the "backend" module parameter: a NUL-terminated string, never
+ * NULL, fixed while the module is loaded (charp, 0444, default "rm"). Rust
+ * parses it ("rm" or "helper").
+ */
+const char *nvdpcec_shim_param_backend(void);
 
 /*
  * Kernel control-flow integrity (CONFIG_CFI, called CONFIG_CFI_CLANG before

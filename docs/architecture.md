@@ -37,14 +37,35 @@ lookup and hotplug, `symbol_get`) and contains no logic of its own.
 
 ## Backends
 
-The module picks a backend when it loads. The `backend` module parameter
-overrides the choice: `0` auto (default), `1` RM only, `2` helper only.
+The installer picks the backend once, when it installs the module, and
+writes it to `/etc/modprobe.d/nvidia-dp-cec.conf` as
+`options nvidia_dp_cec backend=rm` or `backend=helper`. With the RM backend
+only the module is installed; with the helper backend the helper and its
+systemd unit are installed too. To decide, it checks:
+
+- the driver: the open kernel modules (`modinfo -F license nvidia` is
+  `Dual MIT/GPL`) on a branch listed by `modinfo -F nvidia_branches` on the
+  built module;
+- the kernel: no kernel control-flow integrity (kCFI, `CONFIG_CFI`).
+
+If both hold it picks the RM backend, otherwise the helper backend.
+
+The module never switches backends at run time. Without the parameter
+(e.g. a manual `insmod`) it uses the RM backend. With `backend=rm` on a
+system that can't use it, the load fails and the kernel log names the cause
+and says to re-run the installer: the closed driver's proprietary taint
+(`EPERM`), nvidia.ko not loaded or too old (`ENOENT`), a driver branch the
+module has not been checked against or a kCFI kernel (`EOPNOTSUPP`). Any
+value other than `rm` or `helper` fails with `EINVAL`.
+
+The module declares `softdep: pre: nvidia nvidia-drm`, so `modprobe` loads
+the NVIDIA driver first.
 
 ### RM backend
 
 Used with the open NVIDIA kernel modules 565 or newer, on a driver branch the
 module has been checked against (565, 570, 575, 580, 590, 595, 610, 615, 620,
-621).
+621; the module lists them in its `nvidia_branches` modinfo field).
 
 - The module looks up `nvidia_get_rm_ops()` at load time with `symbol_get()`;
   it has no build-time or load-time dependency on nvidia.ko and never uses
@@ -53,6 +74,9 @@ module has been checked against (565, 570, 575, 580, 590, 595, 610, 615, 620,
   registers with the RM's DP AUX control, the same path nvidia-modeset uses.
 - It wakes on the driver's DisplayPort IRQ notification, with short polling
   only while a transmit is pending and a 1 s safety poll.
+- The driver only lets it use a GPU once nvidia-drm has opened it. At boot
+  the module can load before that; it then stays loaded, logs that it is
+  waiting, checks again every 5 s, and sets the GPU up when it appears.
 - Nothing runs in userspace.
 
 Because the module holds a reference on nvidia.ko, unload `nvidia-dp-cec`
@@ -61,7 +85,9 @@ before unloading the NVIDIA driver, as with nvidia-modeset.
 ### Helper backend
 
 Used with the closed driver (the only option for Maxwell, Pascal and Volta),
-open drivers 535–560, and kernels with kernel control-flow integrity (kCFI).
+open drivers 535–560 or on a branch outside the RM backend's list, and
+kernels with kernel control-flow integrity (kCFI). It never calls into the
+NVIDIA driver from the kernel.
 
 - The module exposes `/dev/nvidia-dp-cec`, a versioned control device
   (`include/uapi/nvidia-dp-cec.h`, version 1).

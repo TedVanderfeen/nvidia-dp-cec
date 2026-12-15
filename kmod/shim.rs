@@ -12,11 +12,6 @@ use kernel::prelude::*;
 
 use crate::rm::PciAddr;
 
-/// `enum nvdpcec_backend_param`.
-pub(crate) const BACKEND_AUTO: c_int = 0;
-pub(crate) const BACKEND_RM: c_int = 1;
-pub(crate) const BACKEND_HELPER: c_int = 2;
-
 /// Errno values the 6.17 `kernel::error::code` lacks, as returned to C.
 pub(crate) const EPROTO: c_int = -(bindings::EPROTO as c_int);
 pub(crate) const EPROTONOSUPPORT: c_int = -(bindings::EPROTONOSUPPORT as c_int);
@@ -47,7 +42,7 @@ pub(crate) struct RawCec {
 pub(crate) type GetRmOpsFn = unsafe extern "C" fn(rm_ops: *mut c_void) -> u32;
 
 unsafe extern "C" {
-    fn nvdpcec_shim_param_backend() -> c_int;
+    fn nvdpcec_shim_param_backend() -> *const c_char;
     fn nvdpcec_shim_kcfi() -> bool;
     fn nvdpcec_shim_init() -> c_int;
     fn nvdpcec_shim_exit();
@@ -77,10 +72,11 @@ unsafe extern "C" {
     fn nvdpcec_shim_ctl_wake();
 }
 
-/// The `backend` module parameter.
-pub(crate) fn backend_param() -> c_int {
-    // SAFETY: no arguments; reads a parameter fixed after load.
-    unsafe { nvdpcec_shim_param_backend() }
+/// The `backend` module parameter's value.
+pub(crate) fn backend_param() -> &'static [u8] {
+    // SAFETY: the shim returns a NUL-terminated string, never NULL, that is neither changed nor
+    // freed while the module is loaded (a read-only charp parameter).
+    unsafe { core::ffi::CStr::from_ptr(nvdpcec_shim_param_backend().cast()) }.to_bytes()
 }
 
 /// Kernel CFI is enabled (`CONFIG_CFI`/`CONFIG_CFI_CLANG`).

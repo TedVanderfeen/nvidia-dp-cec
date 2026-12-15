@@ -13,7 +13,11 @@ mod logic;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
+mod test_attach;
+#[cfg(test)]
 mod test_aux;
+#[cfg(test)]
+mod test_backend;
 #[cfg(test)]
 mod test_ctl;
 #[cfg(test)]
