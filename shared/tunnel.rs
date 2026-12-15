@@ -31,8 +31,9 @@
 //! good ([`BlockReads`], [`BlockOff`]) when it refuses the block read while
 //! `IRQ_FLAGS` alone can be read in the same check, [`BLOCK_FAILS_MAX`] checks
 //! in a row (a link that is down fails both, which never counts), or when the
-//! block disagrees with single-register reads. Same rules as the helper's
-//! `cect_check()`.
+//! block disagrees with single-register reads. The block read counts as
+//! refused when the adapter replies NACK, RM returns a failing status, or the
+//! DEFER or reply-TIMEOUT retries run out.
 
 use super::aux::{self, AuxBackend, AuxError};
 use super::dpcd::*;
@@ -299,9 +300,10 @@ pub(crate) fn service<B: AuxBackend + ?Sized>(
     let mut r = [0u8; BLOCK_LEN];
     match aux::read(b, BLOCK_FIRST, &mut r) {
         Ok(()) => {}
-        // NACK or an RM error: the adapter may refuse the block, or the link
-        // is down, and then the single-register reads fail too.
-        Err(AuxError::Io(_)) => {
+        // NACK, a failing RM status, or the DEFER or reply-TIMEOUT retries ran
+        // out: the adapter may refuse the block, or the link is down, and then
+        // the single-register reads fail too.
+        Err(AuxError::Io(_) | AuxError::TimedOut(_)) => {
             out.ev = poll(b)?;
             out.rearmed = ensure_state(b, c)?;
             block.fails += 1;

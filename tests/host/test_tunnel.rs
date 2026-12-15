@@ -3,7 +3,7 @@
 //! sequence and the discovery probe.
 
 use crate::fake::*;
-use crate::shared::aux::AuxError;
+use crate::shared::aux::{AuxError, MAX_RETRIES};
 use crate::shared::dpcd::*;
 use crate::shared::tunnel::*;
 use crate::shared::uapi::*;
@@ -437,8 +437,8 @@ fn service_link_down_never_disables_block_reads() {
         f.script(&[NACK, NACK]);
         assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), EIO);
     }
-    // DEFER/timeouts exhausted: transient, not counted either
-    f.script(&[DEFER; 17]);
+    // DEFER/timeouts exhausted in both reads: not counted either
+    f.script(&[DEFER; 2 * (MAX_RETRIES as usize + 1)]);
     assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), ETIMEDOUT);
     // one real refusal is not enough
     f.script(&[NACK]);
@@ -446,5 +446,23 @@ fn service_link_down_never_disables_block_reads() {
     f.reads.clear();
     service(&mut f, &mut blk, &on(), true).unwrap();
     assert_eq!(f.reads, [(CTL, 15)]);
+}
+
+#[test]
+fn service_block_timeouts_fall_back_after_two_checks() {
+    // the block read DEFERs to exhaustion while single-register reads work
+    let mut f = armed();
+    let mut blk = BlockReads::default();
+    f.set(FLAGS, DP_CEC_TX_MESSAGE_SENT);
+    f.script(&[DEFER; MAX_RETRIES as usize + 1]);
+    // the check still happens, with single reads
+    let s = service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!((s.ev.tx, s.block_off), (TxResult::Ok, None));
+    assert_eq!(&f.reads[f.reads.len() - 3..], [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
+    f.script(&[DEFER; MAX_RETRIES as usize + 1]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, Some(BlockOff::Refused));
+    f.reads.clear();
+    service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!(f.reads, [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
 }
 
