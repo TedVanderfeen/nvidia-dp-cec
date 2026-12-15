@@ -11,8 +11,8 @@
 # driver grants that per ioctl through capable(CAP_SYS_ADMIN). It opens
 # /proc/driver/nvidia/version, /dev/nvidiactl, /dev/nvidiaN (major 195:
 # "nvidia" in /proc/devices, "nvidia-frontend" in older drivers such as 535)
-# and /dev/nvidia-dp-cec, and reads /sys/class/drm/*/{edid,connector_id}.
-# Nothing else.
+# and /dev/nvidia-dp-cec. Nothing else: the module looks up the DRM
+# connector itself.
 
 [Unit]
 Description=nvidia-dp-cec helper (DisplayPort CEC tunneling for the NVIDIA driver)

@@ -126,9 +126,17 @@ volume_instances() {
 # reload: load the module with the configured GPU access path and start what
 # unload stopped
 reload() {
-	local ga unit failed=0
+	local ga unit u failed=0
 	need_layout
 	load_cec_users
+	if [ "$DRY_RUN" = 1 ] && [ ${#CEC_STOPPED_USERS[@]} -eq 0 ]; then
+		# a dry unload records nothing: list whose cecd a real unload stops
+		for u in $(session_users); do
+			if user_systemctl "$u" is-active -q cecd.service 2>/dev/null; then
+				CEC_STOPPED_USERS+=("$u")
+			fi
+		done
+	fi
 	ga=$(configured_gpu_access)
 	if [ "$LAYOUT" = steamos ]; then
 		# insmod of /home/.nvidia-dp-cec/modules/$(uname -r) with gpu_access.env
@@ -150,6 +158,7 @@ reload() {
 	for unit in $(volume_instances); do
 		run systemctl start "$unit" || say "warning: could not start $unit"
 	done
+	[ "$DRY_RUN" = 0 ] || say "would also start each nvidia-dp-cec-volume@ instance this install enables"
 	start_cec_users
 }
 
