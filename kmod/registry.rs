@@ -6,7 +6,9 @@
 //!
 //! - **[`KAdapter`]:** the `priv` of every `nvdpcec_rs_adap_*` call, for both GPU access paths.
 //!   Its [`Link`] says which path's adapter it is ([`KernelLink`] or [`UserspaceLink`]); the
-//!   callbacks match on it (a static dispatch: no function pointers, no global switch).
+//!   callbacks match on it (a static dispatch: no function pointers, no global switch). It keeps
+//!   the display facts the adapter was registered with, for the debugfs status
+//!   (`nvdpcec_rs_adap_status`, [`discover::adapter_status`]).
 //! - **[`ShimAdapter`]:** a registered `/dev/cecN` ([`Cec`]) together with its boxed
 //!   [`KAdapter`], unregistered before the box is freed. It is the only place that registers a
 //!   `priv` with the shim.
@@ -21,7 +23,8 @@
 //! # Locking
 //!
 //! The CEC framework calls the callbacks with its adapter lock held; they take only the link's
-//! own lock (kernel: the adapter's `io`) or the userspace GPU access's queue spinlock. [`Cec`]
+//! own lock (kernel: the adapter's `io`) or the userspace GPU access's queue spinlock, and
+//! `adap_status` takes none (it reads [`KAdapter`]'s facts, which never change). [`Cec`]
 //! calls and [`ShimAdapter::unregister`] take the adapter lock, so they run with at most the
 //! path's state mutex held.
 
@@ -31,7 +34,7 @@ use kernel::ffi::c_int;
 use kernel::prelude::*;
 
 use crate::kernel_gpu::{KernelGpuAccess, KernelLink};
-use crate::logic::discover::{Connector, Lookup, NAME_LEN};
+use crate::logic::discover::{self, Connector, Lookup, NAME_LEN};
 use crate::logic::registry::Registrar;
 use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::engine::{AdapterId, DisplayFacts, Request};
@@ -76,11 +79,13 @@ pub(crate) struct KAdapter {
     link: Link,
     /// The adapter's name (`/dev/cecN`'s adapter name), NUL-terminated.
     name: [u8; NAME_LEN],
+    /// The display facts it was registered with (a change of CEC caps registers it again).
+    facts: DisplayFacts,
 }
 
 impl KAdapter {
-    pub(crate) fn new(link: Link, name: [u8; NAME_LEN]) -> Self {
-        KAdapter { link, name }
+    pub(crate) fn new(link: Link, name: [u8; NAME_LEN], facts: DisplayFacts) -> Self {
+        KAdapter { link, name, facts }
     }
 }
 
@@ -187,7 +192,7 @@ impl Registrar for ShimRegistrar {
             LinkKind::Userspace(access) => Link::Userspace(UserspaceLink::new(access, id)),
         };
         let adapter =
-            KBox::new(KAdapter::new(link, *name), GFP_KERNEL).map_err(|_| ENOMEM.to_errno())?;
+            KBox::new(KAdapter::new(link, *name, *d), GFP_KERNEL).map_err(|_| ENOMEM.to_errno())?;
         // As drm_dp_cec_attach().
         let desc = CecDesc {
             name: adapter.name.as_ptr().cast(),
@@ -293,4 +298,16 @@ extern "C" fn nvdpcec_rs_adap_transmit(
     // SAFETY: the shim passes the adapter's `priv` (see above).
     let a = unsafe { kadapter(priv_) };
     errno(a.link.request(Request::Transmit { attempts, msg }), true)
+}
+
+#[no_mangle]
+extern "C" fn nvdpcec_rs_adap_status(priv_: *mut c_void, buf: *mut u8, len: usize) -> usize {
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: the shim passes a buffer of `len` bytes that it owns for the call.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    // SAFETY: the shim passes the adapter's `priv` (see above).
+    let a = unsafe { kadapter(priv_) };
+    discover::adapter_status(&a.facts, out)
 }

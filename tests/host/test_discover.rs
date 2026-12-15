@@ -5,6 +5,8 @@
 use crate::logic::discover::*;
 use Registration::{Pending, WithConnector, WithoutConnector};
 use crate::shared::edid::EDID_BLOCK;
+use crate::shared::engine::DisplayFacts;
+use crate::shared::host::PciAddr;
 
 #[test]
 fn adapter_names() {
@@ -133,4 +135,45 @@ fn no_drm_device_waits_without_running_the_connector_clock() {
 fn several_matching_connectors_register_without_waiting() {
     let mut s = Slot::default();
     assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::Ambiguous))), Action::Register);
+}
+
+fn branch() -> DisplayFacts {
+    DisplayFacts {
+        pci: PciAddr { domain: 0, bus: 1, devfn: 0 },
+        display_id: 0x100,
+        cec_cap: 0x07,
+        dpcd_rev: 0x14,
+        hdmi_branch: true,
+        ident: [0x00, 0x1c, 0xf8, b'1', b'7', b'5', b'b', 0, 0, 0x21, 0x07, 0x10],
+    }
+}
+
+#[test]
+fn adapter_status_shows_the_identity_as_drm_does() {
+    let mut buf = [0u8; 192];
+    let n = adapter_status(&branch(), &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..n]).unwrap(),
+        "OUI: 00-1c-f8\nID: 175b\nHW Rev: 2.1\nFW/SW Rev: 7.16 (0x07.0x10)\nDPCD Rev: 1.4\n\
+         CEC Caps: 0x07\nDevice: DP-HDMI branch\n"
+    );
+
+    // Non-printable ID bytes escaped; a sink's identity.
+    let d = DisplayFacts {
+        hdmi_branch: false,
+        ident: [0xab, 0, 0, b'a', 0x01, b'\\', b' ', b'z', b'9', 0, 0, 0],
+        ..branch()
+    };
+    let n = adapter_status(&d, &mut buf);
+    let s = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(s.starts_with("OUI: ab-00-00\nID: a\\001\\134 z9\nHW Rev: 0.0\n"), "{s}");
+    assert!(s.ends_with("Device: sink\n"), "{s}");
+}
+
+#[test]
+fn adapter_status_truncates_to_the_buffer() {
+    let mut buf = [0xeeu8; 10];
+    assert_eq!(adapter_status(&branch(), &mut buf[..8]), 8);
+    assert_eq!(&buf[..8], b"OUI: 00-");
+    assert_eq!(buf[8], 0xee);
 }

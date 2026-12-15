@@ -156,9 +156,15 @@ also waits while the GPU has no DRM card, re-registers when the CEC
 capabilities change, and unregisters a display missing for 1 s. Its kernel
 effects go through `Registrar`; the kernel side is `ShimRegistrar` in
 `kmod/registry.rs`. Each adapter's callback data there is a `KAdapter`
-holding the adapter's name and a `Link`, `Link::Kernel` (`KernelLink`) or
-`Link::Userspace` (`UserspaceLink`); the CEC callbacks (`nvdpcec_rs_adap_*`)
-dispatch on it in one place, which also applies the errno rules.
+holding the adapter's name, a `Link`, `Link::Kernel` (`KernelLink`) or
+`Link::Userspace` (`UserspaceLink`), and the `DisplayFacts` it was registered
+with; the CEC callbacks (`nvdpcec_rs_adap_*`) dispatch on it in one place,
+which also applies the errno rules. `adap_status` (debugfs
+`/sys/kernel/debug/cec/cecN/status`) formats those facts in Rust
+(`discover::adapter_status`: OUI, ID, HW and FW revision as
+`drm_dp_cec.c` prints them, DPCD revision, CEC capabilities), with no AUX
+transaction and no lock; the shim's callback only passes the text to
+`seq_write`.
 
 **Kernel GPU access** (`kmod/kernel_gpu.rs`, `kmod/rm/`): `KernelGpuAccess`
 owns the RM session, `Signals` and `KernelState` (the engine and the

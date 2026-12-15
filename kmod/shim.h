@@ -124,6 +124,12 @@ int nvdpcec_rs_adap_monitor_all(void *priv, bool enable);
  */
 int nvdpcec_rs_adap_log_addr(void *priv, u16 mask, bool addr_valid);
 int nvdpcec_rs_adap_transmit(void *priv, u8 attempts, const u8 *msg, u8 len);
+/*
+ * adap_status() (debugfs /sys/kernel/debug/cec/cecN/status): writes the
+ * adapter's status lines into buf[0..len) and returns their length (no NUL),
+ * truncated to fit. Takes no lock and does no AUX I/O.
+ */
+size_t nvdpcec_rs_adap_status(void *priv, char *buf, size_t len);
 
 /* -------------------------------------------------------------------------
  * NVIDIA RM entry point (tracker F17, D19; AGENTS.md rule 5)

@@ -2,8 +2,9 @@
 
 //! Adapter bookkeeping of the display registration, for both GPU access
 //! paths: the adapter name and physical address, when an adapter is registered
-//! relative to its DRM connector ([`Slot::seen`]), and when an adapter whose
-//! display went away is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`).
+//! relative to its DRM connector ([`Slot::seen`]), when an adapter whose
+//! display went away is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`,
+//! [`Slot::missing`]), and the adapter's debugfs status ([`adapter_status`]).
 //!
 //! # Connector info
 //!
@@ -24,6 +25,7 @@
 use core::fmt::{self, Write};
 
 use crate::shared::edid;
+use crate::shared::engine::DisplayFacts;
 
 /// Size of a CEC adapter name buffer, NUL included (`struct cec_adapter`
 /// `name`).
@@ -44,22 +46,17 @@ pub(crate) fn phys_addr(edid: &[u8]) -> u16 {
     edid::phys_addr(edid).unwrap_or(PHYS_ADDR_INVALID)
 }
 
-/// Writes into a fixed buffer, silently truncating; one byte stays free for
-/// the NUL.
-struct NameBuf {
-    buf: [u8; NAME_LEN],
+/// Writes into a byte buffer, silently truncating.
+struct SliceBuf<'a> {
+    buf: &'a mut [u8],
     len: usize,
 }
 
-impl Write for NameBuf {
+impl Write for SliceBuf<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for &b in s.as_bytes() {
-            if self.len + 1 >= NAME_LEN {
-                break;
-            }
-            self.buf[self.len] = b;
-            self.len += 1;
-        }
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
         Ok(())
     }
 }
@@ -69,7 +66,9 @@ impl Write for NameBuf {
 /// `"NVIDIA DP 0x<display id>"`. `connector` is the connector name such as
 /// `b"DP-1"`, up to its first NUL. Returns a NUL-terminated buffer.
 pub(crate) fn adapter_name(connector: Option<&[u8]>, display_id: u32) -> [u8; NAME_LEN] {
-    let mut n = NameBuf { buf: [0; NAME_LEN], len: 0 };
+    let mut buf = [0; NAME_LEN];
+    // One byte stays free for the NUL.
+    let mut n = SliceBuf { buf: &mut buf[..NAME_LEN - 1], len: 0 };
     let conn = connector.map(|c| {
         let end = c.iter().position(|&b| b == 0).unwrap_or(c.len()).min(20);
         &c[..end]
@@ -88,7 +87,43 @@ pub(crate) fn adapter_name(connector: Option<&[u8]>, display_id: u32) -> [u8; NA
             let _ = write!(n, "NVIDIA DP {:#x}", display_id);
         }
     }
-    n.buf
+    buf
+}
+
+/// The adapter's lines in its debugfs status (`/sys/kernel/debug/cec/cecN/status`, the
+/// `adap_status` callback), from the facts it was registered with, without AUX: written to
+/// `out`, truncated to fit; returns the length. As `drm_dp_cec_adap_status()`: OUI, ID (non-
+/// printable bytes as `\ooo`), HW revision, and the FW/SW revision in decimal and hex ("at least
+/// one vendor always reports this in hex"); then the DPCD revision, the CEC capabilities
+/// (`0x3000`) and whether the identity is a DP-HDMI branch's or the sink's.
+pub(crate) fn adapter_status(d: &DisplayFacts, out: &mut [u8]) -> usize {
+    let mut w = SliceBuf { buf: out, len: 0 };
+    let id = &d.ident;
+    // Writing to a SliceBuf never fails.
+    let _ = write!(w, "OUI: {:02x}-{:02x}-{:02x}\nID: ", id[0], id[1], id[2]);
+    let dev = &id[3..9];
+    for &b in &dev[..dev.iter().position(|&b| b == 0).unwrap_or(dev.len())] {
+        let _ = if (b.is_ascii_graphic() && b != b'\\') || b == b' ' {
+            w.write_char(char::from(b))
+        } else {
+            write!(w, "\\{:03o}", b)
+        };
+    }
+    let _ = write!(
+        w,
+        "\nHW Rev: {}.{}\nFW/SW Rev: {}.{} ({:#04x}.{:#04x})\nDPCD Rev: {}.{}\nCEC Caps: {:#04x}\nDevice: {}\n",
+        id[9] >> 4,
+        id[9] & 0xf,
+        id[10],
+        id[11],
+        id[10],
+        id[11],
+        d.dpcd_rev >> 4,
+        d.dpcd_rev & 0xf,
+        d.cec_cap,
+        if d.hdmi_branch { "DP-HDMI branch" } else { "sink" }
+    );
+    w.len
 }
 
 /// The name in a NUL-terminated buffer from [`adapter_name`], as text.

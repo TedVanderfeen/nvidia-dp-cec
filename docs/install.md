@@ -276,6 +276,7 @@ Where to look:
 ```bash
 journalctl -k -g nvidia_dp_cec                 # the module: GPU access path, GPUs, adapters, refusals
 cec-ctl -d0                                    # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
+sudo cat /sys/kernel/debug/cec/cec0/status     # /dev/cec0's state, then the adapter chip: OUI, ID, HW and FW revision
 journalctl -u nvidia-dp-cec-helper             # the helper (userspace GPU access)
 systemctl status nvidia-dp-cec-load            # SteamOS: loading at boot
 systemctl status 'nvidia-dp-cec-volume@*'      # TV volume drop-in

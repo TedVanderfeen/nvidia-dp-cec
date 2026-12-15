@@ -25,6 +25,7 @@
 #include <linux/panic.h>
 #include <linux/pci.h>
 #include <linux/poll.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -146,11 +147,20 @@ static int nvdpcec_cec_transmit(struct cec_adapter *adap, u8 attempts, u32 signa
 	return nvdpcec_rs_adap_transmit(cec_get_drvdata(adap), attempts, msg->msg, msg->len);
 }
 
+static void nvdpcec_cec_status(struct cec_adapter *adap, struct seq_file *file)
+{
+	char buf[192];
+	size_t n = nvdpcec_rs_adap_status(cec_get_drvdata(adap), buf, sizeof(buf));
+
+	seq_write(file, buf, n);
+}
+
 static const struct cec_adap_ops nvdpcec_cec_ops = {
 	.adap_enable = nvdpcec_cec_enable,
 	.adap_monitor_all_enable = nvdpcec_cec_monitor_all_enable,
 	.adap_log_addr = nvdpcec_cec_log_addr,
 	.adap_transmit = nvdpcec_cec_transmit,
+	.adap_status = nvdpcec_cec_status,
 };
 
 struct nvdpcec_cec *nvdpcec_shim_cec_add(const struct nvdpcec_cec_desc *desc, void *priv,
