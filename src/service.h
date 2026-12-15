@@ -9,7 +9,11 @@
 
 #define SERVICE_CTL_DEVICE "/dev/nvidia-dp-cec"
 
-#define SERVICE_POLL_MS 20          /* while tunneling is enabled (tracker F6) */
+#define SERVICE_POLL_MS 20          /* while tunneling is enabled without DP IRQ events
+                                       (tracker F6), or while a transmit is pending */
+#define SERVICE_IRQ_SAFETY_MS 1000  /* safety poll when DP IRQ events are armed (F16) */
+#define SERVICE_IRQ_MAX_MISSES 3    /* consecutive unannounced adapter events before
+                                       falling back to SERVICE_POLL_MS */
 #define SERVICE_IDLE_MS 1000        /* nothing enabled */
 #define SERVICE_STATE_CHECK_MS 1000 /* re-arm check (cect_ensure_state) */
 #define SERVICE_RESCAN_MS 5000      /* hotplug / EDID changes */

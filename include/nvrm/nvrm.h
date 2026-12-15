@@ -22,6 +22,7 @@
 #define NV_IOCTL_BASE 200
 #define NV_ESC_CARD_INFO         (NV_IOCTL_BASE + 0)
 #define NV_ESC_REGISTER_FD       (NV_IOCTL_BASE + 1)
+#define NV_ESC_ALLOC_OS_EVENT    (NV_IOCTL_BASE + 6)
 #define NV_ESC_CHECK_VERSION_STR (NV_IOCTL_BASE + 10)
 #define NV_ESC_ATTACH_GPUS_TO_FD (NV_IOCTL_BASE + 12)
 
@@ -29,6 +30,7 @@
 #define NV_ESC_RM_FREE    0x29
 #define NV_ESC_RM_CONTROL 0x2A
 #define NV_ESC_RM_ALLOC   0x2B
+#define NV_ESC_RM_GET_EVENT_DATA 0x52
 
 /* src/common/sdk/nvidia/inc/nvstatuscodes.h */
 #define NV_OK                            0x00000000u
@@ -74,6 +76,32 @@ struct nv_ioctl_register_fd {
 	int ctl_fd;
 };
 
+/*
+ * kernel-open/common/inc/nv-ioctl.h: nv_ioctl_alloc_os_event_t. Issued on the
+ * file that should be signalled; fd only names it in later NV01_EVENT_OS_EVENT
+ * allocations.
+ */
+struct nv_ioctl_alloc_os_event {
+	uint32_t h_client;
+	uint32_t h_device;
+	uint32_t fd;
+	uint32_t status;
+};
+
+/* src/common/sdk/nvidia/inc/nvos.h: NvUnixEvent, NVOS41_PARAMETERS (get event data) */
+struct nv_unix_event {
+	uint32_t h_object;
+	uint32_t notify_index;
+	uint32_t info32;
+	uint16_t info16;
+};
+
+struct nvos41_parameters {
+	uint64_t p_event;
+	uint32_t more_events;
+	uint32_t status;
+};
+
 /* src/common/sdk/nvidia/inc/nvos.h: NVOS00_PARAMETERS (free) */
 struct nvos00_parameters {
 	uint32_t h_root;
@@ -110,6 +138,36 @@ struct nvos54_parameters {
 #define NV01_ROOT_CLIENT    0x00000041u
 #define NV01_DEVICE_0       0x00000080u
 #define NV04_DISPLAY_COMMON 0x00000073u
+#define NV20_SUBDEVICE_0    0x00002080u
+#define NV01_EVENT_OS_EVENT 0x00000079u /* src/nvidia/generated/g_allclasses.h */
+
+/* src/common/sdk/nvidia/inc/class/cl2080.h */
+struct nv2080_alloc_parameters {
+	uint32_t sub_device_id;
+};
+
+/* src/common/sdk/nvidia/inc/class/cl0005.h; data carries the OS event fd */
+struct nv0005_alloc_parameters {
+	uint32_t h_parent_client;
+	uint32_t h_src_resource;
+	uint32_t h_class;
+	uint32_t notify_index;
+	uint64_t data;
+};
+
+/* src/common/sdk/nvidia/inc/class/cl2080_notification.h */
+#define NV2080_NOTIFIERS_DP_IRQ 7u /* DisplayPort IRQ_HPD (short pulse) */
+
+/* src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080event.h */
+#define NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION 0x20800301u
+#define NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT 0x00000002u
+struct nv2080_ctrl_event_set_notification_params {
+	uint32_t event;
+	uint32_t action;
+	uint8_t b_notify_state;
+	uint32_t info32;
+	uint16_t info16;
+};
 
 /* src/common/sdk/nvidia/inc/class/cl0080.h */
 struct nv0080_alloc_parameters {
@@ -215,6 +273,12 @@ struct nv0073_ctrl_dp_auxch_ctrl_params {
 static_assert(sizeof(struct nv_pci_info) == 12, "nv_pci_info_t");
 static_assert(sizeof(struct nv_ioctl_card_info) == 72, "nv_ioctl_card_info_t");
 static_assert(sizeof(struct nv_ioctl_rm_api_version) == 72, "nv_ioctl_rm_api_version_t");
+static_assert(sizeof(struct nv_ioctl_alloc_os_event) == 16, "nv_ioctl_alloc_os_event_t");
+static_assert(sizeof(struct nv_unix_event) == 16, "NvUnixEvent");
+static_assert(sizeof(struct nvos41_parameters) == 16, "NVOS41_PARAMETERS");
+static_assert(sizeof(struct nv2080_alloc_parameters) == 4, "NV2080_ALLOC_PARAMETERS");
+static_assert(sizeof(struct nv0005_alloc_parameters) == 24, "NV0005_ALLOC_PARAMETERS");
+static_assert(sizeof(struct nv2080_ctrl_event_set_notification_params) == 20, "NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS");
 static_assert(sizeof(struct nvos00_parameters) == 16, "NVOS00_PARAMETERS");
 static_assert(sizeof(struct nvos64_parameters) == 48, "NVOS64_PARAMETERS");
 static_assert(sizeof(struct nvos54_parameters) == 32, "NVOS54_PARAMETERS");

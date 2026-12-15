@@ -40,6 +40,8 @@ static struct {
 	int ctl;
 	struct adapter adapters[DISCOVER_MAX];
 	struct dp_display scan[DISCOVER_MAX];
+	bool irq;              /* RM signals DP IRQ_HPD on rm.ctl_fd (F16) */
+	unsigned irq_misses;   /* consecutive adapter events found without an IRQ */
 } svc;
 
 static volatile sig_atomic_t stop;
@@ -253,7 +255,8 @@ static void handle_request(const struct nvdpcec_request *r)
 		log_warn("adapter %u: request %u failed: %s", a->id, r->type, strerror(-ret));
 }
 
-static void poll_adapter(struct adapter *a)
+/* Returns true if the adapter had something to report (an IRQ should have fired). */
+static bool poll_adapter(struct adapter *a)
 {
 	static const uint32_t tx_status[] = {
 		[CECT_TX_OK] = NVDPCEC_TX_OK,
@@ -267,7 +270,7 @@ static void poll_adapter(struct adapter *a)
 	if (ret) {
 		if (a->poll_errors++ == 0)
 			log_warn("adapter %u: poll failed: %s", a->id, strerror(-ret));
-		return;
+		return false;
 	}
 	if (a->poll_errors) {
 		log_info("adapter %u: polling recovered after %u errors", a->id, a->poll_errors);
@@ -291,6 +294,24 @@ static void poll_adapter(struct adapter *a)
 		log_warn("adapter %u: no transmit result from the adapter", a->id);
 		tx_done(a, NVDPCEC_TX_ERROR);
 	}
+	return ev.rx || ev.rx_overflow || ev.tx != CECT_TX_NONE;
+}
+
+/*
+ * A safety poll found adapter events no IRQ announced. One can race the IRQ;
+ * several in a row mean IRQs do not reach us (driver, adapter or no DP
+ * library servicing the sink), so poll like before.
+ */
+static void irq_missed(void)
+{
+	struct pollfd p = { .fd = svc.rm.ctl_fd, .events = POLLIN };
+
+	if (poll(&p, 1, 0) > 0)
+		return; /* the IRQ is just late */
+	if (++svc.irq_misses < SERVICE_IRQ_MAX_MISSES)
+		return;
+	log_warn("DisplayPort IRQ events are not arriving; polling every %d ms", SERVICE_POLL_MS);
+	svc.irq = false;
 }
 
 static void shutdown_adapters(void)
@@ -310,7 +331,7 @@ int service_run(void)
 {
 	struct nvdpcec_hello hello = { .version = NVDPCEC_UAPI_VERSION };
 	struct sigaction sa = { .sa_handler = on_signal };
-	double next_check = 0, next_scan = 0;
+	double next_check = 0, next_scan = 0, next_poll = 0;
 	int rc = 0;
 
 	if (geteuid() != 0) {
@@ -336,27 +357,50 @@ int service_run(void)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	log_info("nvidia-dp-cec helper running (NVIDIA driver %s)", svc.rm.version);
+	svc.irq = rm_dp_irq_arm(&svc.rm) > 0;
+	if (svc.irq)
+		log_info("using DisplayPort IRQ events");
+	else
+		log_warn("DisplayPort IRQ events unavailable; polling every %d ms", SERVICE_POLL_MS);
 
 	while (!stop) {
-		struct pollfd pfd = { .fd = svc.ctl, .events = POLLIN };
-		bool any_enabled = false;
+		struct pollfd pfd[2] = {
+			{ .fd = svc.ctl, .events = POLLIN },
+			{ .fd = svc.rm.ctl_fd, .events = POLLIN },
+		};
+		bool any_enabled = false, any_tx = false, irq = false;
 		double t = now_s();
+		int timeout;
 
 		if (t >= next_scan) {
 			rescan();
 			next_scan = t + SERVICE_RESCAN_MS / 1000.0;
 		}
-		for (unsigned i = 0; i < DISCOVER_MAX; i++)
-			any_enabled |= svc.adapters[i].used && svc.adapters[i].enabled;
+		for (unsigned i = 0; i < DISCOVER_MAX; i++) {
+			struct adapter *a = &svc.adapters[i];
 
-		if (poll(&pfd, 1, any_enabled ? SERVICE_POLL_MS : SERVICE_IDLE_MS) < 0) {
+			any_enabled |= a->used && a->enabled;
+			any_tx |= a->used && a->enabled && a->tx_pending;
+		}
+		if (!any_enabled)
+			timeout = SERVICE_IDLE_MS;
+		else if (!svc.irq || any_tx)
+			timeout = SERVICE_POLL_MS;
+		else
+			timeout = t >= next_poll ? 0 : (int)((next_poll - t) * 1000.0) + 1;
+
+		if (poll(pfd, svc.irq ? 2 : 1, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			log_err("poll: %s", strerror(errno));
 			rc = 1;
 			break;
 		}
-		if (pfd.revents & POLLIN) {
+		if (svc.irq && (pfd[1].revents & POLLIN)) {
+			rm_events_drain(&svc.rm);
+			irq = true;
+		}
+		if (pfd[0].revents & POLLIN) {
 			struct nvdpcec_request req[8];
 			ssize_t n = read(svc.ctl, req, sizeof(req));
 
@@ -365,11 +409,20 @@ int service_run(void)
 		}
 
 		t = now_s();
-		for (unsigned i = 0; i < DISCOVER_MAX; i++) {
-			struct adapter *a = &svc.adapters[i];
+		if (!svc.irq || irq || any_tx || t >= next_poll) {
+			bool found = false;
 
-			if (a->used && a->enabled)
-				poll_adapter(a);
+			for (unsigned i = 0; i < DISCOVER_MAX; i++) {
+				struct adapter *a = &svc.adapters[i];
+
+				if (a->used && a->enabled)
+					found |= poll_adapter(a);
+			}
+			if (svc.irq && !irq && !any_tx && found)
+				irq_missed();
+			else if (irq && found)
+				svc.irq_misses = 0;
+			next_poll = t + SERVICE_IRQ_SAFETY_MS / 1000.0;
 		}
 		if (t >= next_check) {
 			for (unsigned i = 0; i < DISCOVER_MAX; i++) {

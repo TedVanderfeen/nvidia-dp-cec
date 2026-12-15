@@ -276,6 +276,76 @@ int rm_open(struct rm *rm)
 	return 0;
 }
 
+static int gpu_arm_dp_irq(struct rm *rm, struct rm_gpu *gpu)
+{
+	struct nv2080_alloc_parameters sub = { .sub_device_id = gpu->sub_device_instance };
+	struct nv0005_alloc_parameters ev = {
+		.h_parent_client = rm->h_client,
+		.h_class = NV01_EVENT_OS_EVENT,
+		.notify_index = NV2080_NOTIFIERS_DP_IRQ,
+		.data = (uint64_t)rm->ctl_fd,
+	};
+	struct nv2080_ctrl_event_set_notification_params sn = {
+		.event = NV2080_NOTIFIERS_DP_IRQ,
+		.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT,
+	};
+	uint32_t h_event, st;
+	int ret;
+
+	if (!gpu->h_subdev) {
+		ret = rm_alloc(rm, gpu->h_device, NV20_SUBDEVICE_0, &sub, sizeof(sub), &gpu->h_subdev);
+		if (ret)
+			return ret;
+	}
+	ev.h_src_resource = gpu->h_subdev;
+	ret = rm_alloc(rm, gpu->h_subdev, NV01_EVENT_OS_EVENT, &ev, sizeof(ev), &h_event);
+	if (ret)
+		return ret;
+	st = rm_ctrl(rm, gpu->h_subdev, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &sn, sizeof(sn));
+	if (st != NV_OK) {
+		log_err("GPU 0x%x: enabling DisplayPort IRQ events: status 0x%x", gpu->gpu_id, st);
+		rm_free(rm, gpu->h_subdev, h_event);
+		return -EIO;
+	}
+	return 0;
+}
+
+unsigned rm_dp_irq_arm(struct rm *rm)
+{
+	struct nv_ioctl_alloc_os_event os = { .h_client = rm->h_client, .fd = (uint32_t)rm->ctl_fd };
+	unsigned n = 0;
+	int ret = nv_ioctl(rm->ctl_fd, NV_ESC_ALLOC_OS_EVENT, &os, sizeof(os));
+
+	if (ret || os.status != NV_OK) {
+		log_err("RM OS event setup failed: %s (status 0x%x)", ret ? strerror(-ret) : "rejected",
+			os.status);
+		return 0;
+	}
+	for (unsigned i = 0; i < rm->n_gpus; i++) {
+		struct rm_gpu *gpu = &rm->gpus[i];
+
+		if (gpu->h_disp && gpu_arm_dp_irq(rm, gpu) == 0)
+			n++;
+	}
+	return n;
+}
+
+unsigned rm_events_drain(struct rm *rm)
+{
+	unsigned n = 0;
+
+	for (;;) {
+		struct nv_unix_event ev;
+		struct nvos41_parameters p = { .p_event = (uintptr_t)&ev };
+
+		if (nv_ioctl(rm->ctl_fd, NV_ESC_RM_GET_EVENT_DATA, &p, sizeof(p)) || p.status != NV_OK)
+			return n;
+		n++;
+		if (!p.more_events)
+			return n;
+	}
+}
+
 void rm_close(struct rm *rm)
 {
 	if (rm->ctl_fd >= 0 && rm->h_client)
