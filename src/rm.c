@@ -190,7 +190,7 @@ int rm_open(struct rm *rm)
 	struct nv_ioctl_card_info cards[RM_MAX_GPUS];
 	struct nv_ioctl_rm_api_version ver = { .cmd = NV_RM_API_VERSION_CMD_STRICT };
 	uint32_t ids[RM_MAX_GPUS];
-	unsigned major, n_ids = 0, n_ok = 0;
+	unsigned major = 0, n_ids = 0, n_ok = 0;
 	int ret;
 
 	memset(rm, 0, sizeof(*rm));

@@ -41,7 +41,7 @@ static void card(unsigned n, const char *pci)
 	dir(rel);
 	snprintf(target, sizeof(target), "%s/pci/%s", root, pci);
 	snprintf(link, sizeof(link), "%s/card%u/device", root, n);
-	symlink(target, link);
+	CHECK(symlink(target, link) == 0);
 }
 
 static void connector(const char *name, const uint8_t *edid, size_t len, const char *id)
