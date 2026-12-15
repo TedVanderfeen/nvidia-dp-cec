@@ -144,8 +144,9 @@ impl kernel::Module for NvidiaDpCec {
                 Ok(rm) => Backend::Rm(rm),
                 Err(why) => {
                     pr_err!(
-                        "backend=rm: the in-kernel RM backend can't run: {}. Re-run the \
-                         nvidia-dp-cec installer to pick the backend for this driver and kernel\n",
+                        "backend=rm: the in-kernel RM backend can't run: {}. To pick the backend \
+                         for this driver and kernel, re-run packaging/steamos/install.sh on \
+                         SteamOS or run nvidia-dp-cec-check on Arch\n",
                         format_args!("{}", why)
                     );
                     return Err(why.errno());

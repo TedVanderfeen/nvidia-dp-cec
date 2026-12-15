@@ -30,7 +30,8 @@ time.
   Anything else, including the removed `0`/`1`/`2` and `auto`, fails the load
   with `-EINVAL`.
 - **`backend=rm` refuses to load** when RM can't be used, with an error that
-  names the cause and says to re-run the installer: proprietary taint
+  names the cause and says to re-run `packaging/steamos/install.sh` (SteamOS)
+  or run `nvidia-dp-cec-check` (Arch): proprietary taint
   `-EPERM`; `nvidia_get_rm_ops` missing or not GPL-only `-ENOENT`; branch not
   allowlisted or a kCFI kernel `-EOPNOTSUPP`. Never fall back to the helper.
   No GPU attached yet (nvidia-drm hasn't opened it, e.g. at boot) is not a

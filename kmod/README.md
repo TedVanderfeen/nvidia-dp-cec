@@ -15,7 +15,7 @@
 | `Kbuild`, `Makefile` | Build |
 
 The backend is the `backend` parameter, a string the installer sets once in modprobe.d (`options nvidia_dp_cec backend=rm|helper`, tracker D21); the module never switches at run time:
-- `rm` (default): in-kernel RM. If the driver or kernel can't be used, the load fails with an error naming the cause and asking to re-run the installer: proprietary taint `EPERM`; `nvidia_get_rm_ops` missing or not GPL-only `ENOENT`; driver branch not in `nvidia_branches`, or kernel CFI, `EOPNOTSUPP`.
+- `rm` (default): in-kernel RM. If the driver or kernel can't be used, the load fails with an error naming the cause and saying how to pick the backend again (SteamOS: re-run `packaging/steamos/install.sh`; Arch: run `nvidia-dp-cec-check`): proprietary taint `EPERM`; `nvidia_get_rm_ops` missing or not GPL-only `ENOENT`; driver branch not in `nvidia_branches`, or kernel CFI, `EOPNOTSUPP`.
 - `helper`: only `/dev/nvidia-dp-cec`; RM is never touched.
 - Anything else fails the load with `EINVAL`.
 

@@ -55,7 +55,8 @@ If both hold it picks the RM backend, otherwise the helper backend.
 The module never switches backends at run time. Without the parameter
 (e.g. a manual `insmod`) it uses the RM backend. With `backend=rm` on a
 system that can't use it, the load fails and the kernel log names the cause
-and says to re-run the installer (on Arch: run `nvidia-dp-cec-check`): the closed driver's proprietary taint
+and says how to pick the backend again (on SteamOS re-run
+`packaging/steamos/install.sh`, on Arch run `nvidia-dp-cec-check`): the closed driver's proprietary taint
 (`EPERM`), nvidia.ko not loaded or too old (`ENOENT`), a driver branch the
 module has not been checked against or a kCFI kernel (`EOPNOTSUPP`). Any
 value other than `rm` or `helper` fails with `EINVAL`.
