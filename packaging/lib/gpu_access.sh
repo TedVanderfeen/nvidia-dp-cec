@@ -69,6 +69,8 @@ modprobe_gpu_access() {
 SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 SIG_ENFORCE=/sys/module/module/parameters/sig_enforce
 LOCKDOWN=/sys/kernel/security/lockdown
+MOK_VARS=/sys/firmware/efi/mok-variables
+EFIVARS=/sys/firmware/efi/efivars
 DKMS_FRAMEWORK=/etc/dkms/framework.conf
 
 SECURE_BOOT_ABORT="Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing."
@@ -139,16 +141,38 @@ dkms_signing_key() {
 	done
 }
 
+# hex_bytes FILE: FILE's bytes as " xx xx ... " (matches align to bytes)
+hex_bytes() {
+	od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' '
+}
+
+# mok_listed CERT: CERT (DER) is in the Machine Owner Key list shim hands
+# the kernel (MokListRT, as EFI_SIGNATURE_LISTs holding the DER verbatim).
+# For systems without mokutil, such as SteamOS.
+mok_listed() {
+	local cert f
+	cert=$(hex_bytes "$1")
+	[ "${#cert}" -gt 1 ] || return 1
+	for f in "$MOK_VARS"/MokListRT* "$EFIVARS"/MokListRT*-605dab50-e046-4300-abb6-3dd810dd8b23; do
+		[ -r "$f" ] || continue
+		case $(hex_bytes "$f") in
+		*"$cert"*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # signing_key_enrolled KEY CERT: the build can sign with KEY and its
-# certificate CERT (DER) is enrolled as a Machine Owner Key (mokutil
-# --test-key). Sets KEY_NOTE when that cannot be checked or the enrollment
-# is still pending.
+# certificate CERT (DER) is enrolled as a Machine Owner Key: mokutil
+# --test-key, else the MokListRT variables. Sets KEY_NOTE when the
+# enrollment is missing or still pending.
 signing_key_enrolled() {
 	local out
 	KEY_NOTE=''
 	[ -n "$1" ] && [ -e "$1" ] && [ -r "$2" ] || return 1
 	if ! command -v mokutil >/dev/null; then
-		KEY_NOTE="mokutil is needed to check that $2 is enrolled; install it and try again."
+		mok_listed "$2" && return 0
+		KEY_NOTE="$2 is not an enrolled Machine Owner Key. After mokutil --import, reboot and enroll it in MokManager."
 		return 1
 	fi
 	out=$(mokutil --test-key "$2" 2>&1) || true
@@ -162,9 +186,10 @@ signing_key_enrolled() {
 }
 
 # secure_boot_abort KEY CERT KVER KDIR [KVER KDIR]...: whether installing
-# for these kernels must stop: Secure Boot is on, one of the kernels does not
-# accept unsigned modules (unsigned_modules_allowed), and KEY/CERT is not an
-# enrolled signing key. The caller prints $SECURE_BOOT_ABORT and $KEY_NOTE;
+# for these kernels must stop. In this order: Secure Boot is on, one of the
+# kernels enforces module signatures (unsigned_modules_allowed fails), and
+# KEY/CERT is not an enrolled signing key. Any "no" before the last one
+# means proceed. The caller prints $SECURE_BOOT_ABORT and $KEY_NOTE;
 # UNSIGNED_REASON is that of a kernel that refuses them, if any.
 secure_boot_abort() {
 	local key=$1 cert=$2 refused=''

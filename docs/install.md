@@ -189,10 +189,13 @@ SteamOS's kernels (checked) load unsigned modules, tainting, with Secure Boot
 on. Where unsigned modules load, the install only says that the module taints
 the kernel.
 
-When Secure Boot is on, a kernel the module is built for refuses unsigned
-modules, and there is no enrolled key to sign it with, the SteamOS script
-and the Arch package build stop before changing anything, and
-`nvidia-dp-cec-check` exits with status 3:
+The install checks, in this order: is Secure Boot on; does a kernel the
+module is built for refuse unsigned modules; is there an enrolled key to sign
+it with. A "no" to either of the first two means it goes ahead (with a
+warning when the kernel refuses unsigned modules: the module won't load until
+it is signed). A "no" to the third means the SteamOS script and the Arch
+package build stop before changing anything, and `nvidia-dp-cec-check` exits
+with status 3:
 
 ```text
 Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing.
@@ -221,7 +224,9 @@ trusted another way.
 
    Reboot. MokManager starts before the system: choose *Enroll MOK*,
    *Continue*, *Yes*, enter that password, and reboot.
-3. Check that it is enrolled; the install runs the same check:
+3. Check that it is enrolled; the install runs the same check (without
+   `mokutil`, as on SteamOS, it looks for the certificate in the firmware's
+   MOK list, `MokListRT`, itself):
 
    ```bash
    mokutil --test-key MOK.der       # "MOK.der is already enrolled"

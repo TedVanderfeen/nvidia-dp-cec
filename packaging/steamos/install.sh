@@ -219,10 +219,8 @@ if unsigned_modules_allowed "$KVER" "$KDIR"; then
 	fi
 elif [ -n "$SIGN_KEY" ]; then
 	say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
-elif [ "$KVER" = "$(uname -r)" ]; then
-	# Secure Boot is off here (secure_boot_abort covers it on)
-	die "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
 else
+	# Secure Boot is off (secure_boot_abort covers it on): proceed, warned
 	say "warning: kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
 fi
 
