@@ -31,6 +31,14 @@
 const char *nvdpcec_shim_param_gpu_access(void);
 
 /*
+ * The "unregister_delay" module parameter (uint, 0444, seconds), as
+ * drm_dp_cec_unregister_delay: 0 = unregister at once, >= 1000 = never. The
+ * variable is defined in Rust (shim.rs), which owns its default; shim.c only
+ * declares the parameter on it. Written by the kernel only while loading.
+ */
+extern unsigned int nvdpcec_param_unregister_delay;
+
+/*
  * Kernel control-flow integrity (CONFIG_CFI, called CONFIG_CFI_CLANG before
  * 6.18) is enabled. Rust calls nvidia.ko's ops through function pointers whose
  * kCFI type hashes need not match nvidia's C prototypes, so kernel GPU access

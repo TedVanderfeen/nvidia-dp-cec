@@ -12,7 +12,7 @@
 //! - **Connector wait (F33):** a new display's adapter is registered once its DRM connector is
 //!   known, or after [`CONNECTOR_WAIT_MS`] without connector info, and not at all while the GPU
 //!   has no DRM card ([`Slot::seen`]). While it waits, `scan_done` asks for the next scan within
-//!   [`CONNECTOR_RESCAN_MS`].
+//!   [`CONNECTOR_RESCAN_MS`] (the earliest deadline wins, see below).
 //! - **Naming and physical address:** [`discover::adapter_name`] from the connector, the physical
 //!   address from the EDID ([`discover::phys_addr`]); invalid while the display is missing.
 //! - **Re-registration:** an adapter registered without connector info is registered again when
@@ -21,8 +21,11 @@
 //! - **Ids:** every [`Registrar::register`] gets a fresh [`AdapterId`] (wrapping, skipping 0 and
 //!   ids in use), a re-registration too. Only an orphan re-attach keeps its id (design §4.4.1
 //!   "Ids and queue order").
-//! - **Unregister delay:** a display missing from the scans for
-//!   [`discover::UNREGISTER_DELAY_MS`] is unregistered, without `idle` ([`Slot::missing`]).
+//! - **Unregister delay:** a display missing from the scans for the delay given to
+//!   [`DisplayRegistry::init_at`] (the `unregister_delay` module parameter, default
+//!   [`discover::UNREGISTER_DELAY_MS`]) is unregistered, without `idle` ([`Slot::missing`]).
+//!   While one is missing, `scan_done` asks for a scan at its deadline, so the delay holds to the
+//!   scan rather than to the next regular rescan.
 //! - **Orphans (userspace GPU access, D13):** [`DisplayRegistry::orphan_all`] when the helper
 //!   closes the device, [`DisplayRegistry::reattach`] when a restarted one reports a display
 //!   again, [`DisplayRegistry::remove_orphans`] when the grace period ends.
@@ -165,16 +168,19 @@ pub(crate) struct DisplayRegistry<R: Registrar> {
     next_id: u32,
     /// A display waited for its DRM connector since the last `scan_done`.
     connector_wait: bool,
+    /// How long a missing display keeps its adapter, in ms; None: for good.
+    unregister_delay: Option<u64>,
 }
 
 impl<R: Registrar> DisplayRegistry<R> {
     /// Builds an empty registry over `reg` in place, so that it never moves through the stack
-    /// (design §7.3).
+    /// (design §7.3). A display missing for `unregister_delay` ms loses its adapter
+    /// ([`discover::unregister_delay_ms`]; None: never).
     ///
     /// # Safety
     ///
     /// `this` is valid for writes and aligned. Whatever it held is overwritten, not dropped.
-    pub(crate) unsafe fn init_at(this: *mut Self, reg: R) {
+    pub(crate) unsafe fn init_at(this: *mut Self, reg: R, unregister_delay: Option<u64>) {
         // SAFETY: the caller guarantees `this` is valid for writes and aligned; every field is
         // written once, through raw pointers, without reading or dropping the old contents.
         unsafe {
@@ -185,6 +191,7 @@ impl<R: Registrar> DisplayRegistry<R> {
             }
             addr_of_mut!((*this).next_id).write(0);
             addr_of_mut!((*this).connector_wait).write(false);
+            addr_of_mut!((*this).unregister_delay).write(unregister_delay);
         }
     }
 
@@ -391,10 +398,14 @@ impl<R: Registrar> DisplayRegistry<R> {
 
     /// End of a scan at `now`: the physical address of displays not reported since the last call
     /// becomes invalid, and those [`Slot::missing`] says are gone are forgotten, their adapters
-    /// unregistered without `idle`. Returns `now + CONNECTOR_RESCAN_MS` when a display waited for
-    /// its DRM connector in this scan (see [`rescan_ms`] for the uapi).
+    /// unregistered without `idle`. Returns when to scan next at the latest, the earliest of
+    /// `now + CONNECTOR_RESCAN_MS` when a display waited for its DRM connector in this scan, and
+    /// the unregister deadline of every display still missing ([`Slot::unregister_at`]); None
+    /// when nothing waits (see [`rescan_ms`] for the uapi).
     pub(crate) fn scan_done(&mut self, now: u64) -> Option<u64> {
-        let Self { reg, slots, connector_wait, .. } = self;
+        let Self { reg, slots, connector_wait, unregister_delay, .. } = self;
+        let delay = *unregister_delay;
+        let mut by = core::mem::take(connector_wait).then(|| now.saturating_add(CONNECTOR_RESCAN_MS));
         for entry in slots.iter_mut() {
             let Some(s) = entry else {
                 continue;
@@ -411,7 +422,10 @@ impl<R: Registrar> DisplayRegistry<R> {
                 }
             }
             let registration = s.registration();
-            if !s.slot.missing(now, registration) {
+            if !s.slot.missing(now, registration, delay) {
+                if let Some(t) = s.slot.unregister_at(delay) {
+                    by = Some(by.map_or(t, |b| b.min(t)));
+                }
                 continue;
             }
             if let Some(r) = entry.take().and_then(|s| s.reg) {
@@ -422,7 +436,7 @@ impl<R: Registrar> DisplayRegistry<R> {
                 reg.unregister(r.adapter, false);
             }
         }
-        core::mem::take(connector_wait).then(|| now.saturating_add(CONNECTOR_RESCAN_MS))
+        by
     }
 
     /// The registered adapter with id `id`.

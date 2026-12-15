@@ -310,6 +310,31 @@ Common failures:
 |`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open: stop them first (the install scripts and the swap hook do this). Unload `nvidia_dp_cec` before the NVIDIA driver|
 |No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
 |The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
+|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so the NVIDIA driver reports the display disconnected, and the module unregisters `/dev/cecN` 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
+
+### Keeping `/dev/cecN` while the display is gone
+
+The `unregister_delay` module parameter sets how many seconds `/dev/cecN`
+stays registered after the NVIDIA driver last reported its display: 5 by
+default, 0 to unregister at the next scan, 1000 or more never to unregister
+(the meaning of `drm_dp_cec_unregister_delay` in the kernel's DisplayPort
+CEC helper). While the display is gone, `/dev/cecN` has no physical address,
+and the kernel's CEC core (`drivers/media/cec`) refuses to transmit on it
+until the display is back. The current value is in
+`/sys/module/nvidia_dp_cec/parameters/unregister_delay`.
+
+- **Arch:** `echo 'options nvidia_dp_cec unregister_delay=1000' | sudo tee
+  /etc/modprobe.d/nvidia-dp-cec-unregister.conf`, then reload the module
+  (stop cecd and cec-audio-control first, see the `rmmod` row above).
+- **SteamOS:** the module is loaded by `insmod`, which ignores
+  `/etc/modprobe.d`. Add the parameter to the load unit with
+  `sudo systemctl edit nvidia-dp-cec-load`:
+
+  ```ini
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/insmod /home/.nvidia-dp-cec/modules/%v/nvidia-dp-cec.ko gpu_access=${GPU_ACCESS} unregister_delay=1000
+  ```
 
 `nvidia-dp-cec-check` exit status:
 

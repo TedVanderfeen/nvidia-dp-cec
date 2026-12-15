@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::mem::MaybeUninit;
 
-use crate::logic::discover::{Connector, Lookup, NAME_LEN};
+use crate::logic::discover::{Connector, Lookup, NAME_LEN, UNREGISTER_DELAY_MS};
 use crate::logic::registry::{DisplayRegistry, Registrar};
 use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts};
 use crate::shared::host::{Level, PciAddr};
@@ -22,13 +22,19 @@ pub(crate) struct FakeAdapter {
     pub(crate) io: RefCell<AdapterIo>,
 }
 
-/// An empty registry over a new [`FakeRegistrar`], built in place as the module does.
+/// An empty registry over a new [`FakeRegistrar`], built in place as the module does, with the
+/// default unregister delay.
 pub(crate) fn registry() -> Box<DisplayRegistry<FakeRegistrar>> {
+    registry_with_delay(Some(UNREGISTER_DELAY_MS))
+}
+
+/// As [`registry`], with an unregister delay of `delay` ms (None: never).
+pub(crate) fn registry_with_delay(delay: Option<u64>) -> Box<DisplayRegistry<FakeRegistrar>> {
     let mut b = Box::new(MaybeUninit::<DisplayRegistry<FakeRegistrar>>::uninit());
     // SAFETY: the box is valid for writes and aligned; `init_at` initialises every field, so the
     // box holds a valid registry afterwards.
     unsafe {
-        DisplayRegistry::init_at(b.as_mut_ptr(), FakeRegistrar::new());
+        DisplayRegistry::init_at(b.as_mut_ptr(), FakeRegistrar::new(), delay);
         Box::from_raw(Box::into_raw(b).cast::<DisplayRegistry<FakeRegistrar>>())
     }
 }

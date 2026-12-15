@@ -8,6 +8,8 @@ use crate::shared::edid::EDID_BLOCK;
 use crate::shared::engine::DisplayFacts;
 use crate::shared::host::PciAddr;
 
+const DELAY: Option<u64> = Some(UNREGISTER_DELAY_MS);
+
 #[test]
 fn adapter_names() {
     assert_eq!(name_str(&adapter_name(Some(b"DP-1\0junk"), 0x200)), "NVIDIA DP-1");
@@ -48,22 +50,45 @@ fn no_lookup() -> Result<Connector, Lookup> {
 }
 
 #[test]
-fn adapters_are_unregistered_after_a_second_missing() {
+fn adapters_are_unregistered_after_the_delay_missing() {
     for reg in [WithConnector, WithoutConnector] {
         let mut s = Slot::default();
-        assert!(!s.missing(10_000, reg));
-        assert!(!s.missing(10_999, reg));
-        assert!(s.missing(11_000, reg));
+        assert_eq!(s.unregister_at(DELAY), None);
+        assert!(!s.missing(10_000, reg, DELAY));
+        assert_eq!(s.unregister_at(DELAY), Some(10_000 + UNREGISTER_DELAY_MS));
+        assert!(!s.missing(10_000 + UNREGISTER_DELAY_MS - 1, reg, DELAY));
+        assert!(s.missing(10_000 + UNREGISTER_DELAY_MS, reg, DELAY));
     }
 }
 
 #[test]
 fn reappearing_restarts_the_debounce() {
     let mut s = Slot::default();
-    assert!(!s.missing(0, WithConnector));
+    assert!(!s.missing(0, WithConnector, DELAY));
     assert_eq!(s.seen(4_000, WithConnector, no_lookup), Action::Keep);
-    assert!(!s.missing(5_000, WithConnector), "a short HPD cycle keeps the adapter");
-    assert!(s.missing(6_000, WithConnector));
+    assert_eq!(s.unregister_at(DELAY), None);
+    assert!(!s.missing(5_000, WithConnector, DELAY), "a short HPD cycle keeps the adapter");
+    assert!(!s.missing(5_000 + UNREGISTER_DELAY_MS - 1, WithConnector, DELAY));
+    assert!(s.missing(5_000 + UNREGISTER_DELAY_MS, WithConnector, DELAY));
+}
+
+#[test]
+fn delay_zero_unregisters_at_once_and_none_never() {
+    let mut s = Slot::default();
+    assert!(s.missing(7_000, WithConnector, Some(0)));
+    let mut s = Slot::default();
+    assert!(!s.missing(0, WithConnector, None));
+    assert!(!s.missing(u64::MAX, WithConnector, None));
+    assert_eq!(s.unregister_at(None), None);
+}
+
+#[test]
+fn unregister_delay_parameter_has_drm_semantics() {
+    assert_eq!(unregister_delay_ms(0), Some(0));
+    assert_eq!(unregister_delay_ms(5), Some(UNREGISTER_DELAY_MS));
+    assert_eq!(unregister_delay_ms(999), Some(999_000));
+    assert_eq!(unregister_delay_ms(NEVER_UNREGISTER_S), None);
+    assert_eq!(unregister_delay_ms(u32::MAX), None);
 }
 
 #[test]
@@ -112,7 +137,7 @@ fn display_gone_while_waiting_forgets_it() {
     let mut s = Slot::default();
     assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
     // Gone before its connector appeared: forgotten at once, nothing registered.
-    assert!(s.missing(3_000, Pending));
+    assert!(s.missing(3_000, Pending, DELAY));
     // Back later as a new display: a full wait again, not an expired one.
     let mut s = Slot::default();
     assert_eq!(s.seen(12_000, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);

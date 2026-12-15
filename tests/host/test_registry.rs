@@ -3,7 +3,7 @@
 //! connector of F33/F45, naming, physical address, caps changes, fresh ids per registration
 //! (design Revision 3), the unregister delay, orphans and the relative `rescan_ms`.
 
-use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
+use crate::fake_registrar::{connector, registry, registry_with_delay, Effect, FakeRegistrar};
 use crate::logic::discover::{Lookup, CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
 use crate::logic::registry::{rescan_ms, DisplayRegistry};
 use crate::shared::edid::EDID_BLOCK;
@@ -236,21 +236,89 @@ fn caps_change_registers_again_with_a_fresh_id() {
 }
 
 #[test]
-fn missing_display_loses_its_phys_addr_and_is_unregistered_after_a_second() {
+fn missing_display_loses_its_phys_addr_and_is_unregistered_after_the_delay() {
     let (mut r, d, e) = registered();
-    assert_eq!(r.scan_done(500), None);
+    // Each scan asks for the next one by the unregister deadline.
+    let deadline = 500 + UNREGISTER_DELAY_MS;
+    assert_eq!(r.scan_done(500), Some(deadline));
     assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }]);
     assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: display disconnected or no physical address"));
-    r.scan_done(1_000);
-    r.scan_done(500 + UNREGISTER_DELAY_MS - 1);
+    assert_eq!(r.scan_done(1_000), Some(deadline));
+    assert_eq!(r.scan_done(deadline - 1), Some(deadline));
     assert_eq!(effects(&mut r), []);
-    r.scan_done(500 + UNREGISTER_DELAY_MS);
+    assert_eq!(r.scan_done(deadline), None, "nothing waits once it is unregistered");
     assert_eq!(effects(&mut r), [Effect::Unregister { id: id(1), serial: 1, idle: false }]);
     assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: display gone, unregistering the adapter"));
     assert!(r.registrar().live.is_empty());
 
     // Plugged in again: a new registration under a fresh id.
-    assert_eq!(r.display_seen(5_000, Some(0), &d, &e), Some(id(2)));
+    assert_eq!(r.display_seen(deadline + 1_000, Some(0), &d, &e), Some(id(2)));
+}
+
+#[test]
+fn scan_done_asks_for_the_earliest_deadline() {
+    let (mut r, _, _) = registered();
+    let gone = 500 + UNREGISTER_DELAY_MS;
+    assert_eq!(r.scan_done(500), Some(gone));
+    // A second display waits for its connector: the 500 ms rescan comes first ...
+    let (d2, e2) = (facts(PCI, 0x200), edid(0x2000));
+    assert_eq!(r.display_seen(1_000, Some(0), &d2, &e2), None);
+    assert_eq!(r.scan_done(1_000), Some(1_000 + CONNECTOR_RESCAN_MS));
+    // ... until the unregister deadline is nearer.
+    let t = gone - CONNECTOR_RESCAN_MS / 2;
+    assert_eq!(r.display_seen(t, Some(0), &d2, &e2), None);
+    assert_eq!(r.scan_done(t), Some(gone));
+    assert_eq!(rescan_ms(t, Some(gone)), u32::try_from(CONNECTOR_RESCAN_MS / 2).unwrap());
+}
+
+#[test]
+fn scan_done_asks_for_the_earliest_of_several_unregister_deadlines() {
+    let (mut r, d, e) = registered();
+    let (d2, e2) = (facts(PCI2, 0x100), edid(0x2000));
+    r.registrar().set_connector(PCI2, &e2, Err(Lookup::Ambiguous));
+    assert_eq!(r.display_seen(1_000, Some(0), &d, &e), Some(id(1)));
+    assert_eq!(r.display_seen(1_000, Some(1), &d2, &e2), Some(id(2)));
+    assert_eq!(r.scan_done(1_000), None);
+    // Display 0x100 goes at 2 s, the other one at 3 s: the earlier deadline wins.
+    assert_eq!(r.display_seen(2_000, Some(1), &d2, &e2), Some(id(2)));
+    assert_eq!(r.scan_done(2_000), Some(2_000 + UNREGISTER_DELAY_MS));
+    assert_eq!(r.scan_done(3_000), Some(2_000 + UNREGISTER_DELAY_MS));
+    // Display 0x100 comes back: only the other deadline is left.
+    assert_eq!(r.display_seen(4_000, Some(0), &d, &e), Some(id(1)));
+    assert_eq!(r.scan_done(4_000), Some(3_000 + UNREGISTER_DELAY_MS));
+}
+
+#[test]
+fn unregister_delay_zero_unregisters_at_the_first_missing_scan() {
+    let mut r = registry_with_delay(Some(0));
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+    assert_eq!(r.display_seen(0, Some(0), &d, &e), Some(id(1)));
+    assert_eq!(r.scan_done(0), None);
+    effects(&mut r);
+    assert_eq!(r.scan_done(500), None);
+    assert_eq!(
+        effects(&mut r),
+        [Effect::PhysAddr { id: id(1), pa: INVALID }, Effect::Unregister { id: id(1), serial: 1, idle: false }]
+    );
+}
+
+#[test]
+fn unregister_delay_never_keeps_the_adapter_of_a_missing_display() {
+    let mut r = registry_with_delay(None);
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+    assert_eq!(r.display_seen(0, Some(0), &d, &e), Some(id(1)));
+    assert_eq!(r.scan_done(0), None);
+    effects(&mut r);
+    // Gone for a day: no rescan request, no unregister; only the physical address goes.
+    for t in [500, 60_000, 86_400_000] {
+        assert_eq!(r.scan_done(t), None);
+    }
+    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }]);
+    // Back: the same adapter gets its physical address again.
+    assert_eq!(r.display_seen(86_401_000, Some(0), &d, &e), Some(id(1)));
+    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: 0x1000 }]);
 }
 
 #[test]

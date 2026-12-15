@@ -144,7 +144,8 @@ Rules for `shared/`:
 init and exit. Module-only logic that needs no kernel types sits in
 `kmod/logic/` and is host-tested: the `gpu_access` parameter
 (`gpu_access.rs`), the control-device protocol (`ctl.rs`), and display
-registration (`discover.rs`, `registry.rs`).
+registration (`discover.rs`, `registry.rs`, with the `unregister_delay`
+parameter's meaning).
 
 **Registration** is one `DisplayRegistry`, used by both paths. For each
 display the engine reports, it looks up the DRM connector by EDID, derives
@@ -153,7 +154,13 @@ waits up to 10 s, rescanning every 500 ms, for nvidia-drm to show its EDID,
 then registers without connector info and registers again once the connector
 appears (the CEC framework fixes name and capabilities at allocation). It
 also waits while the GPU has no DRM card, re-registers when the CEC
-capabilities change, and unregisters a display missing for 1 s. Its kernel
+capabilities change, and unregisters the adapter of a display that the scans
+have missed for the `unregister_delay` parameter's time
+([install guide](install.md#keeping-devcecn-while-the-display-is-gone)).
+`scan_done` returns the earliest pending deadline, the connector wait's
+next rescan or a missing display's unregister time, so the pump (kernel GPU
+access) or the helper (through `rescan_ms`) scans exactly then instead of
+at the next 5 s rescan. Its kernel
 effects go through `Registrar`; the kernel side is `ShimRegistrar` in
 `kmod/registry.rs`. Each adapter's callback data there is a `KAdapter`
 holding the adapter's name, a `Link`, `Link::Kernel` (`KernelLink`) or
@@ -227,7 +234,7 @@ about registration. There are no v1 records.
 |---|---|---|
 |`NVDPCEC_IOC_HELLO` (`0x40044E01`)|helper → module|Interface version; a mismatch fails with `EPROTONOSUPPORT`. Anything before it fails with `EPROTO`|
 |`NVDPCEC_IOC_DISPLAY` (`0xC0304E05`, `struct nvdpcec_display`, 48 bytes, align 8)|helper ↔ module|One CEC-capable display per call, every scan: PCI address, RM display id, DPCD `0x3000` and `0x0000`, whether it is an HDMI branch, the ident, and the RM-cached EDID by `edid_ptr` and `edid_len` (≤ `NVDPCEC_EDID_MAX`, 2048). Returns the adapter id, or 0 while the module waits|
-|`NVDPCEC_IOC_SCAN_DONE` (`0xC0084E06`, `struct nvdpcec_scan_done`, 8 bytes)|helper ↔ module|End of a scan; displays not reported since the last one are missing. Returns `rescan_ms`, relative (the clocks differ): 0 for no request, else scan again within that many ms, while a display waits for its connector|
+|`NVDPCEC_IOC_SCAN_DONE` (`0xC0084E06`, `struct nvdpcec_scan_done`, 8 bytes)|helper ↔ module|End of a scan; displays not reported since the last one are missing. Returns `rescan_ms`, relative (the clocks differ): 0 for no request, else scan again within that many ms, while a display waits for its connector or a missing display's adapter awaits its unregister|
 |`read()`|module → helper|32-byte requests: `ENABLE`, `MONITOR_ALL`, `LOG_ADDR_MASK`, `TRANSMIT`, `RELEASE` (5: the adapter is gone; `value` 1 means its display is still there, so leave the hardware idle)|
 |`write()`|helper → module|32-byte events: `RX`, `TX_DONE`|
 

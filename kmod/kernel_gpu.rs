@@ -59,6 +59,7 @@ use kernel::sync::{Arc, Mutex, MutexGuard};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
+use crate::logic::discover::unregister_delay_ms;
 use crate::logic::registry::DisplayRegistry;
 use crate::registry::{pr_log, Link, ShimRegistrar};
 use crate::rm::{KernelRm, OpenError};
@@ -297,6 +298,7 @@ impl KernelGpuAccess {
                         DisplayRegistry::init_at(
                             addr_of_mut!((*st).registry),
                             ShimRegistrar::kernel(this),
+                            unregister_delay_ms(shim::unregister_delay_param()),
                         )
                     };
                     // SAFETY: both fields are initialised.

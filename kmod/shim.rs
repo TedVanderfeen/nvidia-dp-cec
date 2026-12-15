@@ -10,7 +10,7 @@ use kernel::bindings;
 use kernel::ffi::{c_char, c_int};
 use kernel::prelude::*;
 
-use crate::logic::discover::Connector;
+use crate::logic::discover::{Connector, UNREGISTER_DELAY_MS};
 use crate::shared::host::PciAddr;
 
 /// Errno values the 6.17 `kernel::error::code` lacks, as returned to C.
@@ -79,6 +79,20 @@ pub(crate) fn gpu_access_param() -> &'static [u8] {
     // SAFETY: the shim returns a NUL-terminated string, never NULL, that is neither changed nor
     // freed while the module is loaded (a read-only charp parameter).
     unsafe { core::ffi::CStr::from_ptr(nvdpcec_shim_param_gpu_access().cast()) }.to_bytes()
+}
+
+/// The `unregister_delay` module parameter, in seconds: `shim.c` declares the parameter on this
+/// variable (`module_param_named`, uint, 0444), so its initial value here is the default. The
+/// kernel writes it only while loading the module, before init.
+#[export_name = "nvdpcec_param_unregister_delay"]
+static mut UNREGISTER_DELAY_PARAM: u32 = (UNREGISTER_DELAY_MS / 1000) as u32;
+
+/// The `unregister_delay` module parameter's value, in seconds
+/// ([`crate::logic::discover::unregister_delay_ms`]).
+pub(crate) fn unregister_delay_param() -> u32 {
+    // SAFETY: the parameter is read-only (0444): the kernel writes the variable only while
+    // parsing the load's parameters, before module init, so nothing writes it concurrently.
+    unsafe { ptr::addr_of!(UNREGISTER_DELAY_PARAM).read() }
 }
 
 /// Kernel CFI is enabled (`CONFIG_CFI`/`CONFIG_CFI_CLANG`).

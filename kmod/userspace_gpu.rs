@@ -40,6 +40,7 @@ use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, Wo
 use kernel::{new_mutex, new_spinlock};
 
 use crate::logic::ctl::{self, Event, QueueError, RequestQueue};
+use crate::logic::discover::unregister_delay_ms;
 use crate::logic::registry::{rescan_ms, DisplayRegistry};
 use crate::registry::{Link, ShimAdapter, ShimRegistrar};
 use crate::shared::engine::{AdapterId, Request};
@@ -151,6 +152,7 @@ impl UserspaceGpuAccess {
                         DisplayRegistry::init_at(
                             addr_of_mut!((*st).registry),
                             ShimRegistrar::userspace(this),
+                            unregister_delay_ms(shim::unregister_delay_param()),
                         )
                     };
                     // SAFETY: every field is initialised.

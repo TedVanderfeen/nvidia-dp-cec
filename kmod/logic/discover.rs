@@ -36,9 +36,25 @@ pub(crate) const NAME_LEN: usize = 32;
 pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
 
 /// How long an adapter's display must stay missing before the adapter is
-/// unregistered: `drm_dp_cec_unregister_delay`'s default (1 s), which
-/// debounces short HPD off-and-on cycles.
-pub(crate) const UNREGISTER_DELAY_MS: u64 = 1000;
+/// unregistered, by default: the initial value of the `unregister_delay`
+/// module parameter (`kmod/shim.rs`). It rides out the HPD drops of HDMI mode
+/// switches, HDCP and TV power-up (tracker F32, F45, F47) without
+/// unregistering and registering `/dev/cecN` again. drm's default is 1 s;
+/// a shorter delay gains nothing here, since `CEC_CAP_NEEDS_HPD` already stops
+/// transmits while HDMI is down.
+pub(crate) const UNREGISTER_DELAY_MS: u64 = 5_000;
+
+/// An `unregister_delay` of this many seconds or more never unregisters an
+/// adapter whose display went away (`drm_dp_cec.c` `NEVER_UNREG_DELAY`).
+pub(crate) const NEVER_UNREGISTER_S: u32 = 1000;
+
+/// The unregister delay in ms for an `unregister_delay` of `secs` seconds,
+/// with `drm_dp_cec_unregister_delay`'s meaning: 0 = at the first scan that
+/// misses the display, below [`NEVER_UNREGISTER_S`] that many seconds, else
+/// None (never). Every value is valid, as in drm.
+pub(crate) fn unregister_delay_ms(secs: u32) -> Option<u64> {
+    (secs < NEVER_UNREGISTER_S).then(|| u64::from(secs) * 1000)
+}
 
 /// The CEC physical address in `edid`, or invalid if there is no EDID or no
 /// HDMI Vendor-Specific Data Block.
@@ -233,12 +249,19 @@ impl Slot {
     /// CEC-capable, or its DPCD unreadable). Returns true when the display is
     /// to be forgotten (and its adapter unregistered): at once while it is
     /// [`Registration::Pending`] (if it comes back, it waits for its connector
-    /// afresh), else once it has been missing for [`UNREGISTER_DELAY_MS`].
-    pub(crate) fn missing(&mut self, now: u64, reg: Registration) -> bool {
+    /// afresh), else once it has been missing for `delay` ms
+    /// ([`unregister_delay_ms`]; None: never).
+    pub(crate) fn missing(&mut self, now: u64, reg: Registration, delay: Option<u64>) -> bool {
         if reg == Registration::Pending {
             return true;
         }
         let since = *self.missing_since.get_or_insert(now);
-        now.saturating_sub(since) >= UNREGISTER_DELAY_MS
+        delay.is_some_and(|d| now.saturating_sub(since) >= d)
+    }
+
+    /// When [`Self::missing`] with `delay` will forget the display: None
+    /// while the display is seen, or with no delay limit.
+    pub(crate) fn unregister_at(&self, delay: Option<u64>) -> Option<u64> {
+        Some(self.missing_since?.saturating_add(delay?))
     }
 }
