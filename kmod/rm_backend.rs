@@ -529,10 +529,10 @@ impl RmBackend {
                 let action = e.slot.seen(now, reg, || {
                     found = shim::drm_find_connector(pci, edid);
                     match &found {
-                        Ok(_) => Lookup::Found,
-                        Err(err) if *err == ENODEV => Lookup::NoDevice,
-                        Err(err) if *err == EEXIST => Lookup::Ambiguous,
-                        Err(_) => Lookup::NotFound,
+                        Ok(c) => Ok(*c),
+                        Err(err) if *err == ENODEV => Err(Lookup::NoDevice),
+                        Err(err) if *err == EEXIST => Err(Lookup::Ambiguous),
+                        Err(_) => Err(Lookup::NotFound),
                     }
                 });
                 match action {

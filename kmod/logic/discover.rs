@@ -111,12 +111,12 @@ pub(crate) struct Connector {
     pub(crate) name: [u8; 32],
 }
 
-/// Result of looking up the DRM connector that shows a display's EDID
-/// (`nvdpcec_shim_drm_find_connector()`).
+/// Why looking up the DRM connector that shows a display's EDID found none:
+/// the error side of `Result<Connector, Lookup>`
+/// (`nvdpcec_shim_drm_find_connector()`; `Ok` when exactly one connector has
+/// the EDID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// Exactly one connector has the EDID.
-    Found,
     /// The GPU has no DRM card yet (`ENODEV`).
     NoDevice,
     /// No connector has the EDID (`ENOENT`; always so without an RM EDID).
@@ -168,19 +168,19 @@ impl Slot {
         &mut self,
         now: u64,
         reg: Registration,
-        lookup: impl FnOnce() -> Lookup,
+        lookup: impl FnOnce() -> Result<Connector, Lookup>,
     ) -> Action {
         self.missing_since = None;
         match reg {
             Registration::WithConnector => Action::Keep,
             Registration::WithoutConnector => match lookup() {
-                Lookup::Found => Action::Reregister,
-                _ => Action::Keep,
+                Ok(_) => Action::Reregister,
+                Err(_) => Action::Keep,
             },
             Registration::Pending => match lookup() {
-                Lookup::Found | Lookup::Ambiguous => Action::Register,
-                Lookup::NoDevice => Action::WaitDevice,
-                Lookup::NotFound => {
+                Ok(_) | Err(Lookup::Ambiguous) => Action::Register,
+                Err(Lookup::NoDevice) => Action::WaitDevice,
+                Err(Lookup::NotFound) => {
                     let since = *self.connector_wait_since.get_or_insert(now);
                     if now.saturating_sub(since) >= CONNECTOR_WAIT_MS {
                         Action::Register

@@ -28,7 +28,6 @@ mod fake;
 #[allow(dead_code)]
 mod fake_port;
 #[cfg(test)]
-#[allow(dead_code)]
 mod fake_registrar;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -47,6 +46,8 @@ mod test_discover;
 mod test_edid;
 #[cfg(test)]
 mod test_pump;
+#[cfg(test)]
+mod test_registry;
 #[cfg(test)]
 mod test_scan;
 #[cfg(test)]

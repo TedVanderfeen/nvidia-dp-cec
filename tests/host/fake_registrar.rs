@@ -21,7 +21,7 @@ pub(crate) struct FakeAdapter {
 /// One kernel effect, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    Register { id: AdapterId, serial: u32, facts: DisplayFacts, name: String, conn: Option<Connector> },
+    Register { id: AdapterId, serial: u32, gpu: Option<usize>, facts: DisplayFacts, name: String, conn: Option<Connector> },
     /// Registration failed with this errno.
     RegisterFailed { id: AdapterId, err: i32 },
     Unregister { id: AdapterId, serial: u32, idle: bool },
@@ -85,7 +85,7 @@ impl Registrar for FakeRegistrar {
         self.connectors.get(&((pci.domain, pci.bus, pci.devfn), edid.to_vec())).copied().unwrap_or(Err(Lookup::NotFound))
     }
 
-    fn register(&mut self, id: AdapterId, d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<&Connector>) -> Result<FakeAdapter, i32> {
+    fn register(&mut self, id: AdapterId, gpu: Option<usize>, d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<&Connector>) -> Result<FakeAdapter, i32> {
         if let Some(err) = self.register_err {
             self.effects.push(Effect::RegisterFailed { id, err });
             return Err(err);
@@ -95,7 +95,7 @@ impl Registrar for FakeRegistrar {
         let end = name.iter().position(|&b| b == 0).expect("name is NUL-terminated");
         let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
         self.live.insert(id.get(), self.serial);
-        self.effects.push(Effect::Register { id, serial: self.serial, facts: *d, name, conn: conn.copied() });
+        self.effects.push(Effect::Register { id, serial: self.serial, gpu, facts: *d, name, conn: conn.copied() });
         Ok(FakeAdapter { id, serial: self.serial })
     }
 
