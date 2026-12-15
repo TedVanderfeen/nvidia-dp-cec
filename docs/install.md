@@ -158,11 +158,11 @@ Uninstalling stops and disables every instance, which removes the drop-in.
 
 With cecd running (SteamOS), turning the TV off with its own remote makes the
 TV broadcast standby, and cecd suspends the PC; the controller wakes it.
-That is SteamOS's behaviour, not the module's: cecd's `allow_standby`
-option, which Steam writes from its HDMI-CEC settings. To keep the PC
-running when the TV goes off, turn that HDMI-CEC option off in Steam's
-settings. Without Steam (cecd alone), set `allow_standby` to false in a file
-under `~/.config/cecd/config.d/`.
+That is SteamOS's behaviour, not the module's. To keep the PC running when
+the TV goes off, turn off **Sleep when turning off the TV** in Steam's
+settings, under HDMI CEC. Steam writes it to cecd as `allow_standby`;
+without Steam (cecd alone), set `allow_standby = false` in a file under
+`~/.config/cecd/config.d/`.
 
 ## Secure Boot
 
@@ -178,10 +178,10 @@ marks itself tainted (taint flag `E`). It requires them when:
   (`cat /sys/kernel/security/lockdown`), which some kernels (Ubuntu) turn on
   with Secure Boot.
 
-Secure Boot alone (`mokutil --sb-state`) doesn't decide it: Arch's,
-CachyOS's and SteamOS's kernels load unsigned modules, tainting, with Secure
-Boot on. Where unsigned modules load, the install only says that the module
-taints the kernel.
+Secure Boot alone (`mokutil --sb-state`) doesn't decide it: CachyOS's and
+SteamOS's kernels (checked) load unsigned modules, tainting, with Secure Boot
+on. Where unsigned modules load, the install only says that the module taints
+the kernel.
 
 When Secure Boot is on, a kernel the module is built for refuses unsigned
 modules, and there is no enrolled key to sign it with, the SteamOS script
@@ -224,9 +224,9 @@ trusted another way.
 4. Point the build at the key:
    - **SteamOS:** pass it on every install:
      `packaging/steamos/install.sh --sign-key MOK.priv --sign-cert MOK.der`.
-   - **Arch:** DKMS signs every module it builds, by default with its own
-     `/var/lib/dkms/mok.key` and `mok.pub` (created on its first build).
-     Point it at your key:
+   - **Arch:** DKMS signs the modules it builds with the key in its
+     configuration, by default its own `/var/lib/dkms/mok.key` and
+     `mok.pub`. Point it at your key:
 
      ```bash
      sudo install -Dm 0600 MOK.priv /etc/dkms/nvidia-dp-cec.key

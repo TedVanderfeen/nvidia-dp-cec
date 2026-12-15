@@ -49,8 +49,9 @@ switches at run time or falls back from one to the other:
   to load, with a log line naming the cause, on a proprietary-tainted kernel
   (`EPERM`), without a GPL-only `nvidia_get_rm_ops` (`ENOENT`), and on a
   driver branch outside `ALLOWED_BRANCHES` (`kmod/rm/abi.rs`) or a kCFI
-  kernel (`EOPNOTSUPP`). RM lists a GPU only once nvidia-drm has opened it;
-  until then (at boot) the module stays loaded, logs once that it waits, and
+  kernel (`EOPNOTSUPP`). RM lists a GPU only once a driver client (normally
+  nvidia-drm) has opened it; until then (at boot) the module stays loaded,
+  logs once that it waits, and
   sets GPUs up as they appear. It holds a reference on nvidia.ko, so it must
   be unloaded before the NVIDIA driver.
 - **`helper`**: the module never touches RM. It exposes `/dev/nvidia-dp-cec`
@@ -268,7 +269,7 @@ nvidia-dp-cec-helper` and copies the binary to `build/`. It needs stable Rust
 1.82 or newer and no network: there are no dependencies. `make static`
 builds for `$(uname -m)-unknown-linux-musl`, which links statically by
 default; it needs the musl target (Arch: `rust-musl`; rustup: `rustup target
-add x86_64-unknown-linux-musl`). The static binary copies to any
+add "$(uname -m)-unknown-linux-musl"`). The static binary copies to any
 distribution as a single file. SteamOS gets it; Arch's package uses the
 dynamic one (glibc and `libgcc_s`).
 

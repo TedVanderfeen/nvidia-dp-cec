@@ -53,8 +53,8 @@ documentation describes the result.
 
 |Part|State|
 |---|---|
-|Kernel module, RM backend|Runs on the test rig (below)|
-|Kernel module, helper backend, and the helper|Ran on the test rig with the earlier C helper. The Rust helper and the module's new helper interface are planned, not yet run on hardware|
+|Kernel module, RM backend|Ran on the test rig (below) before the review's efficiency changes (one 15-byte register read per check, IRQ filtering and coalescing, no re-probing of known displays); those are host-tested only|
+|Kernel module, helper backend, and the helper|Ran on the test rig with the earlier C helper, before its efficiency changes. The Rust helper and the module's new helper interface are planned, not yet run on hardware|
 |SteamOS install|The earlier install script installed, updated in place, survived a reboot and uninstalled on the test rig. The package-based installer is planned, not yet run on hardware|
 |Arch packages|The earlier packages built and their DKMS build passed; never installed on a machine. The automatic in-place module swap on upgrade is planned|
 
@@ -81,8 +81,9 @@ CH7218 adapter, TCL TV), with the RM backend unless noted:
 - Installed with the SteamOS script, the module loads at boot and cecd picks
   it up without any manual step.
 
-Not yet checked: everything the migration changes (the re-verification list
-in the design report, §12); `cec-compliance`; long-running use; link
+Not yet checked: the review's efficiency changes and everything the migration
+changes (the re-verification list in the design report, §12);
+`cec-compliance`; long-running use; link
 retraining; the closed driver; drivers 535–550; more than one GPU; the
 polling fallback for adapters without DisplayPort IRQ events; loading before
 nvidia-drm has opened the GPU; the rebuild after a SteamOS update.
