@@ -5,3 +5,7 @@ version = 3
 [[package]]
 name = "host-tests"
 version = "0.0.0"
+
+[[package]]
+name = "nvidia-dp-cec-helper"
+version = "0.0.0"

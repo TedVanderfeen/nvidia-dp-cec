@@ -15,6 +15,12 @@ mod shared;
 #[path = "../../kmod/logic/mod.rs"]
 mod logic;
 
+#[path = "../../helper/src/version.rs"]
+mod version;
+
+#[path = "../../helper/src/cmd.rs"]
+mod cmd;
+
 #[cfg(test)]
 mod fake;
 // Temporary (design §9 step 2): the step 3 tests (test_rm_gpu, test_engine,
@@ -30,6 +36,8 @@ mod fake_rm;
 mod test_attach;
 #[cfg(test)]
 mod test_aux;
+#[cfg(test)]
+mod test_cmd;
 #[cfg(test)]
 mod test_ctl;
 #[cfg(test)]
@@ -52,3 +60,5 @@ mod test_scan;
 mod test_tunnel;
 #[cfg(test)]
 mod test_uapi;
+#[cfg(test)]
+mod test_version;

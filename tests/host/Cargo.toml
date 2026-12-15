@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Host unit tests of the core-only Rust the kernel module includes: shared/ (also the
 # helper's) and kmod/logic/ (the module's alone).
-# Run: make test-rust, or cargo test --workspace from the repository root.
+# Run: make test, or cargo test --workspace from the repository root.
 [package]
 name = "host-tests"
 version = "0.0.0"

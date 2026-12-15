@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+
+//! `nvidia-dp-cec-helper`: NVIDIA RM access from userspace for nvidia-dp-cec.ko's userspace GPU
+//! access, plus read-only and debug commands (design `docs/reports/oo-design-76859d7.md` §3,
+//! §5.3, §8).
+//!
+//! - `probe` (default): connected DisplayPort displays and their CEC tunnelling ([`cmd::probe`]).
+//! - `run`: the service ([`run::run`]).
+//! - `bench [MS [S]]`: CPU cost of polling an adapter.
+//! - `test-tx`: one CEC round trip on the first CEC-capable adapter ([`cmd::test_tx`]).
+//!
+//! Exit codes: 0 success, 1 failure while running (or `test-tx`: the TV did not answer), 2 cannot
+//! start or bad usage.
+//!
+//! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
+//! source. Kmod-only shared items are legitimately unused here, hence the `allow` (§3.1).
+
+#[allow(dead_code)]
+#[path = "../../shared/mod.rs"]
+mod shared;
+
+mod cmd;
+mod ctl_dev;
+mod host;
+mod nvctl;
+mod run;
+mod sys;
+mod version;
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use host::UserHost;
+use nvctl::IoctlRm;
+use shared::attach::GpuWatch;
+use shared::aux;
+use shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
+use shared::host::{Host, Level};
+use shared::rm::session::Session;
+
+const USAGE: &str = "\
+Usage: nvidia-dp-cec-helper [-v] [COMMAND]
+
+Commands:
+  probe   List connected DisplayPort displays and their CEC tunneling
+          support (read-only; default)
+  run     Service: report CEC-capable displays to nvidia-dp-cec.ko and relay
+          CEC traffic until SIGTERM
+  bench [INTERVAL_MS [SECONDS]]
+          Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per
+          interval (default 20 ms for 30 s) on the first CEC-capable adapter,
+          then report CPU time (read-only)
+  test-tx Debug: on the first CEC-capable adapter, temporarily enable
+          tunneling as logical address 4, ask the TV for its power status
+          and print the reply, then restore the adapter's previous state
+
+Options:
+  -v      Debug logging
+  -h      Show this help
+";
+
+fn usage_error() -> u8 {
+    eprint!("{USAGE}");
+    2
+}
+
+fn main() -> ExitCode {
+    ExitCode::from(cli(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())))
+}
+
+/// Parses the arguments as `getopt("vh")` with GNU argument permutation does, and runs the
+/// command; returns the exit code.
+fn cli(args: impl Iterator<Item = String>) -> u8 {
+    let mut words = Vec::new();
+    let mut options = true;
+    for a in args {
+        if options && a == "--" {
+            options = false;
+        } else if options && a.len() > 1 && a.starts_with('-') {
+            for c in a.chars().skip(1) {
+                match c {
+                    'v' => host::set_debug(true),
+                    'h' => {
+                        print!("{USAGE}");
+                        return 0;
+                    }
+                    _ => {
+                        eprintln!("nvidia-dp-cec-helper: invalid option -- '{c}'");
+                        return usage_error();
+                    }
+                }
+            }
+        } else {
+            words.push(a);
+        }
+    }
+    let mut words = words.iter().map(String::as_str);
+    let cmd = words.next().unwrap_or("probe");
+    let rest: Vec<&str> = words.collect();
+    let host = UserHost::new();
+    match (cmd, rest.as_slice()) {
+        ("bench", rest) if rest.len() <= 2 => {
+            let num = |i: usize, default: u64| rest.get(i).map_or(Some(default), |s| s.parse().ok().filter(|&n| n != 0));
+            match (num(0, 20), num(1, 30)) {
+                (Some(interval), Some(seconds)) => bench(&host, interval, seconds),
+                _ => usage_error(),
+            }
+        }
+        ("bench", _) => usage_error(),
+        (_, [_, ..]) => usage_error(),
+        ("probe", []) => probe(&host),
+        ("test-tx", []) => test_tx(&host),
+        ("run", []) => run::run(&host),
+        (other, []) => {
+            host.log(Level::Err, format_args!("unknown command '{other}'"));
+            usage_error()
+        }
+    }
+}
+
+/// The RM session of the read-only and debug commands: root, the RM without OS events, every GPU
+/// set up. None (logged) when that fails or no GPU is usable.
+fn open_session(host: &UserHost) -> Option<Box<Session<IoctlRm>>> {
+    if !run::require_root(host) {
+        return None;
+    }
+    let session = run::boxed_session(IoctlRm::open(host, false).ok()?);
+    session.attach(&mut GpuWatch::new(), host);
+    if session.gpus().is_empty() {
+        host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
+        return None;
+    }
+    Some(session)
+}
+
+/// Exit code of a command whose output failed (closed stdout, for one).
+fn output_failed(e: io::Error) -> u8 {
+    host::log(Level::Err, format_args!("stdout: {e}"));
+    1
+}
+
+fn probe(host: &UserHost) -> u8 {
+    let Some(s) = open_session(host) else {
+        return 2;
+    };
+    let mut out = io::stdout().lock();
+    match cmd::probe(&mut out, s.rm().version(), s.rm().cards(), &s, host).and_then(|()| out.flush()) {
+        Ok(()) => 0,
+        Err(e) => output_failed(e),
+    }
+}
+
+fn test_tx(host: &UserHost) -> u8 {
+    let Some(s) = open_session(host) else {
+        return 2;
+    };
+    if let Err(e) = sys::on_terminate() {
+        host.log(Level::Err, format_args!("sigaction: {e}"));
+        return 2;
+    }
+    let mut out = io::stdout().lock();
+    cmd::test_tx(&mut out, &s, host, &sys::terminated).and_then(|rc| out.flush().map(|()| rc)).unwrap_or_else(output_failed)
+}
+
+/// `bench`: one 1-byte AUX read of `DP_CEC_TUNNELING_IRQ_FLAGS` every `interval_ms` for
+/// `seconds` on the first CEC-capable adapter, then the CPU time used (`getrusage`). Read-only.
+fn bench(host: &UserHost, interval_ms: u64, seconds: u64) -> u8 {
+    let Some(s) = open_session(host) else {
+        return 2;
+    };
+    let Some((gi, id)) = cmd::first_cec_display(&s, host) else {
+        host.log(Level::Err, format_args!("no CEC-capable adapter found"));
+        return 2;
+    };
+    let mut a = s.gpus()[gi].aux(id, host);
+    let rusage = || {
+        sys::rusage_self().map_err(|e| {
+            host.log(Level::Err, format_args!("getrusage: {e}"));
+        })
+    };
+    let Ok(before) = rusage() else {
+        return 1;
+    };
+    let (mut polls, mut errors, mut busy) = (0u64, 0u64, Duration::ZERO);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(seconds) {
+        std::thread::sleep(Duration::from_millis(interval_ms));
+        let t = Instant::now();
+        if aux::read(&mut a, DP_CEC_TUNNELING_IRQ_FLAGS, &mut [0u8]).is_err() {
+            errors += 1;
+        }
+        busy += t.elapsed();
+        polls += 1;
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let Ok(after) = rusage() else {
+        return 1;
+    };
+    let user = after.utime.secs() - before.utime.secs();
+    let system = after.stime.secs() - before.stime.secs();
+    let line = format!(
+        "rust interval {} ms: {} polls ({} errors) in {:.1} s, mean call {:.3} ms, user {:.3} s, system {:.3} s, CPU {:.2} %",
+        interval_ms,
+        polls,
+        errors,
+        wall,
+        busy.as_secs_f64() * 1e3 / polls.max(1) as f64,
+        user,
+        system,
+        (user + system) / wall * 100.0
+    );
+    match writeln!(io::stdout(), "{line}") {
+        Ok(()) => 0,
+        Err(e) => output_failed(e),
+    }
+}

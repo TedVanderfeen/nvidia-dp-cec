@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MIT
+
+//! NVIDIA RM through `/dev/nvidiactl` (`src/rm.c`): [`IoctlRm`], the helper's [`RmClient`], whose
+//! calls are `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE` ioctls (NVOS54/64/00, `shared::rm::abi`), plus the
+//! ioctl-only ABI: card info, the RM API version check, GPU attach, `/dev/nvidiaN` registration
+//! and OS events (AGENTS.md rule 4).
+//!
+//! Declarations mirror NVIDIA open-gpu-kernel-modules (MIT); paths are relative to that tree.
+//! Every struct here is byte-identical in tags 535.247.01, 550.163.01, 570.195.03, 580.105.08,
+//! 590.48.01 and 620.85.02 (tracker F3, D15; formerly `include/nvrm/nvrm.h`). `NVOS64_PARAMETERS`
+//! gained `paramsSize` in 535.43.02, so 535 is the minimum driver branch ([`MIN_DRIVER_MAJOR`]).
+//! Layouts are LP64 (x86_64, aarch64); every struct has a size assertion.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader};
+use std::mem::{offset_of, size_of};
+use std::os::fd::{AsRawFd, RawFd};
+
+use crate::cmd::Card;
+use crate::host::log;
+use crate::shared::attach::MAX_GPUS;
+use crate::shared::host::{Host, Level, PciAddr};
+use crate::shared::rm::abi::{Nvos00Params, Nvos54Params, Nvos64Params, RmParams, NV_OK};
+use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
+use crate::shared::uapi::{ioc, IOC_READ, IOC_WRITE};
+use crate::version::driver_version;
+
+/// The oldest driver branch whose ioctl ABI matches (module documentation).
+pub(crate) const MIN_DRIVER_MAJOR: u32 = 535;
+
+/// What [`RmCall::control`] returns when the ioctl itself failed (the errno is logged).
+const RM_STATUS_CALL_FAILED: u32 = 0xffff_ffff;
+
+// src/nvidia/arch/nvalloc/unix/include/nv-ioctl-numbers.h
+const NV_IOCTL_MAGIC: u8 = b'F';
+const NV_IOCTL_BASE: u32 = 200;
+const NV_ESC_CARD_INFO: u32 = NV_IOCTL_BASE;
+const NV_ESC_REGISTER_FD: u32 = NV_IOCTL_BASE + 1;
+const NV_ESC_ALLOC_OS_EVENT: u32 = NV_IOCTL_BASE + 6;
+const NV_ESC_CHECK_VERSION_STR: u32 = NV_IOCTL_BASE + 10;
+const NV_ESC_ATTACH_GPUS_TO_FD: u32 = NV_IOCTL_BASE + 12;
+
+// src/nvidia/arch/nvalloc/unix/include/nv_escape.h
+const NV_ESC_RM_FREE: u32 = 0x29;
+const NV_ESC_RM_CONTROL: u32 = 0x2A;
+const NV_ESC_RM_ALLOC: u32 = 0x2B;
+const NV_ESC_RM_GET_EVENT_DATA: u32 = 0x52;
+
+/// `NV_IOWR(nr, size)` (`kernel-open/common/inc/nv-ioctl-numbers.h`): `_IOWR('F', nr, size)`.
+const fn nv_iowr(nr: u32, size: usize) -> u32 {
+    ioc(IOC_READ | IOC_WRITE, NV_IOCTL_MAGIC, nr, size)
+}
+
+// Classes: src/common/sdk/nvidia/inc/nvos.h, src/nvidia/generated/g_allclasses.h
+
+/// `NV01_ROOT_CLIENT`.
+const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
+/// `NV01_EVENT_OS_EVENT`: RM signals a file (`data` = its fd) with `POLLIN`.
+const NV01_EVENT_OS_EVENT: u32 = 0x0000_0079;
+
+/// `nv_pci_info_t` (kernel-open/common/inc/nv-ioctl.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvPciInfo {
+    domain: u32,
+    bus: u8,
+    slot: u8,
+    function: u8,
+    vendor_id: u16,
+    device_id: u16,
+}
+const _: () = {
+    assert!(size_of::<NvPciInfo>() == 12);
+    assert!(offset_of!(NvPciInfo, function) == 6);
+    assert!(offset_of!(NvPciInfo, vendor_id) == 8);
+    assert!(offset_of!(NvPciInfo, device_id) == 10);
+};
+
+/// `nv_ioctl_card_info_t` (kernel-open/common/inc/nv-ioctl.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvIoctlCardInfo {
+    valid: u8,
+    pci_info: NvPciInfo,
+    gpu_id: u32,
+    interrupt_line: u16,
+    reg_address: u64,
+    reg_size: u64,
+    fb_address: u64,
+    fb_size: u64,
+    minor_number: u32,
+    dev_name: [u8; 10],
+}
+const _: () = {
+    assert!(size_of::<NvIoctlCardInfo>() == 72);
+    assert!(offset_of!(NvIoctlCardInfo, pci_info) == 4);
+    assert!(offset_of!(NvIoctlCardInfo, gpu_id) == 16);
+    assert!(offset_of!(NvIoctlCardInfo, minor_number) == 56);
+};
+
+const NO_CARD: NvIoctlCardInfo = NvIoctlCardInfo {
+    valid: 0,
+    pci_info: NvPciInfo { domain: 0, bus: 0, slot: 0, function: 0, vendor_id: 0, device_id: 0 },
+    gpu_id: 0,
+    interrupt_line: 0,
+    reg_address: 0,
+    reg_size: 0,
+    fb_address: 0,
+    fb_size: 0,
+    minor_number: 0,
+    dev_name: [0; 10],
+};
+
+/// `NV_RM_API_VERSION_STRING_LENGTH`, `NV_RM_API_VERSION_CMD_STRICT`,
+/// `NV_RM_API_VERSION_REPLY_RECOGNIZED` (kernel-open/common/inc/nv-ioctl.h).
+const NV_RM_API_VERSION_STRING_LENGTH: usize = 64;
+const NV_RM_API_VERSION_CMD_STRICT: u32 = 0;
+const NV_RM_API_VERSION_REPLY_RECOGNIZED: u32 = 1;
+
+/// `nv_ioctl_rm_api_version_t`.
+#[repr(C)]
+struct NvIoctlRmApiVersion {
+    cmd: u32,
+    reply: u32,
+    version_string: [u8; NV_RM_API_VERSION_STRING_LENGTH],
+}
+const _: () = assert!(size_of::<NvIoctlRmApiVersion>() == 72);
+
+/// `nv_ioctl_register_fd_t`.
+#[repr(C)]
+struct NvIoctlRegisterFd {
+    ctl_fd: i32,
+}
+const _: () = assert!(size_of::<NvIoctlRegisterFd>() == 4);
+
+/// `nv_ioctl_alloc_os_event_t`: issued on the file to signal; `fd` names it in later
+/// `NV01_EVENT_OS_EVENT` allocations.
+#[repr(C)]
+struct NvIoctlAllocOsEvent {
+    h_client: u32,
+    h_device: u32,
+    fd: u32,
+    status: u32,
+}
+const _: () = assert!(size_of::<NvIoctlAllocOsEvent>() == 16);
+
+/// `NvUnixEvent` (src/common/sdk/nvidia/inc/nvos.h).
+#[repr(C)]
+struct NvUnixEvent {
+    h_object: u32,
+    notify_index: u32,
+    info32: u32,
+    info16: u16,
+}
+const _: () = {
+    assert!(size_of::<NvUnixEvent>() == 16);
+    assert!(offset_of!(NvUnixEvent, notify_index) == 4);
+};
+
+/// `NVOS41_PARAMETERS` (get event data, src/common/sdk/nvidia/inc/nvos.h).
+#[repr(C)]
+struct Nvos41Params {
+    p_event: u64,
+    more_events: u32,
+    status: u32,
+}
+const _: () = {
+    assert!(size_of::<Nvos41Params>() == 16);
+    assert!(offset_of!(Nvos41Params, more_events) == 8);
+    assert!(offset_of!(Nvos41Params, status) == 12);
+};
+
+/// `ioctl` with a typed argument.
+fn nv_ioctl<T>(fd: RawFd, nr: u32, arg: &mut T) -> io::Result<()> {
+    nv_ioctl_raw(fd, nr, (arg as *mut T).cast(), size_of::<T>())
+}
+
+/// `ioctl(fd, NV_IOWR(nr, size), arg)`.
+fn nv_ioctl_raw(fd: RawFd, nr: u32, arg: *mut u8, size: usize) -> io::Result<()> {
+    // SAFETY: `arg` points to `size` bytes (callers), the size the request encodes.
+    unsafe { crate::sys::ioctl_ptr(fd, nv_iowr(nr, size), arg) }.map(drop)
+}
+
+/// The ioctl RM call path on `/dev/nvidiactl`: the client's and every GPU's.
+#[derive(Clone, Copy)]
+struct Calls {
+    ctl: RawFd,
+    h_client: u32,
+}
+
+impl Calls {
+    fn control<P: RmParams>(self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
+        let mut p = Nvos54Params {
+            h_client: self.h_client,
+            h_object,
+            cmd,
+            flags: 0,
+            params: (params as *mut P) as u64,
+            params_size: size_of::<P>() as u32,
+            status: 0,
+        };
+        match nv_ioctl(self.ctl, NV_ESC_RM_CONTROL, &mut p) {
+            Ok(()) => p.status,
+            Err(e) => {
+                log(Level::Err, format_args!("RM control {cmd:#010x}: ioctl failed: {e}"));
+                RM_STATUS_CALL_FAILED
+            }
+        }
+    }
+
+    fn alloc<P: RmParams>(self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+        let (ptr, size) = match params {
+            Some(p) => ((p as *mut P) as u64, size_of::<P>() as u32),
+            None => (0, 0),
+        };
+        let mut p = Nvos64Params {
+            h_root: self.h_client,
+            h_object_parent: h_parent,
+            h_object_new: 0,
+            h_class: class,
+            p_alloc_parms: ptr,
+            p_rights_requested: 0,
+            params_size: size,
+            flags: 0,
+            status: 0,
+        };
+        match nv_ioctl(self.ctl, NV_ESC_RM_ALLOC, &mut p) {
+            Ok(()) if p.status == NV_OK => Ok(p.h_object_new),
+            Ok(()) => Err(p.status),
+            Err(e) => {
+                log(Level::Err, format_args!("RM alloc class {class:#x}: ioctl failed: {e}"));
+                Err(RM_STATUS_CALL_FAILED)
+            }
+        }
+    }
+
+    fn free(self, h_parent: u32, h_object: u32) -> u32 {
+        let mut p = Nvos00Params { h_root: self.h_client, h_object_parent: h_parent, h_object_old: h_object, status: 0 };
+        let st = match nv_ioctl(self.ctl, NV_ESC_RM_FREE, &mut p) {
+            Ok(()) => p.status,
+            Err(_) => RM_STATUS_CALL_FAILED,
+        };
+        if st != NV_OK {
+            log(Level::Debug, format_args!("RM free {h_object:#x} failed (status {st:#x})"));
+        }
+        st
+    }
+}
+
+/// An RM client on `/dev/nvidiactl` (`src/rm.c` `rm_open`): driver version, RM API version check,
+/// card info, every listed GPU attached to the fd (once per fd, nv.c 620.85.02), the client, and
+/// optionally OS events on the same fd.
+pub(crate) struct IoctlRm {
+    ctl: File,
+    h_client: u32,
+    version: String,
+    major: u32,
+    /// Every GPU `NV_ESC_CARD_INFO` listed, and its `/dev/nvidiaN` minor.
+    cards: Vec<Card>,
+    minors: Vec<u32>,
+    /// `NV_ESC_ALLOC_OS_EVENT` succeeded: event objects can name the fd.
+    events: bool,
+}
+
+/// One opened GPU: its `/dev/nvidiaN`, registered with the control fd, which carries its calls.
+pub(crate) struct NvGpu {
+    calls: Calls,
+    _dev: File,
+}
+
+impl IoctlRm {
+    /// Opens the RM (module documentation); `events`: also set up OS events (`run`). Failures
+    /// are logged.
+    pub(crate) fn open<H: Host>(host: &H, events: bool) -> Result<Self, ()> {
+        let (version, major) = read_driver_version(host)?;
+        if major < MIN_DRIVER_MAJOR {
+            host.log(
+                Level::Err,
+                format_args!("NVIDIA driver {version} is too old: {MIN_DRIVER_MAJOR} or newer is required"),
+            );
+            return Err(());
+        }
+        let ctl = OpenOptions::new().read(true).write(true).open("/dev/nvidiactl").map_err(|e| {
+            host.log(Level::Err, format_args!("/dev/nvidiactl: {e}"));
+        })?;
+        let fd = ctl.as_raw_fd();
+
+        let mut ver = NvIoctlRmApiVersion {
+            cmd: NV_RM_API_VERSION_CMD_STRICT,
+            reply: 0,
+            version_string: [0; NV_RM_API_VERSION_STRING_LENGTH],
+        };
+        ver.version_string[..version.len()].copy_from_slice(version.as_bytes());
+        let checked = nv_ioctl(fd, NV_ESC_CHECK_VERSION_STR, &mut ver);
+        if checked.is_err() || ver.reply != NV_RM_API_VERSION_REPLY_RECOGNIZED {
+            host.log(Level::Err, format_args!("RM API version check for {version} failed"));
+            return Err(());
+        }
+
+        let mut infos = [NO_CARD; MAX_GPUS];
+        nv_ioctl(fd, NV_ESC_CARD_INFO, &mut infos).map_err(|e| {
+            host.log(Level::Err, format_args!("card info: {e}"));
+        })?;
+        let listed = infos.iter().filter(|c| c.valid != 0);
+        let minors: Vec<u32> = listed.clone().map(|c| c.minor_number).collect();
+        let cards: Vec<Card> = listed
+            .map(|c| Card {
+                gpu_id: c.gpu_id,
+                pci: PciAddr {
+                    domain: c.pci_info.domain,
+                    bus: u32::from(c.pci_info.bus),
+                    devfn: u32::from(c.pci_info.slot) << 3 | u32::from(c.pci_info.function & 7),
+                },
+                vendor_id: c.pci_info.vendor_id,
+                device_id: c.pci_info.device_id,
+            })
+            .collect();
+        if cards.is_empty() {
+            host.log(Level::Err, format_args!("no NVIDIA GPU found"));
+            return Err(());
+        }
+
+        let mut ids: Vec<u32> = cards.iter().map(|c| c.gpu_id).collect();
+        nv_ioctl_raw(fd, NV_ESC_ATTACH_GPUS_TO_FD, ids.as_mut_ptr().cast(), ids.len() * size_of::<u32>()).map_err(
+            |e| {
+                host.log(Level::Err, format_args!("attach GPUs: {e}"));
+            },
+        )?;
+
+        let mut client = Nvos64Params {
+            h_root: 0,
+            h_object_parent: 0,
+            h_object_new: 0,
+            h_class: NV01_ROOT_CLIENT,
+            p_alloc_parms: 0,
+            p_rights_requested: 0,
+            params_size: 0,
+            flags: 0,
+            status: 0,
+        };
+        let res = nv_ioctl(fd, NV_ESC_RM_ALLOC, &mut client);
+        if res.is_err() || client.status != NV_OK {
+            host.log(Level::Err, format_args!("RM client alloc failed (status {:#x})", client.status));
+            return Err(());
+        }
+        let mut rm = IoctlRm { ctl, h_client: client.h_object_new, version, major, cards, minors, events: false };
+        if events {
+            rm.events = rm.alloc_os_event(host);
+        }
+        Ok(rm)
+    }
+
+    /// `NV_ESC_ALLOC_OS_EVENT` on the control fd; whether it worked (else: logged).
+    fn alloc_os_event<H: Host>(&self, host: &H) -> bool {
+        let fd = self.ctl.as_raw_fd();
+        let mut os = NvIoctlAllocOsEvent { h_client: self.h_client, h_device: 0, fd: fd as u32, status: 0 };
+        match nv_ioctl(fd, NV_ESC_ALLOC_OS_EVENT, &mut os) {
+            Ok(()) if os.status == NV_OK => true,
+            res => {
+                let why = match res {
+                    Err(e) => e.to_string(),
+                    Ok(()) => "rejected".to_owned(),
+                };
+                host.log(Level::Err, format_args!("RM OS event setup failed: {why} (status {:#x})", os.status));
+                false
+            }
+        }
+    }
+
+    fn calls(&self) -> Calls {
+        Calls { ctl: self.ctl.as_raw_fd(), h_client: self.h_client }
+    }
+
+    /// The driver version, e.g. `620.85.02`.
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Every GPU card info listed, usable or not (its PCI address from card info; Decision 3 = A
+    /// has the RM set-up use `GET_PCI_INFO`, so this one is shown only for unusable GPUs).
+    pub(crate) fn cards(&self) -> &[Card] {
+        &self.cards
+    }
+
+    /// The fd RM signals with `POLLIN` when an event is queued; None without OS events (then it
+    /// is never polled).
+    pub(crate) fn event_fd(&self) -> Option<RawFd> {
+        self.events.then(|| self.ctl.as_raw_fd())
+    }
+
+    /// Takes every queued RM event off the fd (`NV_ESC_RM_GET_EVENT_DATA` until no more); the
+    /// kernel keeps each one until read. The notifications carry no display (F16).
+    pub(crate) fn drain_events(&self) -> Drained {
+        let mut seen = Drained::default();
+        loop {
+            let mut ev = NvUnixEvent { h_object: 0, notify_index: 0, info32: 0, info16: 0 };
+            let mut p = Nvos41Params { p_event: (&mut ev as *mut NvUnixEvent) as u64, more_events: 0, status: 0 };
+            if nv_ioctl(self.ctl.as_raw_fd(), NV_ESC_RM_GET_EVENT_DATA, &mut p).is_err() || p.status != NV_OK {
+                return seen;
+            }
+            // RM posts the notifier index the event was allocated with (os.c osNotifyEvent).
+            if ev.notify_index == EventKind::DpIrq.notify_index() {
+                seen.dp_irq = true;
+            } else if ev.notify_index == EventKind::Hotplug.notify_index() {
+                seen.hotplug = true;
+            }
+            if p.more_events == 0 {
+                return seen;
+            }
+        }
+    }
+}
+
+/// What [`IoctlRm::drain_events`] took off the fd.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Drained {
+    pub(crate) dp_irq: bool,
+    pub(crate) hotplug: bool,
+}
+
+/// The driver version from the first line of `/proc/driver/nvidia/version`; failures logged.
+fn read_driver_version<H: Host>(host: &H) -> Result<(String, u32), ()> {
+    const PATH: &str = "/proc/driver/nvidia/version";
+    let mut line = String::new();
+    let read = File::open(PATH).and_then(|f| BufReader::new(f).read_line(&mut line));
+    if let Err(e) = read {
+        host.log(Level::Err, format_args!("cannot read {PATH} (is the NVIDIA driver loaded?): {e}"));
+        return Err(());
+    }
+    match driver_version(&line) {
+        Some((v, major)) if v.len() < NV_RM_API_VERSION_STRING_LENGTH => Ok((v.to_owned(), major)),
+        _ => {
+            host.log(Level::Err, format_args!("cannot parse the driver version from {PATH}"));
+            Err(())
+        }
+    }
+}
+
+impl RmCall for IoctlRm {
+    fn h_client(&self) -> u32 {
+        self.h_client
+    }
+
+    fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
+        self.calls().control(h_object, cmd, params)
+    }
+
+    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+        self.calls().alloc(h_parent, class, params)
+    }
+
+    fn free(&self, h_parent: u32, h_object: u32) -> u32 {
+        self.calls().free(h_parent, h_object)
+    }
+}
+
+impl RmCall for NvGpu {
+    fn h_client(&self) -> u32 {
+        self.calls.h_client
+    }
+
+    fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
+        self.calls.control(h_object, cmd, params)
+    }
+
+    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+        self.calls.alloc(h_parent, class, params)
+    }
+
+    fn free(&self, h_parent: u32, h_object: u32) -> u32 {
+        self.calls.free(h_parent, h_object)
+    }
+}
+
+impl RmClient for IoctlRm {
+    type Gpu = NvGpu;
+    /// An OS event names the control fd, which outlives every GPU (`Session`'s field order).
+    type EventKeep = ();
+
+    fn driver_major(&self) -> u32 {
+        self.major
+    }
+
+    fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> Result<usize, u32> {
+        for (o, c) in out.iter_mut().zip(&self.cards) {
+            *o = c.gpu_id;
+        }
+        Ok(self.cards.len().min(MAX_GPUS))
+    }
+
+    /// Opens `/dev/nvidiaN` and registers it with the control fd (`NV_ESC_REGISTER_FD`).
+    fn open_gpu(&self, gpu_id: u32) -> Result<NvGpu, i32> {
+        let Some(i) = self.cards.iter().position(|c| c.gpu_id == gpu_id) else {
+            return Err(-19); // -ENODEV: not a listed GPU.
+        };
+        let path = format!("/dev/nvidia{}", self.minors[i]);
+        let errno = |e: &io::Error| -e.raw_os_error().unwrap_or(5);
+        let dev = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| {
+            log(Level::Err, format_args!("{path}: {e}"));
+            errno(&e)
+        })?;
+        let mut reg = NvIoctlRegisterFd { ctl_fd: self.ctl.as_raw_fd() };
+        nv_ioctl(dev.as_raw_fd(), NV_ESC_REGISTER_FD, &mut reg).map_err(|e| {
+            log(Level::Err, format_args!("{path}: register fd: {e}"));
+            errno(&e)
+        })?;
+        Ok(NvGpu { calls: self.calls(), _dev: dev })
+    }
+
+    /// Nothing: the GPU's file closes when its [`NvGpu`] drops.
+    fn close_gpu(&self, _gpu_id: u32) {}
+
+    fn event_target(&self, _gpu: usize, _kind: EventKind) -> Option<EventTarget<()>> {
+        let data = u64::try_from(self.ctl.as_raw_fd()).ok()?;
+        self.events.then_some(EventTarget { class: NV01_EVENT_OS_EVENT, data, keep: () })
+    }
+}

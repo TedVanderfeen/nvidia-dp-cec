@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
 //! Logic shared by the kernel module and the userspace helper, unit-tested on the host
-//! (`tests/host/`, `make test-rust`).
+//! (`tests/host/`, `make test`).
 //!
 //! Inclusion rules (design `docs/reports/oo-design-76859d7.md` §1, §3.1):
 //! - Each crate includes this tree as source: the module as
-//!   `#[path = "../shared/mod.rs"] mod shared;` in `kmod/nvidia_dp_cec.rs`, the host tests as
-//!   `#[path = "../../shared/mod.rs"] mod shared;` in `tests/host/lib.rs`.
+//!   `#[path = "../shared/mod.rs"] mod shared;` in `kmod/nvidia_dp_cec.rs`, the helper and the
+//!   host tests as `#[path = "../../shared/mod.rs"] mod shared;` in `helper/src/main.rs` and
+//!   `tests/host/lib.rs`.
 //! - Only `core`: no `std`, no `alloc`, nothing from the kernel crate, no clock, no I/O.
 //! - Items are `pub(crate)`. Modules here refer to each other only through `super::`, never
 //!   through `crate::`, so they compile under any crate root.
