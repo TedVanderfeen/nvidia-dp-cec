@@ -88,11 +88,8 @@ package_nvidia-dp-cec-helper() {
 
 	cd "$pkgbase"
 	install -Dm 0755 build/nvidia-dp-cec-helper "$pkgdir/usr/bin/nvidia-dp-cec-helper"
-	# RestartSec=5: five failed starts take 25 s, past systemd's 10 s start
-	# limit, while /dev/nvidiactl is still missing at boot (tracker P3)
-	sed -e 's|@HELPER@|/usr/bin/nvidia-dp-cec-helper|' -e 's|^RestartSec=2$|RestartSec=5|' \
+	sed -e 's|@HELPER@|/usr/bin/nvidia-dp-cec-helper|' \
 		packaging/nvidia-dp-cec-helper.service >nvidia-dp-cec-helper.service
-	grep -qx 'RestartSec=5' nvidia-dp-cec-helper.service
 	install -Dm 0644 nvidia-dp-cec-helper.service \
 		"$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-helper.service"
 	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-helper.rules \

@@ -13,7 +13,7 @@ Packages, install scripts and what they install (tracker D22). User documentatio
 | `common.sh` | Shared by the SteamOS scripts: dry-run, stopping cecd, unloading, units, volume drop-in |
 | `backend.sh` | The backend decision (tracker D21), sourced by `common.sh` and `nvidia-dp-cec-check` |
 | `nvidia-dp-cec-check` | Prints which backend applies for each installed kernel and whether the installed configuration matches |
-| `nvidia-dp-cec-helper.service` | Hardened unit for the helper backend (`@HELPER@` filled in; the Arch package also sets `RestartSec=5`) |
+| `nvidia-dp-cec-helper.service` | Hardened unit for the helper backend (`@HELPER@` filled in; `RestartSec=5`, review P3) |
 | `nvidia-dp-cec-volume.service`, `90-nvidia-dp-cec-volume.conf` | SteamOS's WirePlumber drop-in unit for TV volume, and the drop-in both use |
 
 Check the scripts with `shellcheck -x packaging/*.sh packaging/nvidia-dp-cec-check packaging/steamos/*.sh packaging/arch/PKGBUILD tools/kernel-rustc.sh` and `shellcheck -s bash packaging/arch/*.install` from the repository root, and the package with `namcap`.
