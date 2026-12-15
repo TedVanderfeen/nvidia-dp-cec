@@ -200,7 +200,7 @@ fn bench(host: &UserHost, interval_ms: u64, seconds: u64) -> u8 {
     let user = after.utime.secs() - before.utime.secs();
     let system = after.stime.secs() - before.stime.secs();
     let line = format!(
-        "rust interval {} ms: {} polls ({} errors) in {:.1} s, mean call {:.3} ms, user {:.3} s, system {:.3} s, CPU {:.2} %",
+        "interval {} ms: {} polls ({} errors) in {:.1} s, mean call {:.3} ms, user {:.3} s, system {:.3} s, CPU {:.2} %",
         interval_ms,
         polls,
         errors,
