@@ -72,6 +72,12 @@ impl<R: RmClient> Session<R> {
         self.gpus.as_slice()
     }
 
+    /// The index in [`Session::gpus`] of the GPU whose DP IRQ or hotplug event object has the
+    /// handle `h_object` (an OS event's `hObject`, design §9); None for any other handle.
+    pub(crate) fn gpu_for_event(&self, h_object: u32) -> Option<usize> {
+        self.gpus().iter().position(|g| g.has_event(h_object))
+    }
+
     /// Sets up every GPU the client lists that `watch` has not seen tried (module documentation).
     /// `watch` (the caller's, under its lock) is what makes the waiting notes once-only; a
     /// failed listing is logged once per run of failures ([`Note::CheckFailed`]), set-up

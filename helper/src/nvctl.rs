@@ -389,8 +389,10 @@ impl IoctlRm {
     }
 
     /// Takes every queued RM event off the fd (`NV_ESC_RM_GET_EVENT_DATA` until no more); the
-    /// kernel keeps each one until read. The notifications carry no display (F16).
-    pub(crate) fn drain_events(&self) -> Drained {
+    /// kernel keeps each one until read. The notifications carry no display (F16); `gpu_of` maps
+    /// an event's `hObject` (the handle of the event object it was posted for, `nv.c`
+    /// `nvet->event.hObject`) to its GPU index (`Session::gpu_for_event`, design §9).
+    pub(crate) fn drain_events(&self, gpu_of: impl Fn(u32) -> Option<usize>) -> Drained {
         let mut seen = Drained::default();
         loop {
             let mut ev = NvUnixEvent { h_object: 0, notify_index: 0, info32: 0, info16: 0 };
@@ -398,12 +400,14 @@ impl IoctlRm {
             if nv_ioctl(self.ctl.as_raw_fd(), NV_ESC_RM_GET_EVENT_DATA, &mut p).is_err() || p.status != NV_OK {
                 return seen;
             }
-            // RM posts the notifier index the event was allocated with (os.c osNotifyEvent).
-            if ev.notify_index == EventKind::DpIrq.notify_index() {
-                seen.dp_irq = true;
-            } else if ev.notify_index == EventKind::Hotplug.notify_index() {
-                seen.hotplug = true;
+            let gpu = gpu_of(ev.h_object);
+            if gpu.is_none() && ev.notify_index == EventKind::DpIrq.notify_index() {
+                log(
+                    Level::Debug,
+                    format_args!("DP IRQ event for unknown RM object {:#x}: polling every GPU", ev.h_object),
+                );
             }
+            seen.add(ev.notify_index, gpu);
             if p.more_events == 0 {
                 return seen;
             }
@@ -412,10 +416,39 @@ impl IoctlRm {
 }
 
 /// What [`IoctlRm::drain_events`] took off the fd.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Drained {
-    pub(crate) dp_irq: bool,
+    /// The GPUs (one bit per GPU index, below `MAX_GPUS`) that had a DP IRQ.
+    pub(crate) dp_irq_gpus: u32,
+    /// A DP IRQ whose GPU is unknown (no GPU index for its handle): it names every GPU.
+    pub(crate) dp_irq_unknown: bool,
     pub(crate) hotplug: bool,
+}
+
+const _: () = assert!(MAX_GPUS <= u32::BITS as usize);
+
+impl Drained {
+    /// One event: RM posts the notifier index the event object was allocated with (`os.c`
+    /// `osNotifyEvent`); `gpu` is the GPU index its handle names, if any. A DP IRQ is never
+    /// dropped: without a GPU it counts for every GPU.
+    pub(crate) fn add(&mut self, notify_index: u32, gpu: Option<usize>) {
+        if notify_index == EventKind::DpIrq.notify_index() {
+            match gpu.filter(|&g| g < MAX_GPUS) {
+                Some(g) => self.dp_irq_gpus |= 1 << g,
+                None => self.dp_irq_unknown = true,
+            }
+        } else if notify_index == EventKind::Hotplug.notify_index() {
+            self.hotplug = true;
+        }
+    }
+
+    /// The GPU indices for `Signals::dp_irq`, lowest first: each GPU that had a DP IRQ, then
+    /// `usize::MAX` (every GPU) for a DP IRQ whose GPU is unknown.
+    pub(crate) fn dp_irq_targets(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..MAX_GPUS)
+            .filter(|&g| self.dp_irq_gpus & (1 << g) != 0)
+            .chain(self.dp_irq_unknown.then_some(usize::MAX))
+    }
 }
 
 /// The driver version from the first line of `/proc/driver/nvidia/version`; failures logged.

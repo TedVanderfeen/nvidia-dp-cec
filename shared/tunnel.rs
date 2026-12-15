@@ -55,7 +55,7 @@ pub(crate) enum TxResult {
 }
 
 impl TxResult {
-    /// `enum nvdpcec_tx_status` (also what `nvdpcec_shim_cec_tx_done()` takes);
+    /// `enum nvdpcec_tx_status`, the `status` of a uapi `NVDPCEC_EVT_TX_DONE` record;
     /// `None` for [`TxResult::None`].
     pub(crate) const fn status(self) -> Option<u32> {
         match self {

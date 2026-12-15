@@ -46,8 +46,8 @@ pub(crate) trait Host: Clock {
     fn log_enabled(&self, level: Level) -> bool;
 }
 
-/// PCI address of a GPU, as the shim's `nvdpcec_shim_drm_find_connector()` takes it and as
-/// uapi v2's `struct nvdpcec_display` carries it.
+/// PCI address of a GPU, as the helper's DRM connector lookup matches it (the `device` link of
+/// `/sys/class/drm/cardN`) and as uapi v3's `struct nvdpcec_adapter_add` carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PciAddr {
     pub(crate) domain: u32,

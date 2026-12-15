@@ -2,11 +2,12 @@
 
 //! The bodies of the `probe` and `test-tx` commands over any [`RmClient`]: the same `Session`,
 //! `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the
-//! loops are helper code. Uses only `crate::shared` and `std`: the host tests run these against
-//! `FakeRm` (design §3.1; no GPU needed).
+//! loops are helper code. Uses only `crate::shared`, `crate::discover` and `std`: the host tests
+//! run these against `FakeRm` (design §3.1; no GPU needed).
 
 use std::io::{self, Write};
 
+use crate::discover::{name_str, Connector, Lookup};
 use crate::shared::aux::{self, AuxError};
 use crate::shared::dpcd::*;
 use crate::shared::edid;
@@ -60,13 +61,15 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
     })
 }
 
-/// `probe`: every GPU, its connected DisplayPort displays, their adapters and CEC tunnelling,
-/// read-only. No `DRM connector:` line: the module looks up connectors (design §5.3, D24).
+/// `probe`: every GPU, its connected DisplayPort displays, their adapters, CEC tunnelling and
+/// DRM connector, read-only. `connector` looks up the DRM connector showing an EDID on a GPU (the
+/// helper: `crate::drm::find_connector`).
 pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,
     cards: &[Card],
     s: &Session<R>,
+    connector: &dyn Fn(PciAddr, &[u8]) -> Result<Connector, Lookup>,
     host: &H,
 ) -> io::Result<()> {
     let mut edid_buf = Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed());
@@ -93,13 +96,19 @@ pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
             let edid = gpu.edid(id, &mut edid_buf);
             let probe = tunnel::probe(&mut gpu.aux(id, host), true);
             cec += u32::from(probe.is_ok_and(|p| p.cec_capable()));
-            print_display(out, id, probe, edid)?;
+            print_display(out, id, probe, edid, || connector(gpu.pci(), edid))?;
         }
     }
     writeln!(out, "{} CEC-capable adapter{} found", cec, if cec == 1 { "" } else { "s" })
 }
 
-fn print_display<W: Write>(out: &mut W, id: u32, probe: Result<Probe, AuxError>, edid: &[u8]) -> io::Result<()> {
+fn print_display<W: Write>(
+    out: &mut W,
+    id: u32,
+    probe: Result<Probe, AuxError>,
+    edid: &[u8],
+    connector: impl FnOnce() -> Result<Connector, Lookup>,
+) -> io::Result<()> {
     const DS_TYPE: [&str; 8] = ["DP", "VGA", "DVI", "HDMI", "other", "none", "DP++", "wireless"];
     write!(out, "  DP display {id:#010x}: ")?;
     let p = match probe {
@@ -122,6 +131,20 @@ fn print_display<W: Write>(out: &mut W, id: u32, probe: Result<Probe, AuxError>,
         )?;
     } else {
         writeln!(out, "    CEC tunneling: no")?;
+    }
+
+    match connector() {
+        Ok(c) => writeln!(out, "    DRM connector: {} (card {}, connector id {})", name_str(&c.name), c.card_no, c.id)?,
+        Err(why) => writeln!(
+            out,
+            "    DRM connector: {}",
+            match why {
+                Lookup::NoDevice => "none (no DRM device for this GPU)",
+                Lookup::NotFound => "not found (no connector has this EDID)",
+                Lookup::Ambiguous => "ambiguous (several connectors have this EDID)",
+                Lookup::NoConnectorId => "unknown (the kernel has no connector_id in sysfs, before Linux 6.5)",
+            }
+        )?,
     }
 
     if edid.is_empty() {

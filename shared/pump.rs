@@ -12,8 +12,9 @@
 //!   [`IRQ_SAFETY_MS`] (safety poll). A run woken before any of these polls
 //!   nothing.
 //! - IRQ filter (review E4a): a poll that only an IRQ asked for covers the
-//!   adapters whose display the IRQ named (all of them for display id 0;
-//!   none for an id no adapter has), see [`Pump::polls`]. The id mapping is
+//!   adapters whose display the IRQ named (every adapter of the named GPU for
+//!   display id 0, every adapter of every GPU for an unknown GPU; none for an
+//!   id no adapter has), see [`Pump::polls`] and [`IrqLog::record`]. The id mapping is
 //!   unverified on hardware (F25), so a safety poll that finds events nobody
 //!   announced on an adapter the filter skipped turns the filter off for good,
 //!   instead of counting a miss ([`Verdict::FilterOff`]).
@@ -30,6 +31,8 @@
 //!   [`Pump::request_scan`], or sooner if [`Pump::scan_by`] asks.
 //! - A transmit without a result after [`TX_TIMEOUT_MS`] fails
 //!   ([`AdapterClock::tx_expired`]).
+//! - After a system resume ([`Pump::on_resume`]) the next run scans, polls
+//!   and checks, as the first one does.
 //!
 //! One pump serves all adapters (as the helper's single loop does). Usage, from
 //! one work item that is never run concurrently with itself:
@@ -181,6 +184,15 @@ impl Pump {
         self.next_scan = 0;
     }
 
+    /// The system resumed from suspend: the next [`Pump::begin`] scans, polls
+    /// and checks. The IRQ mode, the filter and the miss count stay: a sleep
+    /// says nothing about the IRQ path.
+    pub(crate) fn on_resume(&mut self) {
+        self.next_scan = 0;
+        self.next_check = 0;
+        self.last_poll = None;
+    }
+
     /// Rescan at `at` (absolute ms) at the latest, e.g. while an adapter waits
     /// for its DRM connector. Call it after [`Pump::begin`] in a run that
     /// scanned, which sets the regular rescan.
@@ -231,7 +243,7 @@ impl Pump {
     }
 
     /// Whether this run polls an adapter. `signalled`: an IRQ since the last
-    /// run named the adapter's display, or named no display (id 0). Call it for
+    /// run named the adapter ([`Irqs::names`]). Call it for
     /// every enabled adapter, and [`Pump::adapter_polled`] after polling one.
     pub(crate) fn polls(&self, due: Due, signalled: bool, a: &mut AdapterIrq) -> bool {
         if !due.poll {
@@ -301,7 +313,7 @@ impl Pump {
 /// (review E4a), lock-free.
 #[derive(Debug)]
 pub(crate) struct IrqLog {
-    /// An IRQ named no display (id 0) or a GPU beyond [`MAX_GPUS`].
+    /// An IRQ named a GPU beyond [`MAX_GPUS`] (the unknown GPU, `usize::MAX`).
     all: AtomicBool,
     /// Per GPU index, the display ids (one bit each) IRQs named.
     ids: [AtomicU32; MAX_GPUS],
@@ -314,14 +326,18 @@ impl IrqLog {
         IrqLog { all: AtomicBool::new(false), ids: [NONE; MAX_GPUS] }
     }
 
-    /// From the DP IRQ callback of GPU `gpu`, at `now`. Returns when the pump
-    /// work has to run for it ([`IRQ_COALESCE_MS`] later).
+    /// A DP IRQ of GPU index `gpu` for `display_id`, at `now`: display 0
+    /// names every display of that GPU (the helper's OS events name the GPU
+    /// but no display, design §9), a GPU index beyond [`MAX_GPUS`] (the
+    /// helper's `usize::MAX`: an event whose GPU is unknown) every display of
+    /// every GPU. Returns when the pump work has to run for it
+    /// ([`IRQ_COALESCE_MS`] later).
     pub(crate) fn record(&self, gpu: usize, display_id: u32, now: u64) -> u64 {
         match self.ids.get(gpu) {
-            Some(ids) if display_id != 0 => {
-                ids.fetch_or(display_id, SeqCst);
+            Some(ids) => {
+                ids.fetch_or(if display_id == 0 { u32::MAX } else { display_id }, SeqCst);
             }
-            _ => self.all.store(true, SeqCst),
+            None => self.all.store(true, SeqCst),
         }
         now + IRQ_COALESCE_MS
     }
@@ -351,8 +367,8 @@ pub(crate) struct Irqs {
 }
 
 impl Irqs {
-    /// An IRQ named this display, or named no display (`signalled` of
-    /// [`Pump::polls`]).
+    /// An IRQ named this display, every display of its GPU, or an unknown
+    /// GPU (`signalled` of [`Pump::polls`]).
     pub(crate) fn names(&self, gpu: usize, display_id: u32) -> bool {
         self.all || self.ids.get(gpu).is_some_and(|&ids| ids & display_id != 0)
     }

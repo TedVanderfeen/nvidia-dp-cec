@@ -1,28 +1,37 @@
 // SPDX-License-Identifier: MIT
 
-//! `run`: the helper's service loop (design §5.3), the userspace GPU access's RM side. One
+//! `run`: the helper's service (design `docs/reports/userspace-only-option.md` §1, §5.2, §9). One
 //! thread polls the control device and the RM event fd, hands the module's requests to the shared
-//! engine's [`adapter_request`]/[`adapter_release`] (through [`CtlDevice`]) and runs the engine
-//! when its delay is up. The engine scans, probes, reports displays and polls the adapters; the
-//! module registers them (D24).
+//! engine ([`HelperPort::request`]) and runs the engine when its delay is up. The engine scans,
+//! probes and polls the adapters; it reports the displays to the helper's display registry,
+//! which registers their CEC adapters through the control device ([`CtlRegistrar`]).
+//!
+//! - **DP IRQ events** name their GPU by the event object's handle; one whose handle names no
+//!   GPU polls every adapter of every GPU.
+//! - **System resume:** `CLOCK_MONOTONIC` stops during suspend, `CLOCK_BOOTTIME` does not. When
+//!   their difference grew by at least [`sys::RESUME_GAP_MS`] since the last wake, the engine
+//!   rescans, probes again and polls at once ([`Signals::resume`]).
+//! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle, then the control device
+//!   closes; the module keeps the adapters for `NVDPCEC_ORPHAN_GRACE_MS` and hands them to a
+//!   restarted helper.
 //!
 //! Exit codes: 0 after SIGINT/SIGTERM; 1 when the control device fails (the module went away:
 //! systemd decides); 2 when the helper can't start (not root, no RM, no usable GPU, no control
 //! device), which systemd's restart covers while the driver comes up.
-//!
-//! [`adapter_request`]: crate::shared::engine::adapter_request
-//! [`adapter_release`]: crate::shared::engine::adapter_release
 
 use std::io::ErrorKind;
 
-use crate::ctl_dev::{self, CtlDevice, Req, READ_BATCH};
+use crate::ctl_dev::{self, CtlDevice, CtlRegistrar, READ_BATCH};
+use crate::discover;
 use crate::host::UserHost;
 use crate::nvctl::IoctlRm;
-use crate::shared::engine::{AdapterId, CecPort, Engine, Signals};
+use crate::port::HelperPort;
+use crate::registry::DisplayRegistry;
+use crate::shared::engine::{Engine, Signals};
 use crate::shared::host::{Clock, Host, Level};
 use crate::shared::rm::session::Session;
 use crate::shared::rm::RmClient;
-use crate::shared::uapi::{NvdpcecRequest, NVDPCEC_REQ_TRANSMIT, NVDPCEC_TX_ERROR};
+use crate::shared::uapi::{NvdpcecRequest, NVDPCEC_ORPHAN_GRACE_MS, NVDPCEC_UAPI_VERSION};
 use crate::sys;
 
 /// A session of `rm`, built in place on the heap (about 3 KiB with room for every GPU; design
@@ -60,8 +69,9 @@ pub(crate) fn require_root<H: Host>(host: &H) -> bool {
     root
 }
 
-/// The service (module documentation); returns the exit code.
-pub(crate) fn run(host: &UserHost) -> u8 {
+/// The service (module documentation), with an unregister delay of `unregister_delay_s` seconds
+/// ([`discover::unregister_delay_ms`]); returns the exit code.
+pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     if !require_root(host) {
         return 2;
     }
@@ -77,33 +87,55 @@ pub(crate) fn run(host: &UserHost) -> u8 {
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
         return 2;
     }
-    let Ok(mut cec) = CtlDevice::open(host) else {
+    let Ok(dev) = CtlDevice::open() else {
         return 2;
     };
+    let delay = discover::unregister_delay_ms(unregister_delay_s);
+    let mut registry = Box::new(DisplayRegistry::new(CtlRegistrar::new(dev), delay));
     if let Err(e) = sys::on_terminate() {
         host.log(Level::Err, format_args!("sigaction: {e}"));
         return 1;
     }
+    let delay = match delay {
+        Some(ms) => format!("{} s", ms / 1000),
+        None => "never".to_owned(),
+    };
     host.log(
         Level::Info,
-        format_args!("nvidia-dp-cec helper running (NVIDIA driver {})", session.rm().version()),
+        format_args!(
+            "nvidia-dp-cec helper running (NVIDIA driver {}, interface version {NVDPCEC_UAPI_VERSION}, \
+             unregister delay {delay})",
+            session.rm().version()
+        ),
     );
-    let rc = serve(&session, &mut engine, &mut cec, host);
-    host.log(Level::Info, format_args!("stopping"));
-    cec.idle_all(&session, host);
+    let rc = serve(&session, &mut engine, &mut registry, host);
+    host.log(
+        Level::Info,
+        format_args!(
+            "stopping; the module keeps the CEC adapters for {} s for a restarted helper",
+            NVDPCEC_ORPHAN_GRACE_MS / 1000
+        ),
+    );
+    HelperPort { registry: &mut registry, session: &session, host }.idle_all();
     rc
 }
 
 /// The loop until SIGINT/SIGTERM (0) or a control-device or poll failure (1).
-fn serve(session: &Session<IoctlRm>, engine: &mut Engine<IoctlRm>, cec: &mut CtlDevice, host: &UserHost) -> u8 {
+fn serve(
+    session: &Session<IoctlRm>,
+    engine: &mut Engine<IoctlRm>,
+    registry: &mut DisplayRegistry<CtlRegistrar>,
+    host: &UserHost,
+) -> u8 {
     let sig = Signals::new();
     // None when NV_ESC_ALLOC_OS_EVENT failed: then that fd is never polled.
     let rm_fd = session.rm().event_fd();
     let mut reqs = [NvdpcecRequest::default(); READ_BATCH];
     let mut run_at = 0u64;
+    let mut boot_offset = sys::boot_offset_ms();
     while !sys::terminated() {
         let now = host.now_ms();
-        let ready = match sys::poll2(cec.fd(), rm_fd, run_at.saturating_sub(now)) {
+        let ready = match sys::poll2(registry.registrar().dev.fd(), rm_fd, run_at.saturating_sub(now)) {
             Ok(r) => r,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -111,6 +143,14 @@ fn serve(session: &Session<IoctlRm>, engine: &mut Engine<IoctlRm>, cec: &mut Ctl
                 return 1;
             }
         };
+        let now = host.now_ms();
+        let offset = sys::boot_offset_ms();
+        if let Some(slept) = sys::slept_ms(boot_offset, offset) {
+            host.log(Level::Info, format_args!("system resumed (slept {} s)", slept / 1000));
+            sig.resume();
+            run_at = now;
+        }
+        boot_offset = offset;
         if ready.cec_hangup {
             // The module is going away: exit, and let systemd decide.
             host.log(Level::Err, format_args!("/dev/nvidia-dp-cec: POLLERR/POLLHUP"));
@@ -120,12 +160,17 @@ fn serve(session: &Session<IoctlRm>, engine: &mut Engine<IoctlRm>, cec: &mut Ctl
             host.log(Level::Err, format_args!("/dev/nvidiactl: POLLERR/POLLHUP"));
             return 1;
         }
-        let now = host.now_ms();
         if ready.rm {
-            let ev = session.rm().drain_events();
-            if ev.dp_irq {
-                // OS events name no GPU or display (F16): the IRQ names every adapter.
-                run_at = run_at.min(sig.dp_irq(usize::MAX, 0, now));
+            let ev = session.rm().drain_events(|h| session.gpu_for_event(h));
+            for gpu in ev.dp_irq_targets() {
+                if host.log_enabled(Level::Debug) {
+                    match session.gpus().get(gpu) {
+                        Some(g) => host.log(Level::Debug, format_args!("DP IRQ event on GPU {} (index {gpu})", g.pci())),
+                        None => host.log(Level::Debug, format_args!("DP IRQ event on an unknown GPU")),
+                    }
+                }
+                // OS events name no display (F16): the IRQ names every adapter of its GPU.
+                run_at = run_at.min(sig.dp_irq(gpu, 0, now));
             }
             if ev.hotplug {
                 if host.log_enabled(Level::Debug) {
@@ -136,52 +181,32 @@ fn serve(session: &Session<IoctlRm>, engine: &mut Engine<IoctlRm>, cec: &mut Ctl
             }
         }
         if ready.cec {
-            let batch = match cec.read_requests(&mut reqs) {
+            let batch = match registry.registrar().dev.read_requests(&mut reqs) {
                 Ok(b) => b,
                 Err(e) => {
                     host.log(Level::Err, format_args!("/dev/nvidia-dp-cec: read: {e}"));
                     return 1;
                 }
             };
+            let mut port = HelperPort { registry: &mut *registry, session, host };
             for r in batch {
-                handle_request(session, cec, r, host);
-                // A kick, as the kernel's CEC callbacks do.
+                match ctl_dev::request(r) {
+                    Some(q) => port.request(r.id, q),
+                    None => {
+                        if host.log_enabled(Level::Debug) {
+                            host.log(Level::Debug, format_args!("adapter {}: unknown request type {}", r.id, r.type_));
+                        }
+                    }
+                }
+                // A kick, as the CEC callbacks of a kernel driver would.
                 run_at = now;
             }
         }
         if host.now_ms() >= run_at {
-            let d = engine.run(session, &sig, cec, host);
+            let d = engine.run(session, &sig, &mut HelperPort { registry: &mut *registry, session, host }, host);
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }
     }
     0
-}
-
-/// One module request.
-fn handle_request(session: &Session<IoctlRm>, cec: &mut CtlDevice, r: &NvdpcecRequest, host: &UserHost) {
-    let Some(id) = AdapterId::new(r.id) else {
-        return;
-    };
-    match ctl_dev::request(r) {
-        Some(Req::Release { idle }) => cec.release(session, id, idle, host),
-        Some(Req::Cec(q)) => {
-            // None: an id this helper does not know.
-            if let Some(Err(e)) = cec.request(session, id, q, host) {
-                if r.type_ == NVDPCEC_REQ_TRANSMIT {
-                    // The module waits for the transmit's result.
-                    cec.tx_done(id, NVDPCEC_TX_ERROR);
-                }
-                host.log(
-                    Level::Warn,
-                    format_args!("adapter {}: request {} failed: {}", r.id, r.type_, crate::cmd::strerror(e)),
-                );
-            }
-        }
-        None => {
-            if host.log_enabled(Level::Debug) {
-                host.log(Level::Debug, format_args!("unknown request type {}", r.type_));
-            }
-        }
-    }
 }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! `nvidia-dp-cec-helper`: NVIDIA RM access from userspace for nvidia-dp-cec.ko's userspace GPU
-//! access, plus read-only and debug commands (design `docs/reports/oo-design-76859d7.md` §3,
-//! §5.3, §8).
+//! `nvidia-dp-cec-helper`: NVIDIA RM access, display discovery, CEC tunnelling and CEC adapter
+//! registration for nvidia-dp-cec.ko, which only creates the adapters and passes CEC requests
+//! through (design `docs/reports/userspace-only-option.md` §1), plus read-only and debug
+//! commands.
 //!
-//! - `probe` (default): connected DisplayPort displays and their CEC tunnelling ([`cmd::probe`]).
-//! - `run`: the service ([`run::run`]).
+//! - `probe` (default): connected DisplayPort displays, their CEC tunnelling and DRM connector
+//!   ([`cmd::probe`]).
+//! - `run [--unregister-delay S]`: the service ([`run::run`]).
 //! - `bench [MS [S]]`: CPU cost of polling an adapter.
 //! - `test-tx`: one CEC round trip on the first CEC-capable adapter ([`cmd::test_tx`]).
 //!
@@ -13,22 +15,28 @@
 //! start or bad usage.
 //!
 //! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
-//! source. The helper is the only user of `shared/`, so an unused shared item is an error in
-//! every helper build (`make`, `make static`).
+//! source. The helper is the only user of `shared/`, so an unused item, in `shared/` or in the
+//! helper's own files, is an error in every helper build (`make`, `make static`).
 
-#[deny(dead_code)]
+#![deny(dead_code)]
+
 #[path = "../../shared/mod.rs"]
 mod shared;
 
 mod cmd;
 mod ctl_dev;
+mod discover;
+mod drm;
 mod host;
 mod nvctl;
+mod port;
+mod registry;
 mod run;
 mod sys;
 mod version;
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -46,8 +54,11 @@ Usage: nvidia-dp-cec-helper [-v] [COMMAND]
 Commands:
   probe   List connected DisplayPort displays and their CEC tunneling
           support (read-only; default)
-  run     Service: report CEC-capable displays to nvidia-dp-cec.ko and relay
-          CEC traffic until SIGTERM
+  run [--unregister-delay SECONDS]
+          Service: register a CEC adapter with nvidia-dp-cec.ko for each
+          CEC-capable display and relay CEC traffic until SIGTERM. A display
+          that stays disconnected for SECONDS (default 5; 0: at once;
+          1000 or more: never) loses its adapter
   bench [INTERVAL_MS [SECONDS]]
           Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per
           interval (default 20 ms for 30 s) on the first CEC-capable adapter,
@@ -72,12 +83,26 @@ fn main() -> ExitCode {
 
 /// Parses the arguments as `getopt("vh")` with GNU argument permutation does, and runs the
 /// command; returns the exit code.
-fn cli(args: impl Iterator<Item = String>) -> u8 {
+fn cli(mut args: impl Iterator<Item = String>) -> u8 {
     let mut words = Vec::new();
     let mut options = true;
-    for a in args {
+    // `run --unregister-delay S` (or `=S`).
+    let mut unregister_delay: Option<u32> = None;
+    while let Some(a) = args.next() {
         if options && a == "--" {
             options = false;
+        } else if options && (a == "--unregister-delay" || a.starts_with("--unregister-delay=")) {
+            let value = match a.split_once('=') {
+                Some((_, v)) => Some(v.to_owned()),
+                None => args.next(),
+            };
+            match value.and_then(|v| v.parse().ok()) {
+                Some(s) => unregister_delay = Some(s),
+                None => {
+                    eprintln!("nvidia-dp-cec-helper: --unregister-delay needs a number of seconds");
+                    return usage_error();
+                }
+            }
         } else if options && a.len() > 1 && a.starts_with('-') {
             for c in a.chars().skip(1) {
                 match c {
@@ -100,6 +125,10 @@ fn cli(args: impl Iterator<Item = String>) -> u8 {
     let cmd = words.next().unwrap_or("probe");
     let rest: Vec<&str> = words.collect();
     let host = UserHost::new();
+    if unregister_delay.is_some() && cmd != "run" {
+        eprintln!("nvidia-dp-cec-helper: --unregister-delay is an option of run");
+        return usage_error();
+    }
     match (cmd, rest.as_slice()) {
         ("bench", rest) if rest.len() <= 2 => {
             let num = |i: usize, default: u64| rest.get(i).map_or(Some(default), |s| s.parse().ok().filter(|&n| n != 0));
@@ -112,7 +141,10 @@ fn cli(args: impl Iterator<Item = String>) -> u8 {
         (_, [_, ..]) => usage_error(),
         ("probe", []) => probe(&host),
         ("test-tx", []) => test_tx(&host),
-        ("run", []) => run::run(&host),
+        ("run", []) => run::run(
+            &host,
+            unregister_delay.unwrap_or((discover::UNREGISTER_DELAY_MS / 1000) as u32),
+        ),
         (other, []) => {
             host.log(Level::Err, format_args!("unknown command '{other}'"));
             usage_error()
@@ -146,7 +178,8 @@ fn probe(host: &UserHost) -> u8 {
         return 2;
     };
     let mut out = io::stdout().lock();
-    match cmd::probe(&mut out, s.rm().version(), s.rm().cards(), &s, host).and_then(|()| out.flush()) {
+    let connector = |pci, edid: &[u8]| drm::find_connector(Path::new(drm::SYSFS_DRM), pci, edid);
+    match cmd::probe(&mut out, s.rm().version(), s.rm().cards(), &s, &connector, host).and_then(|()| out.flush()) {
         Ok(()) => 0,
         Err(e) => output_failed(e),
     }

@@ -1,100 +1,75 @@
 // SPDX-License-Identifier: MIT
 
-//! `/dev/nvidia-dp-cec`, the module's control device, as a uapi v2 client (design §4.4,
-//! §4.4.1): [`CtlDevice`] is the helper's [`CecPort`]. A display the scan found is one
-//! `NVDPCEC_IOC_DISPLAY`, the end of a scan one `NVDPCEC_IOC_SCAN_DONE`, a received message or a
-//! transmit result one 32-byte `struct nvdpcec_event` written; `read()` returns the module's
-//! requests.
+//! `/dev/nvidia-dp-cec`, the C module's control device, as a uapi v3 client (design
+//! `docs/reports/userspace-only-option.md` §4): [`CtlDevice`] says `HELLO`, adds and removes CEC
+//! adapters, sets their physical address, reads the CEC framework's requests and writes received
+//! messages and transmit results. [`CtlRegistrar`] is the display registry's [`Registrar`] over
+//! it.
 //!
-//! The adapters the module handed out are kept per id with their `(gpu, display_id)` and their
-//! [`AdapterIo`]: an entry is added the first time `IOC_DISPLAY` returns an id and removed at
-//! `NVDPCEC_REQ_RELEASE` for it. Ids are never reused across a re-registration, so a queued
-//! `RELEASE{old}` only ever removes the old entry.
+//! When the helper closes the device, the module keeps its adapters for
+//! `NVDPCEC_ORPHAN_GRACE_MS` and re-attaches one to a restarted helper that adds the same key with
+//! the same facts, replaying the framework's last requests (design §4.2).
 
-use std::cell::{RefCell, RefMut};
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-use crate::shared::aux::AuxError;
-use crate::shared::engine::{adapter_release, adapter_request, AdapterId, AdapterIo, CecPort, DisplayFacts, Request};
-use crate::shared::host::{Clock, Host, Level};
-use crate::shared::rm::session::Session;
-use crate::shared::rm::RmClient;
+use crate::discover::{self, Connector, Lookup, NAME_LEN};
+use crate::drm;
+use crate::host::log;
+use crate::registry::Registrar;
+use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts, Request, MAX_ADAPTERS};
+use crate::shared::host::{Level, PciAddr};
 use crate::shared::uapi::{
-    NvdpcecDisplay, NvdpcecEvent, NvdpcecHello, NvdpcecRequest, NvdpcecScanDone, NVDPCEC_DEVICE_NAME,
-    NVDPCEC_EVT_RX, NVDPCEC_EVT_TX_DONE, NVDPCEC_IOC_DISPLAY, NVDPCEC_IOC_HELLO, NVDPCEC_IOC_SCAN_DONE,
-    NVDPCEC_MAX_MSG, NVDPCEC_REQ_ENABLE, NVDPCEC_REQ_LOG_ADDR_MASK, NVDPCEC_REQ_MONITOR_ALL, NVDPCEC_REQ_RELEASE,
-    NVDPCEC_REQ_TRANSMIT, NVDPCEC_UAPI_VERSION,
+    NvdpcecAdapterAdd, NvdpcecAdapterRef, NvdpcecEvent, NvdpcecHello, NvdpcecPhysAddr, NvdpcecRequest,
+    NVDPCEC_DEVICE_NAME, NVDPCEC_EVT_RX, NVDPCEC_EVT_TX_DONE, NVDPCEC_IOC_ADD_ADAPTER, NVDPCEC_IOC_HELLO,
+    NVDPCEC_IOC_REMOVE_ADAPTER, NVDPCEC_IOC_SET_PHYS_ADDR, NVDPCEC_MAX_MSG, NVDPCEC_REQ_ENABLE,
+    NVDPCEC_REQ_LOG_ADDR_MASK, NVDPCEC_REQ_MONITOR_ALL, NVDPCEC_REQ_TRANSMIT, NVDPCEC_UAPI_VERSION,
 };
+use crate::sys;
 
 /// Request records taken per `read()`.
 pub(crate) const READ_BATCH: usize = 8;
 
-/// A module request, decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Req<'a> {
-    /// `NVDPCEC_REQ_RELEASE`: the adapter is gone; `idle`: its display is still there.
-    Release { idle: bool },
-    /// A CEC framework request for [`adapter_request`].
-    Cec(Request<'a>),
-}
+/// `ENOENT`.
+const ENOENT: i32 = 2;
 
 /// Decodes one request record; None for an unknown type or a message longer than
 /// `NVDPCEC_MAX_MSG` (the module never sends one).
-pub(crate) fn request(r: &NvdpcecRequest) -> Option<Req<'_>> {
+pub(crate) fn request(r: &NvdpcecRequest) -> Option<Request<'_>> {
     Some(match r.type_ {
-        NVDPCEC_REQ_ENABLE => Req::Cec(Request::Enable(r.value != 0)),
-        NVDPCEC_REQ_MONITOR_ALL => Req::Cec(Request::MonitorAll(r.value != 0)),
-        NVDPCEC_REQ_LOG_ADDR_MASK => Req::Cec(Request::LogAddrMask(r.value as u16)),
-        NVDPCEC_REQ_TRANSMIT => {
-            Req::Cec(Request::Transmit { attempts: r.attempts, msg: r.msg.get(..usize::from(r.len))? })
-        }
-        NVDPCEC_REQ_RELEASE => Req::Release { idle: r.value != 0 },
+        NVDPCEC_REQ_ENABLE => Request::Enable(r.value != 0),
+        NVDPCEC_REQ_MONITOR_ALL => Request::MonitorAll(r.value != 0),
+        NVDPCEC_REQ_LOG_ADDR_MASK => Request::LogAddrMask(r.value as u16),
+        NVDPCEC_REQ_TRANSMIT => Request::Transmit { attempts: r.attempts, msg: r.msg.get(..usize::from(r.len))? },
         _ => return None,
     })
 }
 
-/// One adapter the module handed out.
-struct Adapter {
-    id: AdapterId,
-    /// Engine GPU index (`Session::gpus()`).
-    gpu: usize,
-    display_id: u32,
-    io: RefCell<AdapterIo>,
-}
-
-/// The open control device and the adapters it handed out.
+/// The open control device.
 pub(crate) struct CtlDevice {
     file: File,
-    adapters: Vec<Adapter>,
 }
 
 impl CtlDevice {
     /// Opens `/dev/nvidia-dp-cec` (`O_RDWR | O_CLOEXEC | O_NONBLOCK`) and says
     /// `NVDPCEC_IOC_HELLO` with [`NVDPCEC_UAPI_VERSION`]; failures logged.
-    pub(crate) fn open<H: Host>(host: &H) -> Result<Self, ()> {
+    pub(crate) fn open() -> Result<Self, ()> {
         let path = format!("/dev/{NVDPCEC_DEVICE_NAME}");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(crate::sys::O_NONBLOCK)
-            .open(&path)
-            .map_err(|e| {
-                host.log(Level::Err, format_args!("{path}: {e} (is nvidia-dp-cec.ko loaded?)"));
-            })?;
+        let file = OpenOptions::new().read(true).write(true).custom_flags(sys::O_NONBLOCK).open(&path).map_err(|e| {
+            log(Level::Err, format_args!("{path}: {e} (is nvidia-dp-cec.ko loaded?)"));
+        })?;
         let mut hello = NvdpcecHello { version: NVDPCEC_UAPI_VERSION };
         // SAFETY: `NVDPCEC_IOC_HELLO` encodes `struct nvdpcec_hello`, which `hello` is.
-        if let Err(e) = unsafe { crate::sys::ioctl_ptr(file.as_raw_fd(), NVDPCEC_IOC_HELLO, &mut hello) } {
-            host.log(
-                Level::Err,
-                format_args!("module rejected interface version {NVDPCEC_UAPI_VERSION}: {e}"),
-            );
+        if let Err(e) = unsafe { sys::ioctl_ptr(file.as_raw_fd(), NVDPCEC_IOC_HELLO, &mut hello) } {
+            log(Level::Err, format_args!("module rejected interface version {NVDPCEC_UAPI_VERSION}: {e}"));
             return Err(());
         }
-        Ok(CtlDevice { file, adapters: Vec::new() })
+        Ok(CtlDevice { file })
     }
 
     /// The device's fd, for `poll()`.
@@ -102,16 +77,35 @@ impl CtlDevice {
         self.file.as_raw_fd()
     }
 
-    /// Up to [`READ_BATCH`] queued requests into `buf`; none when the queue is empty (`EAGAIN`).
-    pub(crate) fn read_requests<'b>(
-        &mut self,
-        buf: &'b mut [NvdpcecRequest; READ_BATCH],
-    ) -> io::Result<&'b [NvdpcecRequest]> {
+    /// `NVDPCEC_IOC_ADD_ADAPTER`: the module's id of the new or re-attached adapter.
+    pub(crate) fn add(&self, a: &NvdpcecAdapterAdd) -> io::Result<u32> {
+        let mut rec = *a;
+        // SAFETY: `NVDPCEC_IOC_ADD_ADAPTER` encodes `struct nvdpcec_adapter_add`, which `rec` is.
+        unsafe { sys::ioctl_ptr(self.fd(), NVDPCEC_IOC_ADD_ADAPTER, &mut rec) }?;
+        Ok(rec.id)
+    }
+
+    /// `NVDPCEC_IOC_REMOVE_ADAPTER`.
+    pub(crate) fn remove(&self, id: u32) -> io::Result<()> {
+        let mut rec = NvdpcecAdapterRef { id };
+        // SAFETY: `NVDPCEC_IOC_REMOVE_ADAPTER` encodes `struct nvdpcec_adapter_ref`, which `rec` is.
+        unsafe { sys::ioctl_ptr(self.fd(), NVDPCEC_IOC_REMOVE_ADAPTER, &mut rec) }.map(drop)
+    }
+
+    /// `NVDPCEC_IOC_SET_PHYS_ADDR`; `pa` may be `NVDPCEC_PHYS_ADDR_INVALID`.
+    pub(crate) fn set_phys_addr(&self, id: u32, pa: u16) -> io::Result<()> {
+        let mut rec = NvdpcecPhysAddr { id, phys_addr: pa, reserved: 0 };
+        // SAFETY: `NVDPCEC_IOC_SET_PHYS_ADDR` encodes `struct nvdpcec_phys_addr`, which `rec` is.
+        unsafe { sys::ioctl_ptr(self.fd(), NVDPCEC_IOC_SET_PHYS_ADDR, &mut rec) }.map(drop)
+    }
+
+    /// Queued requests into `buf`, as many as fit; none when the queue is empty (`EAGAIN`).
+    pub(crate) fn read_requests<'b>(&self, buf: &'b mut [NvdpcecRequest]) -> io::Result<&'b [NvdpcecRequest]> {
         // SAFETY: `NvdpcecRequest` is `repr(C)` of integers only, so any bytes the module writes
-        // are a valid value, and the slice covers exactly `buf`.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size_of::<[NvdpcecRequest; READ_BATCH]>()) };
+        // are a valid value, and the byte slice covers exactly `buf`.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), size_of_val(buf)) };
         let n = loop {
-            match self.file.read(bytes) {
+            match (&self.file).read(bytes) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break 0,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -121,111 +115,115 @@ impl CtlDevice {
         Ok(&buf[..n / size_of::<NvdpcecRequest>()])
     }
 
-    fn adapter(&self, id: AdapterId) -> Option<&Adapter> {
-        self.adapters.iter().find(|a| a.id == id)
-    }
-
-    /// A CEC framework request for adapter `id` ([`adapter_request`]); None: no such adapter.
-    pub(crate) fn request<R: RmClient, H: Host>(
-        &self,
-        s: &Session<R>,
-        id: AdapterId,
-        req: Request<'_>,
-        host: &H,
-    ) -> Option<Result<(), AuxError>> {
-        let a = self.adapter(id)?;
-        Some(adapter_request(s, a.gpu, a.display_id, &mut a.io.borrow_mut(), req, host))
-    }
-
-    /// `NVDPCEC_REQ_RELEASE` for `id`: [`adapter_release`], then the id is forgotten.
-    pub(crate) fn release<R: RmClient, K: Clock>(&mut self, s: &Session<R>, id: AdapterId, idle: bool, clock: &K) {
-        let Some(i) = self.adapters.iter().position(|a| a.id == id) else {
-            return;
-        };
-        let mut a = self.adapters.swap_remove(i);
-        adapter_release(s, a.gpu, a.display_id, a.io.get_mut(), idle, clock);
-    }
-
-    /// At exit: idles every adapter whose tunnelling is enabled ([`adapter_release`] with
-    /// `idle`), sending nothing; the module orphans them when the device closes (D13).
-    pub(crate) fn idle_all<R: RmClient, K: Clock>(&mut self, s: &Session<R>, clock: &K) {
-        for a in &mut self.adapters {
-            adapter_release(s, a.gpu, a.display_id, a.io.get_mut(), true, clock);
-        }
-    }
-
-    /// Writes one event record.
-    fn send(&mut self, ev: &NvdpcecEvent) {
+    /// Writes whole event records.
+    pub(crate) fn write_events(&self, ev: &[NvdpcecEvent]) -> io::Result<()> {
         // SAFETY: `NvdpcecEvent` is `repr(C)` with explicit reserved bytes and no padding (32
         // bytes, asserted in `shared::uapi`): every byte is initialised.
-        let bytes = unsafe { std::slice::from_raw_parts((ev as *const NvdpcecEvent).cast::<u8>(), size_of::<NvdpcecEvent>()) };
-        match self.file.write(bytes) {
-            Ok(n) if n == bytes.len() => {}
-            Ok(_) => crate::host::log(Level::Warn, format_args!("event to module failed: short write")),
-            Err(e) => crate::host::log(Level::Warn, format_args!("event to module failed: {e}")),
+        let bytes = unsafe { std::slice::from_raw_parts(ev.as_ptr().cast::<u8>(), size_of_val(ev)) };
+        match (&self.file).write(bytes) {
+            Ok(n) if n == bytes.len() => Ok(()),
+            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+            Err(e) => Err(e),
         }
     }
 }
 
-impl CecPort for CtlDevice {
-    type Io<'a> = RefMut<'a, AdapterIo>;
+/// One registered adapter: the registry's [`AdapterId`] (the engine's), the module's id, the
+/// display and its tunnelling state.
+pub(crate) struct HAdapter {
+    pub(crate) aid: AdapterId,
+    /// The module's adapter id (uapi `id`).
+    pub(crate) dev_id: u32,
+    /// Engine GPU index (`Session::gpus()`).
+    pub(crate) gpu: usize,
+    pub(crate) display_id: u32,
+    pub(crate) io: RefCell<AdapterIo>,
+}
 
-    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
-        // `edid` is RM's, at most NVDPCEC_EDID_MAX bytes (`Gpu::edid`).
-        let mut rec = NvdpcecDisplay {
-            pci_domain: d.pci.domain,
-            pci_bus: d.pci.bus,
-            pci_devfn: d.pci.devfn,
-            display_id: d.display_id,
-            cec_cap: d.cec_cap,
-            dpcd_rev: d.dpcd_rev,
-            hdmi_branch: u8::from(d.hdmi_branch),
-            reserved0: 0,
-            ident: d.ident,
-            edid_ptr: if edid.is_empty() { 0 } else { edid.as_ptr() as u64 },
-            edid_len: edid.len() as u32,
-            id: 0,
-        };
-        // SAFETY: `NVDPCEC_IOC_DISPLAY` encodes `struct nvdpcec_display`, which `rec` is; its
-        // EDID pointer covers `edid_len` readable bytes for the call.
-        if let Err(e) = unsafe { crate::sys::ioctl_ptr(self.fd(), NVDPCEC_IOC_DISPLAY, &mut rec) } {
-            crate::host::log(
-                Level::Warn,
-                format_args!("GPU {} display {:#x}: NVDPCEC_IOC_DISPLAY failed: {e}", d.pci, d.display_id),
-            );
-            return None;
-        }
-        let id = AdapterId::new(rec.id)?;
-        if self.adapter(id).is_none() {
-            self.adapters.push(Adapter { id, gpu, display_id: d.display_id, io: RefCell::default() });
-        }
-        Some(id)
+/// An adapter the registry unregistered, whose tunnelling still has to end
+/// (`engine::adapter_release`, which needs the RM session: `HelperPort` drains them).
+pub(crate) struct Released {
+    pub(crate) gpu: usize,
+    pub(crate) display_id: u32,
+    pub(crate) io: AdapterIo,
+    /// The display is still there: leave the hardware idle.
+    pub(crate) idle: bool,
+}
+
+/// The display registry's [`Registrar`] over the control device.
+pub(crate) struct CtlRegistrar {
+    pub(crate) dev: CtlDevice,
+    /// Adapters unregistered since the last drain.
+    pub(crate) released: [Option<Released>; MAX_ADAPTERS],
+}
+
+impl CtlRegistrar {
+    pub(crate) fn new(dev: CtlDevice) -> Self {
+        CtlRegistrar { dev, released: core::array::from_fn(|_| None) }
     }
 
-    fn scan_done(&mut self, now: u64) -> Option<u64> {
-        let mut rec = NvdpcecScanDone::default();
-        // SAFETY: `NVDPCEC_IOC_SCAN_DONE` encodes `struct nvdpcec_scan_done`, which `rec` is.
-        if let Err(e) = unsafe { crate::sys::ioctl_ptr(self.fd(), NVDPCEC_IOC_SCAN_DONE, &mut rec) } {
-            crate::host::log(Level::Warn, format_args!("NVDPCEC_IOC_SCAN_DONE failed: {e}"));
-            return None;
+    /// Writes one event; a failure is logged.
+    fn send(&self, ev: NvdpcecEvent) {
+        if let Err(e) = self.dev.write_events(&[ev]) {
+            log(Level::Warn, format_args!("adapter {}: event {} to the module failed: {e}", ev.id, ev.type_));
         }
-        // Relative across the uapi: the module's clock is not ours (design §4.4.1).
-        (rec.rescan_ms != 0).then(|| now + u64::from(rec.rescan_ms))
+    }
+}
+
+impl Registrar for CtlRegistrar {
+    type Adapter = HAdapter;
+
+    fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup> {
+        drm::find_connector(Path::new(drm::SYSFS_DRM), pci, edid)
     }
 
-    fn io(&self, id: AdapterId) -> Option<RefMut<'_, AdapterIo>> {
-        self.adapter(id).map(|a| a.io.borrow_mut())
+    fn register(
+        &mut self,
+        id: AdapterId,
+        gpu: usize,
+        d: &DisplayFacts,
+        name: &[u8; NAME_LEN],
+        conn: Option<&Connector>,
+    ) -> Result<HAdapter, i32> {
+        let dev_id = self.dev.add(&discover::adapter_add(d, name, conn)).map_err(|e| -e.raw_os_error().unwrap_or(5))?;
+        Ok(HAdapter { aid: id, dev_id, gpu, display_id: d.display_id, io: RefCell::default() })
     }
 
-    fn received(&mut self, id: AdapterId, msg: &[u8]) {
-        let mut ev = NvdpcecEvent { type_: NVDPCEC_EVT_RX, id: id.get(), ..NvdpcecEvent::default() };
+    fn unregister(&mut self, a: HAdapter, idle: bool) {
+        match self.dev.remove(a.dev_id) {
+            // The module has no such adapter: nothing to remove.
+            Err(e) if e.raw_os_error() != Some(ENOENT) => {
+                log(Level::Warn, format_args!("adapter {}: NVDPCEC_IOC_REMOVE_ADAPTER failed: {e}", a.dev_id));
+            }
+            _ => {}
+        }
+        let r = Released { gpu: a.gpu, display_id: a.display_id, io: a.io.into_inner(), idle };
+        // `HelperPort` drains after every registry call, and one call unregisters at most one
+        // adapter per slot, so there is always room.
+        if let Some(slot) = self.released.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(r);
+        }
+    }
+
+    fn set_phys_addr(&mut self, a: &HAdapter, pa: u16) {
+        if let Err(e) = self.dev.set_phys_addr(a.dev_id, pa) {
+            log(Level::Warn, format_args!("adapter {}: NVDPCEC_IOC_SET_PHYS_ADDR failed: {e}", a.dev_id));
+        }
+    }
+
+    fn received(&mut self, a: &HAdapter, msg: &[u8]) {
+        let mut ev = NvdpcecEvent { type_: NVDPCEC_EVT_RX, id: a.dev_id, ..NvdpcecEvent::default() };
         let n = msg.len().min(NVDPCEC_MAX_MSG);
         ev.len = n as u8;
         ev.msg[..n].copy_from_slice(&msg[..n]);
-        self.send(&ev);
+        self.send(ev);
     }
 
-    fn tx_done(&mut self, id: AdapterId, status: u32) {
-        self.send(&NvdpcecEvent { type_: NVDPCEC_EVT_TX_DONE, id: id.get(), status, ..NvdpcecEvent::default() });
+    fn tx_done(&mut self, a: &HAdapter, status: u32) {
+        self.send(NvdpcecEvent { type_: NVDPCEC_EVT_TX_DONE, id: a.dev_id, status, ..NvdpcecEvent::default() });
+    }
+
+    fn log(&self, level: Level, msg: core::fmt::Arguments<'_>) {
+        log(level, msg);
     }
 }

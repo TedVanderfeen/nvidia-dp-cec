@@ -1,19 +1,41 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! `#[repr(C)]` mirror of `include/uapi/nvidia-dp-cec.h` (interface version 2, tracker D10,
-//! D24): the control device `/dev/nvidia-dp-cec` between the module's userspace GPU access and
-//! the helper. Keep it identical to the header; the assertions at the end pin every record's
-//! size and field offsets, `tests/host/test_uapi.rs` the ioctl numbers.
+//! `#[repr(C)]` mirror of `include/uapi/nvidia-dp-cec.h`, interface version 3 (design
+//! `docs/reports/userspace-only-option.md` §4.1–§4.2): the control device `/dev/nvidia-dp-cec`
+//! between the C module and the helper. The helper registers each CEC adapter
+//! (`NVDPCEC_IOC_ADD_ADAPTER`), sets its physical address and removes it; `read()` returns the CEC
+//! framework's requests, `write()` takes received messages and transmit results.
+//!
+//! Keep it identical to the header. The assertions at the end pin every record's size and field
+//! offsets; `tests/host/test_uapi.rs` compares them, the constants and the ioctl numbers with what
+//! the C compiler makes of the header (`tests/host/uapi_offsets.c`). `NVDPCEC_QUEUE_LEN` is the
+//! module's own and has no mirror.
 
 use core::mem::{align_of, offset_of, size_of};
 
-pub(crate) const NVDPCEC_UAPI_VERSION: u32 = 2;
-/// Misc device name (no NUL; the C shim registers the device).
+pub(crate) const NVDPCEC_UAPI_VERSION: u32 = 3;
+/// Misc device name (no NUL).
 pub(crate) const NVDPCEC_DEVICE_NAME: &str = "nvidia-dp-cec";
+/// How long the module keeps a closed helper's adapters for a restarted one: longer than the
+/// unit's `RestartSec=5` plus the helper's start-up.
+pub(crate) const NVDPCEC_ORPHAN_GRACE_MS: u32 = 10_000;
 /// CEC message length limit.
 pub(crate) const NVDPCEC_MAX_MSG: usize = 16;
-/// `edid_len` limit: `NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES`.
-pub(crate) const NVDPCEC_EDID_MAX: usize = 2048;
+/// No physical address (`CEC_PHYS_ADDR_INVALID`).
+pub(crate) const NVDPCEC_PHYS_ADDR_INVALID: u16 = 0xffff;
+/// `key` size, NUL included.
+pub(crate) const NVDPCEC_KEY_LEN: usize = 64;
+/// `name` size, NUL included (`struct cec_adapter` `name`).
+pub(crate) const NVDPCEC_NAME_LEN: usize = 32;
+/// `status` size, NUL included.
+pub(crate) const NVDPCEC_STATUS_LEN: usize = 128;
+
+/// `caps`: DPCD snooping capable; the module sets `CEC_CAP_MONITOR_ALL`.
+pub(crate) const NVDPCEC_CAP_SNOOPING: u32 = 1 << 0;
+/// `caps`: DPCD multiple-LA capable; the module allows `CEC_MAX_LOG_ADDRS`, otherwise 1.
+pub(crate) const NVDPCEC_CAP_MULTIPLE_LA: u32 = 1 << 1;
+/// `flags`: `drm_card_no` and `drm_connector_id` are valid (`CEC_CAP_CONNECTOR_INFO`).
+pub(crate) const NVDPCEC_ADD_HAS_CONNECTOR: u32 = 1 << 0;
 
 /// `struct nvdpcec_hello`.
 #[repr(C)]
@@ -23,43 +45,48 @@ pub(crate) struct NvdpcecHello {
     pub(crate) version: u32,
 }
 
-/// `struct nvdpcec_display`: a CEC-capable DisplayPort display the helper's scan found.
+/// `struct nvdpcec_adapter_add`: register one CEC adapter. The three text fields are
+/// NUL-terminated within their arrays.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct NvdpcecDisplay {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NvdpcecAdapterAdd {
+    /// Non-empty: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI address, RM display id). A closed helper's
+    /// adapter with this key is re-attached when every other field but `name`/`status` is equal.
+    pub(crate) key: [u8; NVDPCEC_KEY_LEN],
+    /// Adapter name; empty: `"nvidia-dp-cec"`.
+    pub(crate) name: [u8; NVDPCEC_NAME_LEN],
+    /// Printed verbatim by the adapter's debugfs status.
+    pub(crate) status: [u8; NVDPCEC_STATUS_LEN],
+    /// `NVDPCEC_CAP_*`.
+    pub(crate) caps: u32,
+    /// `NVDPCEC_ADD_*`; any other bit is `-EINVAL`.
+    pub(crate) flags: u32,
+    pub(crate) drm_card_no: u32,
+    pub(crate) drm_connector_id: u32,
     pub(crate) pci_domain: u32,
     pub(crate) pci_bus: u32,
-    /// `PCI_DEVFN(slot, 0)`, from `GET_PCI_INFO`.
+    /// `PCI_DEVFN(slot, function)`.
     pub(crate) pci_devfn: u32,
-    /// RM display id, exactly one bit set.
-    pub(crate) display_id: u32,
-    /// DPCD `0x3000`; `DP_CEC_TUNNELING_CAPABLE` must be set.
-    pub(crate) cec_cap: u8,
-    /// DPCD `0x0000`.
-    pub(crate) dpcd_rev: u8,
-    /// 1 if a DP→HDMI branch device, else 0.
-    pub(crate) hdmi_branch: u8,
-    /// 0.
-    pub(crate) reserved0: u8,
-    /// Branch or sink OUI\[3\], ID\[6\], HW rev, SW rev\[2\].
-    pub(crate) ident: [u8; 12],
-    /// User pointer to `edid_len` bytes (RM's cached EDID); may be 0 when `edid_len` is 0.
-    pub(crate) edid_ptr: u64,
-    /// 0..=[`NVDPCEC_EDID_MAX`]; 0: RM has none cached.
-    pub(crate) edid_len: u32,
-    /// Out: adapter id, 0 while the module waits.
+    /// Out: the adapter id.
     pub(crate) id: u32,
 }
 
-/// `struct nvdpcec_scan_done`: the end of a scan.
+/// `struct nvdpcec_adapter_ref`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct NvdpcecScanDone {
-    /// Out: 0 = no request; else scan again within this many ms (F33). Relative: the module's
-    /// and the helper's clocks differ.
-    pub(crate) rescan_ms: u32,
+pub(crate) struct NvdpcecAdapterRef {
+    pub(crate) id: u32,
+}
+
+/// `struct nvdpcec_phys_addr`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NvdpcecPhysAddr {
+    pub(crate) id: u32,
+    /// May be [`NVDPCEC_PHYS_ADDR_INVALID`].
+    pub(crate) phys_addr: u16,
     /// 0.
-    pub(crate) reserved: u32,
+    pub(crate) reserved: u16,
 }
 
 pub(crate) const NVDPCEC_IOC_MAGIC: u8 = b'N';
@@ -74,10 +101,12 @@ pub(crate) const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
 }
 
 pub(crate) const NVDPCEC_IOC_HELLO: u32 = ioc(IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x01, size_of::<NvdpcecHello>());
-pub(crate) const NVDPCEC_IOC_DISPLAY: u32 =
-    ioc(IOC_READ | IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x05, size_of::<NvdpcecDisplay>());
-pub(crate) const NVDPCEC_IOC_SCAN_DONE: u32 =
-    ioc(IOC_READ | IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x06, size_of::<NvdpcecScanDone>());
+pub(crate) const NVDPCEC_IOC_ADD_ADAPTER: u32 =
+    ioc(IOC_READ | IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x07, size_of::<NvdpcecAdapterAdd>());
+pub(crate) const NVDPCEC_IOC_REMOVE_ADAPTER: u32 =
+    ioc(IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x08, size_of::<NvdpcecAdapterRef>());
+pub(crate) const NVDPCEC_IOC_SET_PHYS_ADDR: u32 =
+    ioc(IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x09, size_of::<NvdpcecPhysAddr>());
 
 // read(): module -> helper (enum nvdpcec_request_type)
 /// value: 1 enable tunneling, 0 disable.
@@ -86,11 +115,8 @@ pub(crate) const NVDPCEC_REQ_ENABLE: u32 = 1;
 pub(crate) const NVDPCEC_REQ_MONITOR_ALL: u32 = 2;
 /// value: 16-bit mask, broadcast bit included.
 pub(crate) const NVDPCEC_REQ_LOG_ADDR_MASK: u32 = 3;
-/// attempts, len, msg; answered with [`NVDPCEC_EVT_TX_DONE`].
+/// attempts, len, msg; answered with exactly one [`NVDPCEC_EVT_TX_DONE`].
 pub(crate) const NVDPCEC_REQ_TRANSMIT: u32 = 4;
-/// The adapter is gone; value 1: its display is still there, leave the hardware idle. The id is
-/// invalid after it.
-pub(crate) const NVDPCEC_REQ_RELEASE: u32 = 5;
 
 /// `struct nvdpcec_request`.
 #[repr(C)]
@@ -130,29 +156,30 @@ pub(crate) struct NvdpcecEvent {
     pub(crate) reserved: [u8; 3],
 }
 
-const _: () = assert!(NVDPCEC_EDID_MAX == super::rm::abi::NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES);
 const _: () = assert!(size_of::<NvdpcecHello>() == 4);
-const _: () = assert!(size_of::<NvdpcecDisplay>() == 48);
-const _: () = assert!(align_of::<NvdpcecDisplay>() == 8);
-const _: () = assert!(size_of::<NvdpcecScanDone>() == 8);
+const _: () = assert!(size_of::<NvdpcecAdapterAdd>() == 256);
+const _: () = assert!(align_of::<NvdpcecAdapterAdd>() == 4);
+const _: () = assert!(size_of::<NvdpcecAdapterRef>() == 4);
+const _: () = assert!(size_of::<NvdpcecPhysAddr>() == 8);
 const _: () = assert!(size_of::<NvdpcecRequest>() == 32);
 const _: () = assert!(size_of::<NvdpcecEvent>() == 32);
 
 const _: () = assert!(offset_of!(NvdpcecHello, version) == 0);
-const _: () = assert!(offset_of!(NvdpcecDisplay, pci_domain) == 0);
-const _: () = assert!(offset_of!(NvdpcecDisplay, pci_bus) == 4);
-const _: () = assert!(offset_of!(NvdpcecDisplay, pci_devfn) == 8);
-const _: () = assert!(offset_of!(NvdpcecDisplay, display_id) == 12);
-const _: () = assert!(offset_of!(NvdpcecDisplay, cec_cap) == 16);
-const _: () = assert!(offset_of!(NvdpcecDisplay, dpcd_rev) == 17);
-const _: () = assert!(offset_of!(NvdpcecDisplay, hdmi_branch) == 18);
-const _: () = assert!(offset_of!(NvdpcecDisplay, reserved0) == 19);
-const _: () = assert!(offset_of!(NvdpcecDisplay, ident) == 20);
-const _: () = assert!(offset_of!(NvdpcecDisplay, edid_ptr) == 32);
-const _: () = assert!(offset_of!(NvdpcecDisplay, edid_len) == 40);
-const _: () = assert!(offset_of!(NvdpcecDisplay, id) == 44);
-const _: () = assert!(offset_of!(NvdpcecScanDone, rescan_ms) == 0);
-const _: () = assert!(offset_of!(NvdpcecScanDone, reserved) == 4);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, key) == 0);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, name) == 64);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, status) == 96);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, caps) == 224);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, flags) == 228);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, drm_card_no) == 232);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, drm_connector_id) == 236);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, pci_domain) == 240);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, pci_bus) == 244);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, pci_devfn) == 248);
+const _: () = assert!(offset_of!(NvdpcecAdapterAdd, id) == 252);
+const _: () = assert!(offset_of!(NvdpcecAdapterRef, id) == 0);
+const _: () = assert!(offset_of!(NvdpcecPhysAddr, id) == 0);
+const _: () = assert!(offset_of!(NvdpcecPhysAddr, phys_addr) == 4);
+const _: () = assert!(offset_of!(NvdpcecPhysAddr, reserved) == 6);
 const _: () = assert!(offset_of!(NvdpcecRequest, type_) == 0);
 const _: () = assert!(offset_of!(NvdpcecRequest, id) == 4);
 const _: () = assert!(offset_of!(NvdpcecRequest, value) == 8);

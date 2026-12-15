@@ -2,20 +2,19 @@
 
 //! The shared engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
 //! DisplayPort displays, probes them for CEC tunnelling, reports what it found and polls the
-//! adapters the module registered for them, plus the inbound requests of the CEC framework.
-//! One implementation for both GPU access paths: the module's kernel GPU access and the
-//! userspace helper.
+//! adapters the display registry registered for them, plus the inbound requests of the CEC
+//! framework. The helper runs it.
 //!
 //! - [`Engine::run`]: one pump run (scan, poll, transmit timeout, scheduling).
 //! - [`Engine::attach_gpus`]: set up the GPUs RM newly attached, the first step of every scan.
 //! - [`adapter_request`], [`adapter_release`]: an inbound CEC request, and the end of an
 //!   adapter's registration, done synchronously on the caller's thread.
-//! - [`Signals`]: the lock-free inputs from event context (DP IRQ, hotplug).
+//! - [`Signals`]: the lock-free inputs from event context (DP IRQ, hotplug, system resume).
 //! - [`CecPort`]: where the engine reports, with [`DisplayFacts`] and [`AdapterId`].
 //! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
 //!
 //! The engine reports raw facts; everything about registering a CEC adapter is the display
-//! registry's (`helper/src/registry.rs`, D24).
+//! registry's (`helper/src/registry.rs`).
 //!
 //! # Scan (review E2b, E2d)
 //!
@@ -24,15 +23,14 @@
 //! CEC-capable display goes to [`CecPort::display_seen`] in every scan, then
 //! [`CecPort::scan_done`] ends the scan and may ask for an earlier rescan (connector wait). A
 //! display the scan no longer reports keeps being serviced while [`CecPort::io`] still has its
-//! adapter (the module keeps it through its unregister delay); its entry goes when `io` returns
+//! adapter (the registry keeps it through its unregister delay); its entry goes when `io` returns
 //! None or when it never had an adapter.
 //!
-//! # Lock order
+//! # Borrow order
 //!
-//! The port's [`CecPort::Io`] guard (kernel: the adapter's `io` mutex) is held only while the
-//! engine works on that adapter's DPCD, and dropped before [`CecPort::received`] or
-//! [`CecPort::tx_done`], which take the CEC framework's adapter lock in the kernel. That lock is
-//! never taken with `io` held: the framework calls [`adapter_request`] with it held.
+//! The port's [`CecPort::Io`] guard (the helper: a `RefMut` of the adapter's state) is held only
+//! while the engine works on that adapter's DPCD, and dropped before [`CecPort::received`] or
+//! [`CecPort::tx_done`].
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -57,27 +55,22 @@ use super::uapi::NVDPCEC_TX_ERROR;
 /// (`helper/src/registry.rs`).
 pub(crate) const MAX_ADAPTERS: usize = 32;
 
-/// The module's handle of a registered adapter (uapi `id`, never 0).
+/// The display registry's handle of a registered adapter, never 0 (not the module's uapi `id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterId(pub(crate) NonZeroU32);
 
 impl AdapterId {
-    /// The handle a uapi `id` names; None for 0 ("no adapter").
+    /// The handle `id` names; None for 0 ("no adapter").
     pub(crate) const fn new(id: u32) -> Option<Self> {
         match NonZeroU32::new(id) {
             Some(n) => Some(Self(n)),
             None => None,
         }
     }
-
-    /// The uapi `id`.
-    pub(crate) const fn get(self) -> u32 {
-        self.0.get()
-    }
 }
 
-/// What the scan knows about a CEC-capable display, exactly the non-EDID part of
-/// uapi v2's `struct nvdpcec_display` (design §4.4.1).
+/// What the scan knows about a CEC-capable display: the facts the display registry names and
+/// registers its adapter from (uapi v3 `struct nvdpcec_adapter_add`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayFacts {
     /// The GPU, from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`.
@@ -107,9 +100,8 @@ impl DisplayFacts {
     }
 }
 
-/// Tunnelling state the framework asked for and its timing, one per adapter for both GPU access
-/// paths. Shared by the pump run and inbound requests (kernel: behind the adapter mutex).
-/// `Default` is a new adapter: tunnelling off, nothing pending.
+/// Tunnelling state the framework asked for and its timing, one per adapter. Shared by the pump
+/// run and inbound requests. `Default` is a new adapter: tunnelling off, nothing pending.
 #[derive(Debug, Default)]
 pub(crate) struct AdapterIo {
     ctl: Control,
@@ -121,8 +113,7 @@ pub(crate) struct AdapterIo {
     poll_errors: u32,
 }
 
-/// An inbound request of the CEC framework (kernel: an adapter callback; helper: a uapi
-/// request record).
+/// An inbound request of the CEC framework: a uapi request record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Request<'a> {
     /// `adap_enable`.
@@ -140,28 +131,26 @@ pub(crate) enum Request<'a> {
     },
 }
 
-/// Where the engine reports displays and CEC traffic. Helper: `CtlDevice` (uapi v2,
-/// helper/src/ctl_dev.rs). Tests: FakePort, RegistryPort.
+/// Where the engine reports displays and CEC traffic: the display registry. Helper: `HelperPort`
+/// (helper/src/port.rs, over the registry and the uapi v3 control device). Tests: FakePort,
+/// RegistryPort.
 pub(crate) trait CecPort {
-    /// The adapter's tunnelling state while the engine works on it: a lock guard (kernel) or a
-    /// borrow (helper).
+    /// The adapter's tunnelling state while the engine works on it (the helper: a borrow).
     type Io<'a>: DerefMut<Target = AdapterIo>
     where
         Self: 'a;
     /// The scan at `now` found this CEC-capable display with this RM-cached EDID (empty if none).
     /// Called for every such display in every scan. Returns the adapter to service, or None while
-    /// the module waits (DRM connector or card, F33) or registration failed.
-    /// `gpu` is the engine's GPU index (`Session::gpus()`): it reaches the kernel link and the
-    /// helper's per-id table directly, so no side looks a GPU up by `PciAddr`.
+    /// the registry waits (DRM connector or card, F33) or registration failed.
+    /// `gpu` is the engine's GPU index (`Session::gpus()`), so no side looks a GPU up by
+    /// `PciAddr`.
     fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId>;
-    /// End of a scan. Displays not reported since the previous `scan_done` are missing; the module
-    /// debounces and unregisters them (UNREGISTER_DELAY_MS). This is how "display gone" is
-    /// expressed: the same per-scan rule for both paths, and the helper keeps no extra state for
-    /// it. Returns the time the module wants the next scan by (connector wait, CONNECTOR_RESCAN_MS),
-    /// if any, as an absolute time on the caller's clock (`now`'s epoch).
+    /// End of a scan. Displays not reported since the previous `scan_done` are missing; the
+    /// registry debounces and unregisters them (`UNREGISTER_DELAY_MS`). This is how "display gone"
+    /// is expressed. Returns the time the registry wants the next scan by (connector wait,
+    /// `CONNECTOR_RESCAN_MS`, or an unregister deadline), if any, on the caller's clock.
     fn scan_done(&mut self, now: u64) -> Option<u64>;
-    /// The adapter's tunnelling state: locked (kernel) or borrowed (helper). None: no such adapter
-    /// any more.
+    /// The adapter's tunnelling state. None: no such adapter any more.
     fn io(&self, id: AdapterId) -> Option<Self::Io<'_>>;
     /// A received CEC message (1..=16 bytes) for the framework.
     fn received(&mut self, id: AdapterId, msg: &[u8]);
@@ -169,21 +158,24 @@ pub(crate) trait CecPort {
     fn tx_done(&mut self, id: AdapterId, status: u32);
 }
 
-/// Lock-free inputs from event context (kernel: RM callbacks, F25: no locks, no RM calls).
+/// Lock-free inputs from event context: RM events and the helper's resume detection.
 #[derive(Debug)]
 pub(crate) struct Signals {
     irqs: IrqLog,
     hotplug: AtomicBool,
+    resumed: AtomicBool,
 }
 
 impl Signals {
     pub(crate) const fn new() -> Self {
-        Signals { irqs: IrqLog::new(), hotplug: AtomicBool::new(false) }
+        Signals { irqs: IrqLog::new(), hotplug: AtomicBool::new(false), resumed: AtomicBool::new(false) }
     }
 
-    /// A DP IRQ of GPU index `gpu` named `display_id` at `now`. Returns the time to run the engine
-    /// by: `now` + [`pump::IRQ_COALESCE_MS`] (review E4b). `gpu = usize::MAX` and `display_id = 0`
-    /// mean "unknown" (helper OS events, F16): the IRQ names every adapter (E4a safe degrade).
+    /// A DP IRQ of GPU index `gpu` for `display_id` at `now`. Returns the time to run the engine
+    /// by: `now` + [`pump::IRQ_COALESCE_MS`] (review E4b). `display_id = 0`: every adapter of that
+    /// GPU (the helper's OS events name the GPU by their handle but no display, F16);
+    /// `gpu = usize::MAX`: every adapter of every GPU (an event whose GPU is unknown; E4a safe
+    /// degrade).
     pub(crate) fn dp_irq(&self, gpu: usize, display_id: u32, now: u64) -> u64 {
         self.irqs.record(gpu, display_id, now)
     }
@@ -192,6 +184,12 @@ impl Signals {
     /// rescans and probes every display again.
     pub(crate) fn hotplug(&self) {
         self.hotplug.store(true, SeqCst);
+    }
+
+    /// The system resumed from suspend (design §5.2); the caller runs the engine at once, which
+    /// rescans, probes every display again, polls and checks every enabled adapter.
+    pub(crate) fn resume(&self) {
+        self.resumed.store(true, SeqCst);
     }
 }
 
@@ -211,8 +209,8 @@ struct Entry {
 }
 
 /// The engine: pump, GPU watch, scan cache and the displays it follows. Generic over the RM
-/// client only; the port is a method parameter, so the kernel can lend a borrow of its registry
-/// per run. About 13 KiB: build it in place ([`Engine::init_at`]), never on a stack.
+/// client only; the port is a method parameter, so the shell lends a borrow of its registry per
+/// run. About 13 KiB: build it in place ([`Engine::init_at`]), never on a stack.
 pub(crate) struct Engine<R: RmClient> {
     pump: Pump,
     watch: GpuWatch,
@@ -224,7 +222,7 @@ pub(crate) struct Engine<R: RmClient> {
     _rm: PhantomData<fn() -> R>,
 }
 
-// The stack budget of design §7.3: the kernel boxes the engine, the helper and tests too.
+// The stack budget of design §7.3: the helper and the tests box the engine.
 const _: () = assert!(
     core::mem::size_of::<Pump>()
         + core::mem::size_of::<GpuWatch>()
@@ -305,7 +303,8 @@ impl<R: RmClient> Engine<R> {
     }
 
     /// Sets up the GPUs RM newly attached and logs them, the first step of every scan; the
-    /// helper also calls it once before HELLO. Returns the number of usable GPUs.
+    /// helper also calls it once before opening the control device. Returns the number of usable
+    /// GPUs.
     pub(crate) fn attach_gpus<H: Host>(&mut self, s: &Session<R>, host: &H) -> usize {
         let att = s.attach(&mut self.watch, host);
         let gpus = s.gpus();
@@ -353,7 +352,11 @@ impl<R: RmClient> Engine<R> {
     /// run's start (review M2): the shell adds it to its clock after the run.
     pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &Signals, cec: &mut C, host: &H) -> u64 {
         let now = host.now_ms();
-        if sig.hotplug.swap(false, SeqCst) {
+        let resumed = sig.resumed.swap(false, SeqCst);
+        if resumed {
+            self.pump.on_resume();
+        }
+        if sig.hotplug.swap(false, SeqCst) | resumed {
             self.pump.request_scan();
             for g in self.gpus.iter_mut() {
                 g.forget();
@@ -615,10 +618,8 @@ fn service<R: RmClient, H: Host>(
 }
 
 /// An inbound request on the adapter of display `display_id` on GPU index `gpu`, done
-/// synchronously on the caller's thread (kernel: the CEC callback under the framework's adapter
-/// lock, as `drm_dp_cec.c`; helper: its loop). The shell kicks the engine afterwards and maps
-/// errors (kernel: enable and monitor-all report them only when enabling, log-addr only for a
-/// valid address, transmit always).
+/// synchronously on the caller's thread (the helper's loop). The shell kicks the engine
+/// afterwards and answers a failed transmit with `NVDPCEC_TX_ERROR`.
 ///
 /// - `Enable`: control and then the mask (F13, [`tunnel::apply_control`]); a pending transmit
 ///   becomes `tx_abort`, which the next run reports as failed.
@@ -678,8 +679,8 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     }
 }
 
-/// The adapter's registration is gone (the module's link release; the helper's
-/// `NVDPCEC_REQ_RELEASE`). With `idle` (its display is still there) and tunnelling enabled, leave
+/// The adapter's registration is gone (the registry unregistered it, or the helper stops). With
+/// `idle` (its display is still there) and tunnelling enabled, leave
 /// the hardware idle as `drm_dp_cec.c` does ([`tunnel::idle`]: control 0, mask broadcast-only,
 /// F11); the framework does not disable an unregistered adapter. A pending transmit ends
 /// silently: nobody waits for it any more.

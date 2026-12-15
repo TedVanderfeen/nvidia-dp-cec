@@ -33,6 +33,11 @@ pub(crate) struct Gpu<R: RmClient> {
     owns_device: bool,
     dp_irq: Option<R::EventKeep>,
     hotplug: Option<R::EventKeep>,
+    /// Handle of the DP IRQ event object; 0: not armed. OS events carry it (`NvUnixEvent.hObject`,
+    /// design §9), so it names this GPU.
+    h_dp_irq_event: u32,
+    /// Handle of the hotplug event object; 0: not armed.
+    h_hotplug_event: u32,
 }
 
 /// What `GET_ID_INFO_V2` and `GET_PCI_INFO` told about a GPU before it is opened.
@@ -62,6 +67,8 @@ impl<R: RmClient> Gpu<R> {
             owns_device: false,
             dp_irq: None,
             hotplug: None,
+            h_dp_irq_event: 0,
+            h_hotplug_event: 0,
         }
     }
 
@@ -85,6 +92,11 @@ impl<R: RmClient> Gpu<R> {
     /// (D17); without hotplug, rescan periodically.
     pub(crate) fn events_armed(&self) -> (bool, bool) {
         (self.dp_irq.is_some(), self.hotplug.is_some())
+    }
+
+    /// Whether `h_object` is the handle of this GPU's armed DP IRQ or hotplug event object.
+    pub(super) fn has_event(&self, h_object: u32) -> bool {
+        h_object != 0 && (h_object == self.h_dp_irq_event || h_object == self.h_hotplug_event)
     }
 
     fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
@@ -281,11 +293,18 @@ impl<R: RmClient> Gpu<R> {
 
     /// Arms the DP IRQ and hotplug events; a failure leaves that event unarmed.
     pub(super) fn arm_events<H: Host>(&mut self, rm: &R, host: &H) {
-        self.dp_irq = self.arm_event(rm, EventKind::DpIrq, host);
-        self.hotplug = self.arm_event(rm, EventKind::Hotplug, host);
+        if let Some((keep, h)) = self.arm_event(rm, EventKind::DpIrq, host) {
+            self.dp_irq = Some(keep);
+            self.h_dp_irq_event = h;
+        }
+        if let Some((keep, h)) = self.arm_event(rm, EventKind::Hotplug, host) {
+            self.hotplug = Some(keep);
+            self.h_hotplug_event = h;
+        }
     }
 
-    fn arm_event<H: Host>(&self, rm: &R, kind: EventKind, host: &H) -> Option<R::EventKeep> {
+    /// The armed event object's keep and handle.
+    fn arm_event<H: Host>(&self, rm: &R, kind: EventKind, host: &H) -> Option<(R::EventKeep, u32)> {
         let notify_index = kind.notify_index();
         let target = rm.event_target(self.index, kind)?;
         let h_client = self.call.h_client();
@@ -321,7 +340,7 @@ impl<R: RmClient> Gpu<R> {
             self.call.free(self.h_subdev, h_event);
             return None;
         }
-        Some(target.keep)
+        Some((target.keep, h_event))
     }
 
     /// Frees this GPU's own objects and closes it (set-up failure; the session's drop frees the

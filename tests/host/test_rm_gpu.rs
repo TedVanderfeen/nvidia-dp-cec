@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The shared RM logic (`shared/rm/gpu.rs`, `shared/rm/session.rs`) over `FakeRm`: GPU set-up as
-//! RM attaches GPUs, the SLI share, set-up and event-arming failures, teardown, display
+//! RM attaches GPUs, the SLI share, set-up and event-arming failures, the GPU an event handle
+//! names (design §9), teardown, display
 //! discovery with its RM-call counts per scan (E2d), the RM EDID cache (F10), the AUX packing
 //! with its rule-1/2 guards, and the system control ids per driver branch (§4.3.1, F64).
 
@@ -276,6 +277,45 @@ fn event_arming_failures_leave_that_event_unarmed() {
     // The GPU itself is usable.
     rm.heal(Op::Control(NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION));
     assert_eq!(s.gpus()[0].connected_dp_displays(&mut GpuDisplays::new(), &host), Ok(0));
+}
+
+#[test]
+fn event_handles_name_their_gpu() {
+    let host = FakeHost::new();
+    let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
+    rm.with(|s| s.no_events.push((1, crate::shared::rm::EventKind::Hotplug)));
+    let s = attached(&rm, &host);
+    // The fake's event data is (GPU index << 8 | notifier): every armed event object's handle
+    // names the GPU it was allocated for.
+    let events = rm.objects_of(FAKE_EVENT_CLASS);
+    assert_eq!(events.len(), 3);
+    for (h, o) in events {
+        assert_eq!(s.gpu_for_event(h), Some((o.data >> 8) as usize), "handle {h:#x}");
+    }
+    // Any other handle names no GPU: another object, an unknown one, and 0 (GPU 1's unarmed
+    // hotplug event).
+    let (h_subdev, _) = rm.objects_of(NV20_SUBDEVICE_0)[0];
+    assert_eq!(s.gpu_for_event(h_subdev), None);
+    assert_eq!(s.gpu_for_event(0xdead_beef), None);
+    assert_eq!(s.gpu_for_event(0), None);
+}
+
+#[test]
+fn an_event_freed_after_a_failed_set_notification_names_no_gpu() {
+    let host = FakeHost::new();
+    let rm = one_gpu(620, vec![]);
+    rm.fail(Op::Control(NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION), 0x1f);
+    let s = attached(&rm, &host);
+    let freed: Vec<u32> = rm
+        .calls()
+        .iter()
+        .filter_map(|c| match *c {
+            Call::Alloc { class, result: Ok(h), .. } if class == FAKE_EVENT_CLASS => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(freed.len(), 2);
+    assert!(freed.iter().all(|&h| s.gpu_for_event(h).is_none()));
 }
 
 #[test]

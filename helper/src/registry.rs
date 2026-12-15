@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Display registration in the module, for both GPU access paths (D24, design
-//! `docs/reports/oo-design-76859d7.md` §4.7): [`DisplayRegistry`] decides, the kernel effects sit
-//! behind [`Registrar`].
+//! The helper's display registration (design `docs/reports/userspace-only-option.md` §1, §6):
+//! [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the helper's `CtlRegistrar`
+//! over the uapi v3 control device; the tests' `FakeRegistrar`).
 //!
-//! The kernel GPU access reports displays through the engine's `CecPort`, the userspace GPU
-//! access through uapi v2's `IOC_DISPLAY`/`IOC_SCAN_DONE`; both end in one registry over a
-//! [`Registrar`]. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable
-//! display, then [`DisplayRegistry::scan_done`] once:
+//! The engine reports displays through its `CecPort` (the helper's `HelperPort`), which ends in
+//! this registry. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable display,
+//! then [`DisplayRegistry::scan_done`] once:
 //!
 //! - **Connector wait (F33):** a new display's adapter is registered once its DRM connector is
 //!   known, or after [`CONNECTOR_WAIT_MS`] without connector info, and not at all while the GPU
@@ -19,20 +18,19 @@
 //!   a later scan finds the connector, and one whose CEC capabilities change is registered again
 //!   (`drm_dp_cec_attach()`). The old adapter is unregistered first, with `idle`.
 //! - **Ids:** every [`Registrar::register`] gets a fresh [`AdapterId`] (wrapping, skipping 0 and
-//!   ids in use), a re-registration too. Only an orphan re-attach keeps its id (design §4.4.1
-//!   "Ids and queue order").
+//!   ids in use), a re-registration too. These are the engine's ids; the module's adapter ids
+//!   are the registrar's business.
 //! - **Unregister delay:** a display missing from the scans for the delay given to
-//!   [`DisplayRegistry::init_at`] (the `unregister_delay` module parameter, default
+//!   [`DisplayRegistry::new`] (`run --unregister-delay`, default
 //!   [`discover::UNREGISTER_DELAY_MS`]) is unregistered, without `idle` ([`Slot::missing`]).
 //!   While one is missing, `scan_done` asks for a scan at its deadline, so the delay holds to the
 //!   scan rather than to the next regular rescan.
-//! - **Orphans (userspace GPU access, D13):** [`DisplayRegistry::orphan_all`] when the helper
-//!   closes the device, [`DisplayRegistry::reattach`] when a restarted one reports a display
-//!   again, [`DisplayRegistry::remove_orphans`] when the grace period ends.
+//!
+//! A closed helper's adapters are the module's: it keeps them for `NVDPCEC_ORPHAN_GRACE_MS` and
+//! re-attaches them by key when a restarted helper registers the same display again (uapi v3,
+//! design §4.2). The registry of a restarted helper starts empty.
 //!
 //! Log messages go through [`Registrar::log`] without a trailing newline.
-
-use core::ptr::addr_of_mut;
 
 use super::discover::{
     self, name_str, Action, Connector, Lookup, Registration, Slot, CONNECTOR_RESCAN_MS,
@@ -43,26 +41,25 @@ use crate::shared::edid;
 use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
 use crate::shared::host::{Level, PciAddr, PhysAddr};
 
-/// The kernel effects of registration. Kernel: ShimRegistrar (kmod/registry.rs). Tests:
+/// The effects of registration. Helper: `CtlRegistrar` (helper/src/ctl_dev.rs). Tests:
 /// FakeRegistrar.
 pub(crate) trait Registrar {
-    /// A registered `/dev/cecN` with its callback data.
+    /// A registered `/dev/cecN` with its tunnelling state.
     type Adapter;
-    /// nvdpcec_shim_drm_find_connector (D11, F23): the one connector lookup in the project.
+    /// The DRM connector showing `edid` on GPU `pci` (helper: `crate::drm::find_connector`, F23).
     fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup>;
-    /// nvdpcec_shim_cec_add with the CEC caps derived from `cec_cap` (as drm_dp_cec_attach()).
-    /// `id` is fresh for every call. `gpu`: the engine's GPU index with kernel GPU access; None
-    /// when the facts came over the uapi. Err: a negative errno.
+    /// Registers the adapter, with the CEC caps derived from `cec_cap` (as drm_dp_cec_attach()).
+    /// `id` is fresh for every call; `gpu` is the engine's GPU index. Err: a negative errno.
     fn register(
         &mut self,
         id: AdapterId,
-        gpu: Option<usize>,
+        gpu: usize,
         d: &DisplayFacts,
         name: &[u8; NAME_LEN],
         conn: Option<&Connector>,
     ) -> Result<Self::Adapter, i32>;
-    /// Unregister (no callback after it returns), then tell the GPU access's link: `idle` = the
-    /// display is still there, leave the hardware idle.
+    /// Unregisters the adapter (no request for it after this returns) and ends its tunnelling:
+    /// `idle` = the display is still there, leave the hardware idle.
     fn unregister(&mut self, a: Self::Adapter, idle: bool);
     /// `cec_s_phys_addr()`; `pa` may be `CEC_PHYS_ADDR_INVALID`.
     fn set_phys_addr(&mut self, a: &Self::Adapter, pa: u16);
@@ -72,13 +69,6 @@ pub(crate) trait Registrar {
     fn tx_done(&mut self, a: &Self::Adapter, status: u32);
     /// One log message, without a trailing newline.
     fn log(&self, level: Level, msg: core::fmt::Arguments<'_>);
-}
-
-/// uapi v2 `nvdpcec_scan_done.rescan_ms` for [`DisplayRegistry::scan_done`]'s answer `by` at
-/// `now`: 0 for no request, else the time left, at least 1 ms. Only relative times cross the
-/// uapi, since the module's and the helper's clocks differ (design §4.4.1 "Time base").
-pub(crate) fn rescan_ms(now: u64, by: Option<u64>) -> u32 {
-    by.map_or(0, |t| u32::try_from(t.saturating_sub(now)).unwrap_or(u32::MAX).max(1))
 }
 
 /// The CEC capabilities `drm_dp_cec_attach()` compares: a change means registering again.
@@ -116,8 +106,6 @@ struct RegSlot<A> {
     slot: Slot,
     /// Reported since the last `scan_done`.
     seen: bool,
-    /// The helper closed the device and no restarted helper reported the display yet.
-    orphaned: bool,
     note: Option<Note>,
 }
 
@@ -160,7 +148,7 @@ fn log_phys_addr<R: Registrar>(reg: &R, name: &[u8], pa: u16, edid: &[u8]) {
     );
 }
 
-/// The module's displays and their adapters, for one GPU access path (module documentation).
+/// The helper's displays and their adapters (module documentation).
 pub(crate) struct DisplayRegistry<R: Registrar> {
     reg: R,
     slots: [Option<RegSlot<R::Adapter>>; MAX_ADAPTERS],
@@ -173,31 +161,25 @@ pub(crate) struct DisplayRegistry<R: Registrar> {
 }
 
 impl<R: Registrar> DisplayRegistry<R> {
-    /// Builds an empty registry over `reg` in place, so that it never moves through the stack
-    /// (design §7.3). A display missing for `unregister_delay` ms loses its adapter
+    /// An empty registry over `reg`. A display missing for `unregister_delay` ms loses its adapter
     /// ([`discover::unregister_delay_ms`]; None: never).
-    ///
-    /// # Safety
-    ///
-    /// `this` is valid for writes and aligned. Whatever it held is overwritten, not dropped.
-    pub(crate) unsafe fn init_at(this: *mut Self, reg: R, unregister_delay: Option<u64>) {
-        // SAFETY: the caller guarantees `this` is valid for writes and aligned; every field is
-        // written once, through raw pointers, without reading or dropping the old contents.
-        unsafe {
-            addr_of_mut!((*this).reg).write(reg);
-            let slots = addr_of_mut!((*this).slots).cast::<Option<RegSlot<R::Adapter>>>();
-            for i in 0..MAX_ADAPTERS {
-                slots.add(i).write(None);
-            }
-            addr_of_mut!((*this).next_id).write(0);
-            addr_of_mut!((*this).connector_wait).write(false);
-            addr_of_mut!((*this).unregister_delay).write(unregister_delay);
+    pub(crate) fn new(reg: R, unregister_delay: Option<u64>) -> Self {
+        DisplayRegistry {
+            reg,
+            slots: core::array::from_fn(|_| None),
+            next_id: 0,
+            connector_wait: false,
+            unregister_delay,
         }
     }
 
-    /// The registrar (tests).
-    #[cfg(test)]
-    pub(crate) fn registrar(&mut self) -> &mut R {
+    /// The registrar.
+    pub(crate) fn registrar(&self) -> &R {
+        &self.reg
+    }
+
+    /// The registrar, to change (the helper: its released adapters).
+    pub(crate) fn registrar_mut(&mut self) -> &mut R {
         &mut self.reg
     }
 
@@ -209,7 +191,7 @@ impl<R: Registrar> DisplayRegistry<R> {
     pub(crate) fn display_seen(
         &mut self,
         now: u64,
-        gpu: Option<usize>,
+        gpu: usize,
         d: &DisplayFacts,
         edid: &[u8],
     ) -> Option<AdapterId> {
@@ -223,7 +205,6 @@ impl<R: Registrar> DisplayRegistry<R> {
                     pa: PHYS_ADDR_INVALID,
                     slot: Slot::default(),
                     seen: false,
-                    orphaned: false,
                     note: None,
                 });
                 i
@@ -233,7 +214,6 @@ impl<R: Registrar> DisplayRegistry<R> {
         let Self { reg, slots, connector_wait, .. } = self;
         let s = slots.get_mut(i)?.as_mut()?;
         s.seen = true;
-        s.orphaned = false;
         if cec_caps(s.facts.cec_cap) != cec_caps(d.cec_cap) {
             if let Some(r) = s.reg.take() {
                 reg.log(
@@ -310,7 +290,7 @@ impl<R: Registrar> DisplayRegistry<R> {
 
     /// Registers slot `i`'s display under a fresh id, with the result of its connector lookup
     /// (without connector info on an error), and logs it; leaves it unregistered on failure.
-    fn register(&mut self, i: usize, gpu: Option<usize>, found: Result<Connector, Lookup>) {
+    fn register(&mut self, i: usize, gpu: usize, found: Result<Connector, Lookup>) {
         let id = self.fresh_id();
         let Self { reg, slots, .. } = self;
         let Some(Some(s)) = slots.get_mut(i) else {
@@ -320,6 +300,7 @@ impl<R: Registrar> DisplayRegistry<R> {
         let (conn, no_conn_why) = match &found {
             Ok(c) => (Some(c), ""),
             Err(Lookup::Ambiguous) => (None, "several DRM connectors have its EDID"),
+            Err(Lookup::NoConnectorId) => (None, "the kernel has no DRM connector_id in sysfs (before Linux 6.5)"),
             Err(_) => (None, "no DRM connector has its EDID"),
         };
         let name = discover::adapter_name(conn.map(|c| &c.name[..]), d.display_id);
@@ -401,7 +382,7 @@ impl<R: Registrar> DisplayRegistry<R> {
     /// unregistered without `idle`. Returns when to scan next at the latest, the earliest of
     /// `now + CONNECTOR_RESCAN_MS` when a display waited for its DRM connector in this scan, and
     /// the unregister deadline of every display still missing ([`Slot::unregister_at`]); None
-    /// when nothing waits (see [`rescan_ms`] for the uapi).
+    /// when nothing waits.
     pub(crate) fn scan_done(&mut self, now: u64) -> Option<u64> {
         let Self { reg, slots, connector_wait, unregister_delay, .. } = self;
         let delay = *unregister_delay;
@@ -461,56 +442,5 @@ impl<R: Registrar> DisplayRegistry<R> {
         if let Some(r) = registered(&self.slots, id) {
             self.reg.tx_done(&r.adapter, status);
         }
-    }
-
-    /// Userspace GPU access: the helper closed the device. Every display becomes an orphan until
-    /// a restarted helper reports it again ([`Self::reattach`]) or the grace period ends
-    /// ([`Self::remove_orphans`]).
-    pub(crate) fn orphan_all(&mut self) {
-        for s in self.slots.iter_mut().flatten() {
-            s.orphaned = true;
-            s.seen = false;
-        }
-        self.connector_wait = false;
-    }
-
-    /// Userspace GPU access: a restarted helper reports the display (`pci`, `display_id`); call
-    /// before [`Self::display_seen`]. Returns the id of the orphaned adapter it takes back,
-    /// unchanged, for which the caller replays what the framework last asked (`ctl::replay`);
-    /// None if the display was no orphan or has no adapter.
-    pub(crate) fn reattach(&mut self, pci: PciAddr, display_id: u32) -> Option<AdapterId> {
-        let s = self.slots.iter_mut().flatten().find(|s| s.orphaned && s.is(pci, display_id))?;
-        s.orphaned = false;
-        s.reg.as_ref().map(|r| r.id)
-    }
-
-    /// Userspace GPU access: the grace period ended. Forgets the displays still orphaned and
-    /// unregisters their adapters, without `idle` (no helper to do it).
-    pub(crate) fn remove_orphans(&mut self) {
-        let Self { reg, slots, .. } = self;
-        for entry in slots.iter_mut() {
-            if !entry.as_ref().is_some_and(|s| s.orphaned) {
-                continue;
-            }
-            if let Some(r) = entry.take().and_then(|s| s.reg) {
-                reg.log(
-                    Level::Info,
-                    format_args!("adapter {}: helper did not come back, removing", r.id.get()),
-                );
-                reg.unregister(r.adapter, false);
-            }
-        }
-    }
-
-    /// Unload: forgets every display and unregisters its adapter, with `idle` as the GPU access
-    /// can (kernel: yes; userspace: no helper any more).
-    pub(crate) fn clear(&mut self, idle: bool) {
-        let Self { reg, slots, .. } = self;
-        for entry in slots.iter_mut() {
-            if let Some(r) = entry.take().and_then(|s| s.reg) {
-                reg.unregister(r.adapter, idle);
-            }
-        }
-        self.connector_wait = false;
     }
 }

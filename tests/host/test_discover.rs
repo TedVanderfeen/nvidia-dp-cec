@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! Adapter names, physical addresses, the wait for the DRM connector and the
-//! unregister debounce of the display registration.
+//! Adapter names, physical addresses, the wait for the DRM connector, the
+//! unregister debounce of the display registration, and the uapi v3 record
+//! that registers an adapter.
 
 use crate::discover::*;
 use Registration::{Pending, WithConnector, WithoutConnector};
 use crate::shared::edid::EDID_BLOCK;
 use crate::shared::engine::DisplayFacts;
 use crate::shared::host::PciAddr;
+use crate::shared::uapi::{NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING};
 
 const DELAY: Option<u64> = Some(UNREGISTER_DELAY_MS);
 
@@ -162,6 +164,13 @@ fn several_matching_connectors_register_without_waiting() {
     assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::Ambiguous))), Action::Register);
 }
 
+#[test]
+fn kernel_without_connector_id_registers_without_waiting_and_keeps_it() {
+    let mut s = Slot::default();
+    assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::NoConnectorId))), Action::Register);
+    assert_eq!(s.seen(5_000, WithoutConnector, lookup(Err(Lookup::NoConnectorId))), Action::Keep);
+}
+
 fn branch() -> DisplayFacts {
     DisplayFacts {
         pci: PciAddr { domain: 0, bus: 1, devfn: 0 },
@@ -193,6 +202,46 @@ fn adapter_status_shows_the_identity_as_drm_does() {
     let s = std::str::from_utf8(&buf[..n]).unwrap();
     assert!(s.starts_with("OUI: ab-00-00\nID: a\\001\\134 z9\nHW Rev: 0.0\n"), "{s}");
     assert!(s.ends_with("Device: sink\n"), "{s}");
+}
+
+/// A NUL-terminated text field as a string, checking the NUL.
+fn text(field: &[u8]) -> &str {
+    let end = field.iter().position(|&b| b == 0).expect("NUL-terminated");
+    std::str::from_utf8(&field[..end]).unwrap()
+}
+
+#[test]
+fn adapter_add_record_carries_key_name_status_caps_connector_and_pci() {
+    let d = DisplayFacts { pci: PciAddr { domain: 0x1a, bus: 0x41, devfn: 0x0b }, display_id: 0x200, ..branch() };
+    let name = adapter_name(Some(b"DP-3"), d.display_id);
+    let a = adapter_add(&d, &name, Some(&Connector { card_no: 2, id: 117, ..CONN }));
+    assert_eq!(text(&a.key), "001a:41:01.3/dp-0x00000200");
+    assert_eq!(text(&a.name), "NVIDIA DP-3");
+    let mut status = [0u8; 192];
+    let n = adapter_status(&d, &mut status);
+    assert_eq!(text(&a.status), std::str::from_utf8(&status[..n]).unwrap());
+    // DPCD 0x07: tunneling, snooping, multiple LA.
+    assert_eq!(a.caps, NVDPCEC_CAP_SNOOPING | NVDPCEC_CAP_MULTIPLE_LA);
+    assert_eq!((a.flags, a.drm_card_no, a.drm_connector_id), (NVDPCEC_ADD_HAS_CONNECTOR, 2, 117));
+    assert_eq!((a.pci_domain, a.pci_bus, a.pci_devfn, a.id), (0x1a, 0x41, 0x0b, 0));
+
+    // Without connector and with tunneling only: no flags, no caps, no connector fields.
+    let d = DisplayFacts { cec_cap: 0x01, ..branch() };
+    let a = adapter_add(&d, &adapter_name(None, d.display_id), None);
+    assert_eq!(text(&a.key), "0000:01:00.0/dp-0x00000100");
+    assert_eq!(text(&a.name), "NVIDIA DP 0x100");
+    assert_eq!((a.caps, a.flags, a.drm_card_no, a.drm_connector_id), (0, 0, 0, 0));
+}
+
+#[test]
+fn adapter_add_status_is_cut_to_leave_its_nul() {
+    // Six escaped ID bytes make the status longer than the 128-byte field.
+    let d = DisplayFacts { ident: [0, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0, 0], ..branch() };
+    let mut long = [0u8; 256];
+    assert!(adapter_status(&d, &mut long) > 127);
+    let a = adapter_add(&d, &adapter_name(None, d.display_id), None);
+    assert_eq!(text(&a.status).len(), 127);
+    assert_eq!(a.status[127], 0);
 }
 
 #[test]

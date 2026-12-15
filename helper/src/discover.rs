@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Adapter bookkeeping of the display registration, for both GPU access
-//! paths: the adapter name and physical address, when an adapter is registered
-//! relative to its DRM connector ([`Slot::seen`]), when an adapter whose
-//! display went away is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`,
-//! [`Slot::missing`]), and the adapter's debugfs status ([`adapter_status`]).
+//! Adapter bookkeeping of the helper's display registration: the adapter name
+//! and physical address, when an adapter is registered relative to its DRM
+//! connector ([`Slot::seen`]), when an adapter whose display went away is
+//! unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`, [`Slot::missing`]),
+//! the adapter's debugfs status ([`adapter_status`]) and the uapi v3 record
+//! that registers it ([`adapter_add`]).
 //!
 //! # Connector info
 //!
@@ -20,35 +21,43 @@
 //!   meanwhile), then is registered without connector info;
 //! - an adapter registered without connector info is registered again, with
 //!   it, as soon as a later scan finds the connector;
-//! - while the GPU has no DRM card at all, registration waits for it.
+//! - while the GPU has no DRM card at all, registration waits for it;
+//! - on kernels without the `connector_id` sysfs attribute (before 6.5) the
+//!   connector can't be reported, so the adapter is registered at once
+//!   without connector info ([`Lookup::NoConnectorId`]).
 
 use core::fmt::{self, Write};
 
+use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::edid;
 use crate::shared::engine::DisplayFacts;
+use crate::shared::uapi::{
+    NvdpcecAdapterAdd, NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_KEY_LEN,
+    NVDPCEC_NAME_LEN, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_STATUS_LEN,
+};
 
 /// Size of a CEC adapter name buffer, NUL included (`struct cec_adapter`
-/// `name`).
-pub(crate) const NAME_LEN: usize = 32;
+/// `name`, uapi `NVDPCEC_NAME_LEN`).
+pub(crate) const NAME_LEN: usize = NVDPCEC_NAME_LEN;
 
-/// No physical address: `CEC_PHYS_ADDR_INVALID`, which the shim passes
+/// No physical address: `CEC_PHYS_ADDR_INVALID`, which the module passes
 /// through to `cec_s_phys_addr()`.
-pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
+pub(crate) const PHYS_ADDR_INVALID: u16 = NVDPCEC_PHYS_ADDR_INVALID;
 
 /// How long an adapter's display must stay missing before the adapter is
-/// unregistered, by default: the initial value of the `unregister_delay`
-/// module parameter (`kmod/shim.rs`). It rides out the HPD drops of HDMI mode
+/// unregistered, by default: `run --unregister-delay`'s default (in
+/// seconds, [`unregister_delay_ms`]). It rides out the HPD drops of HDMI mode
 /// switches, HDCP and TV power-up (tracker F32, F45, F47) without
 /// unregistering and registering `/dev/cecN` again. drm's default is 1 s;
 /// a shorter delay gains nothing here, since `CEC_CAP_NEEDS_HPD` already stops
 /// transmits while HDMI is down.
 pub(crate) const UNREGISTER_DELAY_MS: u64 = 5_000;
 
-/// An `unregister_delay` of this many seconds or more never unregisters an
+/// An unregister delay of this many seconds or more never unregisters an
 /// adapter whose display went away (`drm_dp_cec.c` `NEVER_UNREG_DELAY`).
 pub(crate) const NEVER_UNREGISTER_S: u32 = 1000;
 
-/// The unregister delay in ms for an `unregister_delay` of `secs` seconds,
+/// The unregister delay in ms for `run --unregister-delay` of `secs` seconds,
 /// with `drm_dp_cec_unregister_delay`'s meaning: 0 = at the first scan that
 /// misses the display, below [`NEVER_UNREGISTER_S`] that many seconds, else
 /// None (never). Every value is valid, as in drm.
@@ -142,6 +151,51 @@ pub(crate) fn adapter_status(d: &DisplayFacts, out: &mut [u8]) -> usize {
     w.len
 }
 
+/// The uapi v3 key of a display's adapter: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI
+/// address, RM display id), NUL-terminated. The module re-attaches a closed
+/// helper's adapter by it.
+pub(crate) fn adapter_key(d: &DisplayFacts) -> [u8; NVDPCEC_KEY_LEN] {
+    let mut key = [0; NVDPCEC_KEY_LEN];
+    // One byte stays free for the NUL; the key is 26 bytes.
+    let mut w = SliceBuf { buf: &mut key[..NVDPCEC_KEY_LEN - 1], len: 0 };
+    let _ = write!(w, "{}/dp-{:#010x}", d.pci, d.display_id);
+    key
+}
+
+/// The `NVDPCEC_IOC_ADD_ADAPTER` record that registers display `d`'s adapter
+/// under `name` (from [`adapter_name`]), with connector info when `conn` is
+/// known: [`adapter_key`], the [`adapter_status`] text, the CEC capabilities
+/// from DPCD `0x3000` (as `drm_dp_cec_attach()`) and the GPU's PCI address.
+pub(crate) fn adapter_add(d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<&Connector>) -> NvdpcecAdapterAdd {
+    let mut a = NvdpcecAdapterAdd {
+        key: adapter_key(d),
+        name: *name,
+        status: [0; NVDPCEC_STATUS_LEN],
+        caps: 0,
+        flags: 0,
+        drm_card_no: 0,
+        drm_connector_id: 0,
+        pci_domain: d.pci.domain,
+        pci_bus: d.pci.bus,
+        pci_devfn: d.pci.devfn,
+        id: 0,
+    };
+    // One byte stays free for the NUL.
+    adapter_status(d, &mut a.status[..NVDPCEC_STATUS_LEN - 1]);
+    if d.cec_cap & DP_CEC_SNOOPING_CAPABLE != 0 {
+        a.caps |= NVDPCEC_CAP_SNOOPING;
+    }
+    if d.cec_cap & DP_CEC_MULTIPLE_LA_CAPABLE != 0 {
+        a.caps |= NVDPCEC_CAP_MULTIPLE_LA;
+    }
+    if let Some(c) = conn {
+        a.flags = NVDPCEC_ADD_HAS_CONNECTOR;
+        a.drm_card_no = c.card_no;
+        a.drm_connector_id = c.id;
+    }
+    a
+}
+
 /// The name in a NUL-terminated buffer from [`adapter_name`], as text.
 pub(crate) fn name_str(name: &[u8]) -> &str {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
@@ -155,27 +209,31 @@ pub(crate) const CONNECTOR_WAIT_MS: u64 = 10_000;
 /// Rescan interval while an adapter waits for its DRM connector.
 pub(crate) const CONNECTOR_RESCAN_MS: u64 = 500;
 
-/// The DRM connector showing a display (`nvdpcec_shim_drm_find_connector()`).
+/// The DRM connector showing a display (`crate::drm::find_connector`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Connector {
+    /// N of `/sys/class/drm/cardN`.
     pub(crate) card_no: u32,
+    /// Its `connector_id`.
     pub(crate) id: u32,
     /// Connector name such as `"DP-1"`, NUL-terminated.
     pub(crate) name: [u8; 32],
 }
 
 /// Why looking up the DRM connector that shows a display's EDID found none:
-/// the error side of `Result<Connector, Lookup>`
-/// (`nvdpcec_shim_drm_find_connector()`; `Ok` when exactly one connector has
-/// the EDID).
+/// the error side of `Result<Connector, Lookup>` (`crate::drm::find_connector`;
+/// `Ok` when exactly one connector has the EDID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// The GPU has no DRM card yet (`ENODEV`).
+    /// The GPU has no DRM card yet.
     NoDevice,
-    /// No connector has the EDID (`ENOENT`; always so without an RM EDID).
+    /// No connector has the EDID (always so without an RM EDID).
     NotFound,
-    /// Several connectors have it (`EEXIST`); waiting does not help.
+    /// Several connectors have it; waiting does not help.
     Ambiguous,
+    /// One connector has it, but the kernel has no `connector_id` sysfs
+    /// attribute (before 6.5); waiting does not help.
+    NoConnectorId,
 }
 
 /// The display's adapter, as the scan sees it.
@@ -231,7 +289,7 @@ impl Slot {
                 Err(_) => Action::Keep,
             },
             Registration::Pending => match lookup() {
-                Ok(_) | Err(Lookup::Ambiguous) => Action::Register,
+                Ok(_) | Err(Lookup::Ambiguous | Lookup::NoConnectorId) => Action::Register,
                 Err(Lookup::NoDevice) => Action::WaitDevice,
                 Err(Lookup::NotFound) => {
                     let since = *self.connector_wait_since.get_or_insert(now);

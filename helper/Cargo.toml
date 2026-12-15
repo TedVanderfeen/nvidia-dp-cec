@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-# The userspace helper (design docs/reports/oo-design-76859d7.md §3, §5.3, §8): NVIDIA RM access
-# through /dev/nvidiactl for the module's userspace GPU access, plus the probe, bench and test-tx
-# commands. No dependencies: the FFI std lacks is hand-written in src/sys.rs (AGENTS.md rule 7).
+# The helper (design docs/reports/userspace-only-option.md §1): NVIDIA RM access through
+# /dev/nvidiactl, display discovery, CEC tunnelling and the registration of nvidia-dp-cec.ko's CEC
+# adapters, plus the probe, bench and test-tx commands. No dependencies: the FFI std lacks is
+# hand-written in src/sys.rs (AGENTS.md rule 7).
 # Build: make (dynamic, build/nvidia-dp-cec-helper) or make static (musl).
 [package]
 name = "nvidia-dp-cec-helper"

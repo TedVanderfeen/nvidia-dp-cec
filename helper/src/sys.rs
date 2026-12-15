@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The FFI the standard library lacks (design `docs/reports/oo-design-76859d7.md` §8.3, Decision
-//! 2 = A: no external crates): `ioctl`, `poll`, `sigaction`, `geteuid`, `getrusage`. The only
-//! `extern "C"` block of the helper.
+//! 2 = A: no external crates): `ioctl`, `poll`, `sigaction`, `geteuid`, `getrusage`,
+//! `clock_gettime`. The only `extern "C"` block of the helper.
 //!
 //! Layouts and constants are those of x86_64 and aarch64 Linux, identical under glibc and musl
 //! (the `offset_of!` assertions below; the C `offsetof` print of every field from `cc` and from
@@ -28,6 +28,8 @@ const POLLNVAL: c_short = 0x020;
 const SIGINT: c_int = 2;
 const SIGTERM: c_int = 15;
 const RUSAGE_SELF: c_int = 0;
+const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_BOOTTIME: c_int = 7;
 
 /// `ioctl`'s request: `unsigned long` in glibc, `int` in musl.
 #[cfg(target_env = "musl")]
@@ -105,20 +107,65 @@ const _: () = {
     assert!(offset_of!(Rusage, reserved) == 144);
 };
 
+/// `struct timespec` (64-bit `time_t` and `long` on x86_64 and aarch64, glibc and musl).
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+const _: () = {
+    assert!(size_of::<Timespec>() == 16);
+    assert!(offset_of!(Timespec, tv_sec) == 0);
+    assert!(offset_of!(Timespec, tv_nsec) == 8);
+};
+
 extern "C" {
     fn ioctl(fd: c_int, req: IoctlReq, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
     fn geteuid() -> u32;
     fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
+    fn clock_gettime(clock: c_int, tp: *mut Timespec) -> c_int;
 }
 
-/// `ioctl(fd, req, arg)`, retried on `EINTR`. Returns its non-negative result.
+/// What [`ioctl_ptr`] does with an `EINTR` ([`eintr_action`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Eintr {
+    /// Call `ioctl` again: no stop was requested (the freezer's case at suspend).
+    Retry,
+    /// Return `ErrorKind::Interrupted`.
+    Fail,
+    /// Return `ErrorKind::Interrupted` and set the latch, so that every later call fails without
+    /// calling `ioctl`.
+    FailAndLatch,
+}
+
+/// The `EINTR` rule of [`ioctl_ptr`] (design §5.2). `terminated`: SIGINT or SIGTERM arrived;
+/// `stop_interrupted`: an earlier ioctl was already interrupted by the stop. Under
+/// `nvidia-suspend.service` an RM ioctl can sleep in nvidia.ko's PM lock until the system
+/// resumes; retrying it after a stop request would block the stop past systemd's timeout.
+pub(crate) fn eintr_action(terminated: bool, stop_interrupted: bool) -> Eintr {
+    match (terminated, stop_interrupted) {
+        (_, true) => Eintr::Fail,
+        (true, false) => Eintr::FailAndLatch,
+        (false, false) => Eintr::Retry,
+    }
+}
+
+/// Set once an ioctl returned `EINTR` after a stop request ([`Eintr::FailAndLatch`]).
+static STOP_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// `ioctl(fd, req, arg)`, retried on `EINTR` unless a stop was requested ([`eintr_action`]).
+/// Once an `EINTR` came after a stop request, this and every later call return
+/// `ErrorKind::Interrupted` without calling `ioctl`. Returns its non-negative result.
 ///
 /// # Safety
 ///
 /// `arg` points to memory of the size and direction `req` encodes, valid for the call.
 pub(crate) unsafe fn ioctl_ptr<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Result<c_int> {
+    if STOP_INTERRUPTED.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     loop {
         // SAFETY: `arg` matches `req` (caller); the cast is the libc's request type (on musl a
         // reinterpretation of the same 32 bits, as the C macros produce).
@@ -130,7 +177,41 @@ pub(crate) unsafe fn ioctl_ptr<T>(fd: RawFd, req: u32, arg: *mut T) -> io::Resul
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
         }
+        match eintr_action(terminated(), STOP_INTERRUPTED.load(Ordering::Relaxed)) {
+            Eintr::Retry => {}
+            Eintr::Fail => return Err(e),
+            Eintr::FailAndLatch => {
+                STOP_INTERRUPTED.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
     }
+}
+
+/// A growth of [`boot_offset_ms`] by at least this much between two wakes means the system slept
+/// (design §5.2).
+pub(crate) const RESUME_GAP_MS: u64 = 1000;
+
+/// `clock_gettime(clock)` in ms.
+fn clock_ms(clock: c_int) -> u64 {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a writable `struct timespec`; both clocks exist on every supported kernel,
+    // so the call cannot fail.
+    unsafe { clock_gettime(clock, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1000 + u64::try_from(ts.tv_nsec).unwrap_or(0) / 1_000_000
+}
+
+/// `CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC` in ms: the time the system spent suspended since
+/// boot. `CLOCK_MONOTONIC` stops during suspend, `CLOCK_BOOTTIME` does not.
+pub(crate) fn boot_offset_ms() -> u64 {
+    let mono = clock_ms(CLOCK_MONOTONIC);
+    clock_ms(CLOCK_BOOTTIME).saturating_sub(mono)
+}
+
+/// How long the system slept between two [`boot_offset_ms`] readings, `before` then `after`:
+/// None when the offset grew by less than [`RESUME_GAP_MS`].
+pub(crate) fn slept_ms(before: u64, after: u64) -> Option<u64> {
+    Some(after.saturating_sub(before)).filter(|&d| d >= RESUME_GAP_MS)
 }
 
 /// What [`poll2`] found.

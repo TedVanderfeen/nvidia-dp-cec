@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! The helper's `probe` and `test-tx` (`helper/src/cmd.rs`) against `FakeRm`: `probe` prints
-//! no `DRM connector:` line (design §5.3), and `test-tx` restores
+//! each display's DRM connector or why there is none, and `test-tx` restores
 //! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.
 
 use std::cell::Cell;
 
 use crate::cmd::{probe, test_tx, Card};
+use crate::discover::{Connector, Lookup};
 use crate::fake::{FakeHost, NACK};
 use crate::fake_rm::{FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
 use crate::shared::attach::GpuWatch;
@@ -83,18 +84,30 @@ fn probe_prints_gpus_displays_and_adapters() {
         Card { gpu_id: 0xc00, pci: pci(0x03, 0), vendor_id: 0x10de, device_id: 0x5678 },
     ];
 
+    // The TV's EDID is on connector DP-1 of card 0 on GPU 0000:01:00.0.
+    let looked_up = std::cell::RefCell::new(Vec::new());
+    let connector = |pci: PciAddr, edid: &[u8]| {
+        looked_up.borrow_mut().push((pci, edid.len()));
+        if edid == tv_edid().as_slice() {
+            Ok(Connector { card_no: 0, id: 95, name: *b"DP-1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" })
+        } else {
+            Err(Lookup::NotFound)
+        }
+    };
     let mut out = Vec::new();
-    probe(&mut out, "620.85.02", &cards, &s, &host).unwrap();
+    probe(&mut out, "620.85.02", &cards, &s, &connector, &host).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "NVIDIA driver 620.85.02\n\
          GPU 0000:01:00.0 [10de:2684]\n\
          \x20 DP display 0x00000100: DPCD 1.4, adapter 7218 (OUI 001cf8, HW 1.0, FW 1.2 / 0x01.0x02) -> HDMI\n\
          \x20   CEC tunneling: yes, snooping\n\
+         \x20   DRM connector: DP-1 (card 0, connector id 95)\n\
          \x20   EDID: 256 bytes, manufacturer TCL, CEC physical address 2.0.0.0\n\
          \x20 DP display 0x00000200: DPCD unreadable (Input/output error)\n\
          \x20 DP display 0x00000400: DPCD 1.2, sink unnamed (OUI 000000, HW 0.0, FW 0.0 / 0x00.0x00)\n\
          \x20   CEC tunneling: no\n\
+         \x20   DRM connector: not found (no connector has this EDID)\n\
          \x20   EDID: not cached by the driver\n\
          GPU 0000:02:00.0 [10de:1234] (unavailable)\n\
          GPU 0000:03:00.0 [10de:5678]\n\
@@ -103,6 +116,28 @@ fn probe_prints_gpus_displays_and_adapters() {
     );
     // Read-only: no AUX write to any display.
     rm.with(|st| assert!(st.gpus[0].displays.iter().all(|d| d.dpcd.writes.is_empty())));
+    // Looked up on the display's GPU, with RM's EDID.
+    assert_eq!(looked_up.into_inner(), [(pci(0x01, 0), 256), (pci(0x01, 0), 0)]);
+}
+
+#[test]
+fn probe_says_why_a_display_has_no_drm_connector() {
+    let mut a = FakeGpu::new(0xa00, 0, 0x01);
+    a.displays = vec![cec_display(TV)];
+    let rm = FakeRm::new(620, vec![a]);
+    let host = FakeHost::new();
+    let s = session(&rm, &host);
+    let cards = [Card { gpu_id: 0xa00, pci: pci(0x01, 0), vendor_id: 0x10de, device_id: 0x2684 }];
+    for (why, line) in [
+        (Lookup::NoDevice, "DRM connector: none (no DRM device for this GPU)"),
+        (Lookup::Ambiguous, "DRM connector: ambiguous (several connectors have this EDID)"),
+        (Lookup::NoConnectorId, "DRM connector: unknown (the kernel has no connector_id in sysfs, before Linux 6.5)"),
+    ] {
+        let mut out = Vec::new();
+        probe(&mut out, "620.85.02", &cards, &s, &|_, _| Err(why), &host).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&format!("    CEC tunneling: yes, snooping\n    {line}\n    EDID: 256 bytes")), "{out}");
+    }
 }
 
 /// `test-tx` on one adapter whose control and mask start at `ctl` and `mask`; `tv` makes the TV

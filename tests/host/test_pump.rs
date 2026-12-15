@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The pump's timing rules (`shared/pump.rs`, tracker D17; review E3a, E4a, E4b).
+//! The pump's timing rules (`shared/pump.rs`, tracker D17; review E3a, E4a, E4b), the run after a
+//! system resume, and the IRQ log per GPU (design §5.2, §9).
 
 use crate::shared::pump::*;
 
@@ -137,6 +138,40 @@ fn nothing_enabled_nothing_polled() {
     p.begin(0, IDLE, false);
     assert_eq!(p.next_wake(0, IDLE), RESCAN_MS);
     assert!(!p.begin(20, IDLE, false).poll);
+}
+
+#[test]
+fn resume_scans_polls_and_checks_at_once() {
+    let mut p = started(ON);
+    assert_eq!(p.begin(500, ON, false), Due::default());
+    p.on_resume();
+    assert_eq!(p.next_wake(501, ON), 501);
+    assert_eq!(p.begin(501, ON, false), due(true, true, true));
+    // The timed poll, the check and the scan count from the resume.
+    assert_eq!(p.next_wake(501, ON), 501 + IRQ_SAFETY_MS);
+    assert_eq!(p.next_wake(501, IDLE), 501 + RESCAN_MS);
+    // Nothing enabled: the resume run scans only.
+    let mut p = started(IDLE);
+    p.on_resume();
+    assert_eq!(p.begin(700, IDLE, false), due(true, false, false));
+}
+
+#[test]
+fn resume_keeps_the_irq_counts_and_mode() {
+    // Two safety polls found unannounced events; a resume does not reset that count.
+    let mut p = started(ON);
+    for t in [1000, 2000] {
+        assert!(p.begin(t, ON, false).poll);
+        assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    }
+    p.on_resume();
+    assert_eq!(p.begin(2500, ON, false), due(true, true, true));
+    assert_eq!(p.polled(true, false, false), Verdict::Polling);
+    // Fallen back to polling: a resume does not bring the events back.
+    p.on_resume();
+    p.begin(2600, ON, false);
+    assert!(!p.irq_mode());
+    assert_eq!(p.next_wake(2600, ON), 2600 + POLL_MS);
 }
 
 #[test]
@@ -396,8 +431,14 @@ fn irq_log_names_displays_per_gpu() {
     assert!(!log.pending());
     assert!(irqs.names(1, 0x200) && irqs.names(1, 0x400));
     assert!(!irqs.names(1, 0x100) && !irqs.names(0, 0x200));
-    // display id 0, or a GPU index beyond the table: every display
+    // display id 0: every display of that GPU, and only of that GPU
     log.record(0, 0, 0);
+    assert!(log.pending());
+    let irqs = log.take();
+    assert!(irqs.names(0, 0x100) && irqs.names(0, 0x8000_0000));
+    assert!(!irqs.names(5, 0x800) && !irqs.names(1, 0x100));
+    // a GPU index beyond the table (the helper's unknown GPU, usize::MAX): every display
+    log.record(usize::MAX, 0, 0);
     let irqs = log.take();
     assert!(irqs.names(0, 0x100) && irqs.names(5, 0x800));
     log.record(1000, 0x100, 0);
