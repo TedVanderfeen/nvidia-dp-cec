@@ -285,7 +285,7 @@ dkms status nvidia-dp-cec                      # Arch: built for which kernels
 
 In the kernel log, the module's first line names the path:
 `using kernel GPU access (NVIDIA driver 620.85.02)` or
-`using userspace GPU access: /dev/nvidia-dp-cec waits for nvidia-dp-cec-helper (uapi v2)`.
+`using userspace GPU access: /dev/nvidia-dp-cec waits for nvidia-dp-cec-helper …`.
 Registration lines begin with the adapter's name (`NVIDIA DP-1:`); lines
 about an adapter's tunneling state and polling begin with its GPU and
 display, `GPU 0000:01:00.0 display 0x200:` (for example
@@ -308,7 +308,7 @@ Common failures:
 |`/dev/cecN` without DRM connector info|A newly connected display gets 10 s for nvidia-drm to show its EDID; after that it registers without the connector and registers again once the connector appears|
 |`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open: stop them first (the install scripts and the swap hook do this). Unload `nvidia_dp_cec` before the NVIDIA driver|
 |No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
-|The TV doesn't come on after a wake request|Some TVs (the test rig's TCL) get stuck powering on when told to wake while still going into standby (seen 8 and 13 s after standby, fine from 15 s); a second wake request brings it on|
+|The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
 
 `nvidia-dp-cec-check` exit status:
 

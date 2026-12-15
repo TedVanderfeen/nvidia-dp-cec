@@ -175,9 +175,11 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
   the docs in the same change. Each fact has one owner and every other place
   links to it: requirements and status in `README.md`, user steps in
   `docs/install.md`, internals in `docs/development.md`, agent rules here.
-  User docs describe the code as it is, in the present tense: no history,
-  earlier builds, re-verification or protocol versions (history lives in the
-  tracker and `docs/reports/`).
+  `README.md` and `docs/install.md` describe the code as it is, in the
+  present tense: no history, earlier builds, re-verification or protocol
+  versions. `docs/development.md` may use the past for design rationale
+  ("we tried X; it failed because Y, so Z"), not as a changelog. History
+  lives in the tracker and `docs/reports/`.
 - Reference sources:
   - NVIDIA open-gpu-kernel-modules: `src/common/sdk/nvidia/inc/`,
     `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags, and
