@@ -25,6 +25,9 @@ pub(crate) trait Clock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     /// Kernel `pr_err!`; helper `error: `.
+    // Only the helper's own code logs at this level; the shared code the module runs does not,
+    // so the module's dead-code check would flag it.
+    #[allow(dead_code)]
     Err,
     /// Kernel `pr_warn!`; helper `warning: `.
     Warn,

@@ -3,19 +3,20 @@
 //! nvidia-dp-cec: kernel CEC adapters (`/dev/cecN`) for DisplayPort CEC-Tunneling-over-AUX
 //! adapters on NVIDIA GPUs (tracker D18).
 //!
-//! One of two backends runs, chosen by the installer through the `backend` parameter (`shim.c`,
-//! [`logic::backend`], D21):
-//! - `rm` (the default) → [`rm_backend`]: the module does the DP AUX I/O itself through
+//! One of two GPU access paths runs, chosen by the installer through the `gpu_access` parameter
+//! (`shim.c`, [`logic::gpu_access`], D21, Decision 6):
+//! - `kernel` (the default) → [`kernel_gpu`]: the module does the DP AUX I/O itself through
 //!   nvidia.ko's in-kernel RM interface ([`rm`]; open driver 565+ on an allowlisted branch, no
-//!   kernel CFI; D19);
-//! - `helper` → [`helper`]: the module exposes `/dev/nvidia-dp-cec` and the userspace helper in
-//!   `src/` does the AUX I/O (closed driver, other branches, kCFI kernels). RM is never touched.
+//!   kernel CFI; D19), with the shared engine ([`shared::engine`]) and the module's display
+//!   registry ([`logic::registry`]);
+//! - `userspace` → [`helper`]: the module exposes `/dev/nvidia-dp-cec` and the userspace helper
+//!   does the AUX I/O (closed driver, other branches, kCFI kernels). RM is never touched.
 //!
-//! There is no fallback: with `rm`, a driver or kernel the RM backend can't use fails the load
-//! with an error that names the cause. RM without an attached GPU is not such a case: the
-//! backend stays loaded and waits for one ([`shared::attach`]).
+//! There is no fallback: with `kernel`, a driver or kernel that kernel GPU access can't use fails
+//! the load with an error that names the cause. RM without an attached GPU is not such a case:
+//! the module stays loaded and waits for one ([`shared::attach`]).
 //!
-//! Both backends register their adapters with the same callback data ([`registry::KAdapter`]);
+//! Both paths register their adapters with the same callback data ([`registry::KAdapter`]);
 //! the CEC callbacks dispatch on it in [`registry`].
 //!
 //! Modules: [`shim`] (the C shim's ABI), [`wq`] (workqueue and work items), [`shared`] (pure
@@ -26,13 +27,13 @@ use core::fmt;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 
-use logic::backend::Param;
+use logic::gpu_access::GpuAccess;
 
 mod helper;
+mod kernel_gpu;
 mod logic;
 mod registry;
 mod rm;
-mod rm_backend;
 #[path = "../shared/mod.rs"]
 mod shared;
 mod shim;
@@ -47,7 +48,7 @@ module! {
 }
 
 enum Backend {
-    Rm(Arc<rm_backend::RmBackend>),
+    Kernel(Arc<kernel_gpu::KernelGpuAccess>),
     Helper(Pin<KBox<helper::Helper>>, shim::CtlDevice),
 }
 
@@ -57,7 +58,7 @@ struct NvidiaDpCec {
     _shim: shim::ShimInit,
 }
 
-/// Why the in-kernel RM backend can't run.
+/// Why kernel GPU access can't run.
 enum RmUnusable {
     Kcfi,
     Open(rm::OpenError),
@@ -102,39 +103,40 @@ impl fmt::Display for RmUnusable {
     }
 }
 
-fn start_rm() -> Result<Arc<rm_backend::RmBackend>, RmUnusable> {
+fn start_kernel() -> Result<Arc<kernel_gpu::KernelGpuAccess>, RmUnusable> {
     if shim::kcfi() {
         return Err(RmUnusable::Kcfi);
     }
-    rm_backend::RmBackend::start().map_err(RmUnusable::Open)
+    kernel_gpu::KernelGpuAccess::start().map_err(RmUnusable::Open)
 }
 
 impl kernel::Module for NvidiaDpCec {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        let value = shim::backend_param();
-        let Some(param) = Param::parse(value) else {
+        let value = shim::gpu_access_param();
+        let Some(param) = GpuAccess::parse(value) else {
             pr_err!(
-                "invalid backend=\"{}\": use backend=rm (in-kernel RM, the default) or \
-                 backend=helper\n",
+                "invalid gpu_access=\"{}\": use gpu_access=kernel (the module calls NVIDIA's \
+                 in-kernel RM itself, the default) or gpu_access=userspace\n",
                 core::str::from_utf8(value).unwrap_or("?")
             );
             return Err(EINVAL);
         };
         let shim = shim::ShimInit::new()?;
         let backend = match param {
-            Param::Rm => match start_rm() {
-                Ok(rm) => Backend::Rm(rm),
+            GpuAccess::Kernel => match start_kernel() {
+                Ok(k) => Backend::Kernel(k),
                 Err(why) => {
                     pr_err!(
-                        "backend=rm: the in-kernel RM backend can't run: {}. To pick the backend \
-                         for this driver and kernel, re-run packaging/steamos/install.sh on \
-                         SteamOS or run nvidia-dp-cec-check on Arch\n",
+                        "gpu_access=kernel: kernel GPU access can't run: {}. To pick the GPU \
+                         access path for this driver and kernel, re-run \
+                         packaging/steamos/install.sh on SteamOS or run nvidia-dp-cec-check on \
+                         Arch\n",
                         format_args!("{}", why)
                     );
                     return Err(why.errno());
                 }
             },
-            Param::Helper => {
+            GpuAccess::Userspace => {
                 let (h, dev) = helper::Helper::start()?;
                 Backend::Helper(h, dev)
             }
@@ -149,7 +151,7 @@ impl kernel::Module for NvidiaDpCec {
 impl Drop for NvidiaDpCec {
     fn drop(&mut self) {
         match self.backend.take() {
-            Some(Backend::Rm(rm)) => rm.stop(),
+            Some(Backend::Kernel(k)) => k.stop(),
             Some(Backend::Helper(h, dev)) => h.stop(dev),
             None => {}
         }

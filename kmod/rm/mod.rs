@@ -10,7 +10,7 @@
 //!
 //! # API
 //!
-//! - [`KernelRm::open`]`(backend: NonNull<RmBackend>) -> Result<KernelRm, OpenError>`: version
+//! - [`KernelRm::open`]`(access: NonNull<KernelGpuAccess>) -> Result<KernelRm, OpenError>`: version
 //!   handshake, allowlist, then one RM client, with no GPU yet. The caller puts it into a
 //!   `shared::rm::session::Session` (built in place with `Session::init_at`), whose `attach`
 //!   sets up the GPUs and whose drop frees the client, closes the GPUs, frees their stacks and
@@ -18,7 +18,7 @@
 //! - [`KernelRm`] is the client ([`RmClient`], and [`RmCall`] on its own stack): GPU ids from
 //!   `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (F27), `open_gpu` + a per-GPU stack ([`KernelGpu`]),
 //!   `NV01_EVENT_KERNEL_CALLBACK_EX` event objects whose callback reaches
-//!   [`RmBackend::on_dp_irq`] / [`RmBackend::on_hotplug`].
+//!   [`KernelGpuAccess::on_dp_irq`] / [`KernelGpuAccess::on_hotplug`].
 //! - [`KernelRm::driver_version`]`(&self) -> &str`: the running driver, e.g. `"620.85.02"`. A
 //!   `&str` rather than `&CStr` because `kernel::str::CStr` became `core::ffi::CStr` after 6.17.
 //! - [`KernelGpu`]: one GPU's [`RmCall`] path on its own stack.
@@ -43,8 +43,8 @@
 //! by *any* thread that is inside an RM call and polls GSP for its reply (`_kgspRpcRecvPoll`),
 //! including this module's own AUX calls. So the callback runs in process context as observed in
 //! 620.85.02, but with RM's GPU lock (and possibly its API lock) held, possibly on a thread that
-//! holds one of this module's GPU mutexes. [`RmBackend::on_dp_irq`] and
-//! [`RmBackend::on_hotplug`] therefore treat the context as atomic: only atomics and queueing
+//! holds one of this module's GPU mutexes. [`KernelGpuAccess::on_dp_irq`] and
+//! [`KernelGpuAccess::on_hotplug`] therefore treat the context as atomic: only atomics and queueing
 //! work, never an RM call or a lock that is held around RM calls. Calls can arrive from the
 //! moment `Session::attach` arms a GPU until the session's drop has freed the RM client. RM
 //! delivers each notification once per subscribed event object and GSP post, so expect
@@ -68,8 +68,8 @@ use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::Mutex;
 
-use crate::logic::backend;
-use crate::rm_backend::RmBackend;
+use crate::logic::gpu_access;
+use crate::kernel_gpu::KernelGpuAccess;
 use crate::shared::attach::MAX_GPUS;
 use crate::shared::rm::abi::{RmParams, NV_OK};
 use crate::shared::rm::{parse_major, EventKind, EventTarget, RmCall, RmClient};
@@ -78,13 +78,14 @@ use api::{Api, ModuleRef, Stack};
 const _: () = assert!(MAX_GPUS == abi::NV0000_CTRL_GPU_MAX_ATTACHED_GPUS);
 
 const BRANCHES_KEY: &[u8] = b"nvidia_branches";
-const BRANCHES_LEN: usize = backend::modinfo_len(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
+const BRANCHES_LEN: usize = gpu_access::modinfo_len(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
 const BRANCHES_ENTRY: [u8; BRANCHES_LEN] =
-    backend::modinfo_entry(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
+    gpu_access::modinfo_entry(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
 
 /// `nvidia_branches=565,570,…`: [`abi::ALLOWED_BRANCHES`] in the module's modinfo, read by the
-/// installer with `modinfo -F nvidia_branches` to pick the backend (D21). The loader does not
-/// keep `.modinfo` in memory after the load, so code reads [`BRANCHES_TEXT`], never this.
+/// installer with `modinfo -F nvidia_branches` to pick the GPU access path (D21). The loader
+/// does not keep `.modinfo` in memory after the load, so code reads [`BRANCHES_TEXT`], never
+/// this.
 #[link_section = ".modinfo"]
 #[used(compiler)]
 static NVIDIA_BRANCHES: [u8; BRANCHES_LEN] = BRANCHES_ENTRY;
@@ -143,28 +144,28 @@ pub(crate) struct KernelRm {
     major: u32,
     stack: Pin<KBox<Mutex<Stack>>>,
     /// What the event callbacks reach (see [`EventCtx`]).
-    backend: NonNull<RmBackend>,
+    access: NonNull<KernelGpuAccess>,
     version: [u8; VERSION_MAX],
     version_len: usize,
     // Dropped last: every stack is freed and every GPU closed before nvidia.ko is released.
     _module: ModuleRef,
 }
 
-// SAFETY: `backend` is only copied into event contexts (see `EventCtx`); `RmBackend` is `Sync`.
-// The rest is `Send + Sync` (the stack behind a mutex).
+// SAFETY: `access` is only copied into event contexts (see `EventCtx`); `KernelGpuAccess` is
+// `Sync`. The rest is `Send + Sync` (the stack behind a mutex).
 unsafe impl Send for KernelRm {}
 // SAFETY: as above.
 unsafe impl Sync for KernelRm {}
 
 impl KernelRm {
     /// Resolves RM, checks the driver branch and allocates the RM client. Event callbacks of the
-    /// GPUs set up on it later go to `backend`, which must outlive the client (it does: the
-    /// backend drops the session first, `RmBackend::stop`).
+    /// GPUs set up on it later go to `access`, which must outlive the client (it does: the
+    /// access drops the session first, `KernelGpuAccess::stop`).
     ///
     /// Version handshake (F17): `nvidia_get_rm_ops()` is called with a string that never
     /// matches, which makes it write back only the running driver's version; the major is checked
     /// against [`abi::ALLOWED_BRANCHES`]; a second call with the running string fills the table.
-    pub(crate) fn open(backend: NonNull<RmBackend>) -> Result<KernelRm, OpenError> {
+    pub(crate) fn open(access: NonNull<KernelGpuAccess>) -> Result<KernelRm, OpenError> {
         let (module, get_rm_ops) = ModuleRef::get().map_err(OpenError::Unavailable)?;
 
         let mut ops = abi::NvidiaModesetRmOps::with_version(HANDSHAKE_VERSION.as_ptr());
@@ -229,7 +230,7 @@ impl KernelRm {
             h_client,
             major,
             stack,
-            backend,
+            access,
             version,
             version_len,
             _module: module,
@@ -341,7 +342,7 @@ impl RmClient for KernelRm {
                     func: Some(event_callback),
                     arg: ptr::null_mut(),
                 },
-                backend: self.backend,
+                access: self.access,
                 gpu,
                 kind,
             },
@@ -399,14 +400,14 @@ impl RmCall for KernelGpu {
 /// whole context. Kept by the GPU (`RmClient::EventKeep`) until after the RM client is freed.
 pub(crate) struct EventCtx {
     cb: abi::Nvos10EventKernelCallbackEx,
-    backend: NonNull<RmBackend>,
+    access: NonNull<KernelGpuAccess>,
     gpu: usize,
     kind: EventKind,
 }
 
 // SAFETY: `cb` only holds a function pointer and a pointer to this (heap-pinned) context, which
-// RM reads; `backend` is only used as `&RmBackend`, which is `Sync`, and outlives the context
-// (`KernelRm::open`).
+// RM reads; `access` is only used as `&KernelGpuAccess`, which is `Sync`, and outlives the
+// context (`KernelRm::open`).
 unsafe impl Send for EventCtx {}
 // SAFETY: as above; the callback takes `&EventCtx` only.
 unsafe impl Sync for EventCtx {}
@@ -422,8 +423,8 @@ unsafe extern "C" fn event_callback(
     // SAFETY: `arg` is the `EventCtx` given to RM in `KernelRm::event_target`; it outlives the
     // RM event object (see `shared::rm::gpu`).
     let ctx = unsafe { &*arg.cast::<EventCtx>() };
-    // SAFETY: the backend outlives the RM client and so every event object (`KernelRm::open`).
-    let backend = unsafe { ctx.backend.as_ref() };
+    // SAFETY: the access outlives the RM client and so every event object (`KernelRm::open`).
+    let access = unsafe { ctx.access.as_ref() };
     match ctx.kind {
         EventKind::DpIrq => {
             let display_id = if data.is_null() {
@@ -433,9 +434,9 @@ unsafe extern "C" fn event_callback(
                 // `Nv2080DpIrqNotification` (as nvkms-rm.c `ReceiveDPIRQEvent()` reads it).
                 unsafe { data.cast::<abi::Nv2080DpIrqNotification>().read_unaligned() }.display_id
             };
-            backend.on_dp_irq(ctx.gpu, display_id);
+            access.on_dp_irq(ctx.gpu, display_id);
         }
-        EventKind::Hotplug => backend.on_hotplug(ctx.gpu),
+        EventKind::Hotplug => access.on_hotplug(ctx.gpu),
     }
 }
 

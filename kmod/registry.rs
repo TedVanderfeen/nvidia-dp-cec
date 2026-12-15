@@ -18,11 +18,10 @@
 //!   `nvdpcec_shim_cec_add` with the caps from DPCD `0x3000`, the phys addr, RX and TX results,
 //!   and `pr_*` logging.
 //!
-//! Interim (steps 4b and 5 finish it): the backends still keep their own registration tables and
-//! only register their callback data as a [`KAdapter`] through [`ShimAdapter::add`]. The
-//! [`Link`] variants carry today's per-backend adapter types (RM: [`rm_backend::Adapter`],
-//! helper: [`HAdapter`]); 4b replaces the first with `KernelLink`, 5 the second with
-//! `UserspaceLink`, and both register through [`ShimRegistrar`].
+//! Interim (step 5 finishes it): the kernel GPU access registers through [`ShimRegistrar`]
+//! ([`Link::Kernel`] carries its [`KernelLink`]); the helper backend still keeps its own
+//! registration table and only registers its callback data as a [`KAdapter`] through
+//! [`ShimAdapter::add`] ([`Link::Userspace`] carries [`HAdapter`]; step 5: `UserspaceLink`).
 //!
 //! # Locking
 //!
@@ -37,9 +36,9 @@ use kernel::ffi::c_int;
 use kernel::prelude::*;
 
 use crate::helper::HAdapter;
+use crate::kernel_gpu::{KernelGpuAccess, KernelLink};
 use crate::logic::discover::{Connector, Lookup, NAME_LEN};
 use crate::logic::registry::Registrar;
-use crate::rm_backend::{self, RmBackend};
 use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::engine::{AdapterId, DisplayFacts, Request};
 use crate::shared::host::{Level, PciAddr};
@@ -50,9 +49,9 @@ use crate::shim::{self, Cec, CecDesc};
 /// `nvdpcec_rs_adap_*(priv, …)` entry points are fixed C functions, so `priv` points to one
 /// concrete type ([`KAdapter`]) and the variant says which backend owns it.
 pub(crate) enum Link {
-    /// RM backend: the adapter's tunneling state behind its `io` mutex, AUX done synchronously
-    /// as `drm_dp_cec.c`. Boxed because the mutex is pinned. Step 4b: `KernelLink`.
-    Kernel(Pin<KBox<rm_backend::Adapter>>),
+    /// Kernel GPU access: the adapter's tunneling state behind its `io` mutex, AUX done
+    /// synchronously as `drm_dp_cec.c`. Boxed because the mutex is pinned.
+    Kernel(Pin<KBox<KernelLink>>),
     /// Helper backend: what the framework last asked for; requests are queued for the helper.
     /// Step 5: `UserspaceLink`.
     Userspace(HAdapter),
@@ -120,10 +119,6 @@ impl ShimAdapter {
         &self.adapter.link
     }
 
-    pub(crate) fn name(&self) -> &[u8; NAME_LEN] {
-        &self.adapter.name
-    }
-
     /// Unregisters the adapter (no callback after this), then releases its link (`idle`: the
     /// display is still there, leave the hardware idle; the framework does not disable an
     /// unregistered adapter, `shim.h`).
@@ -146,13 +141,13 @@ pub(crate) fn lookup(err: Error) -> Lookup {
 }
 
 /// Which [`Link`] [`ShimRegistrar::register`] builds.
-// Steps 4b and 5 register through `ShimRegistrar` and remove this `allow`.
-#[allow(dead_code)]
 enum LinkKind {
-    /// RM backend, for [`rm_backend::Adapter::new`]. Step 4b: `NonNull<KernelGpuAccess>`.
-    Kernel(NonNull<RmBackend>),
+    /// Kernel GPU access, for [`KernelLink::new`].
+    Kernel(NonNull<KernelGpuAccess>),
     /// Helper backend; today's [`HAdapter`] reaches it through the backend's global. Step 5:
     /// `NonNull<UserspaceGpuAccess>`.
+    // Step 5 registers through `ShimRegistrar` and removes this `allow`.
+    #[allow(dead_code)]
     Userspace,
 }
 
@@ -161,19 +156,19 @@ pub(crate) struct ShimRegistrar {
     kind: LinkKind,
 }
 
-// SAFETY: the backend behind `LinkKind::Kernel` owns the registry this registrar lives in, so it
-// outlives the registrar, and it is only used as `&RmBackend`, which is `Sync`.
+// SAFETY: the access behind `LinkKind::Kernel` owns the registry this registrar lives in, so it
+// outlives the registrar, and it is only used as `&KernelGpuAccess`, which is `Sync`.
 unsafe impl Send for ShimRegistrar {}
 
-// Steps 4b and 5 register through it and remove this `allow`.
-#[allow(dead_code)]
 impl ShimRegistrar {
-    /// For the RM backend's registry; `backend` outlives it.
-    pub(crate) fn kernel(backend: NonNull<RmBackend>) -> Self {
-        ShimRegistrar { kind: LinkKind::Kernel(backend) }
+    /// For the kernel GPU access's registry; `access` outlives it.
+    pub(crate) fn kernel(access: NonNull<KernelGpuAccess>) -> Self {
+        ShimRegistrar { kind: LinkKind::Kernel(access) }
     }
 
     /// For the helper backend's registry.
+    // Step 5 registers through it and removes this `allow`.
+    #[allow(dead_code)]
     pub(crate) fn userspace() -> Self {
         ShimRegistrar { kind: LinkKind::Userspace }
     }
@@ -195,12 +190,10 @@ impl Registrar for ShimRegistrar {
         conn: Option<&Connector>,
     ) -> Result<ShimAdapter, i32> {
         let link = match self.kind {
-            LinkKind::Kernel(backend) => {
-                // The RM backend's registry always names the GPU.
+            LinkKind::Kernel(access) => {
+                // The kernel GPU access's registry always names the GPU.
                 let gpu = gpu.ok_or(EINVAL.to_errno())?;
-                Link::Kernel(
-                    rm_backend::Adapter::new(backend, gpu, d.display_id).map_err(|e| e.to_errno())?,
-                )
+                Link::Kernel(KernelLink::new(access, gpu, d.display_id).map_err(|e| e.to_errno())?)
             }
             LinkKind::Userspace => Link::Userspace(HAdapter::new(id.get())),
         };

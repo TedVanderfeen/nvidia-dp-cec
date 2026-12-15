@@ -43,7 +43,7 @@ pub(crate) struct RawCec {
 pub(crate) type GetRmOpsFn = unsafe extern "C" fn(rm_ops: *mut c_void) -> u32;
 
 unsafe extern "C" {
-    fn nvdpcec_shim_param_backend() -> *const c_char;
+    fn nvdpcec_shim_param_gpu_access() -> *const c_char;
     fn nvdpcec_shim_kcfi() -> bool;
     fn nvdpcec_shim_init() -> c_int;
     fn nvdpcec_shim_exit();
@@ -74,11 +74,11 @@ unsafe extern "C" {
     fn nvdpcec_shim_debug_dp_irq(gpu: u32, display_id: u32);
 }
 
-/// The `backend` module parameter's value.
-pub(crate) fn backend_param() -> &'static [u8] {
+/// The `gpu_access` module parameter's value.
+pub(crate) fn gpu_access_param() -> &'static [u8] {
     // SAFETY: the shim returns a NUL-terminated string, never NULL, that is neither changed nor
     // freed while the module is loaded (a read-only charp parameter).
-    unsafe { core::ffi::CStr::from_ptr(nvdpcec_shim_param_backend().cast()) }.to_bytes()
+    unsafe { core::ffi::CStr::from_ptr(nvdpcec_shim_param_gpu_access().cast()) }.to_bytes()
 }
 
 /// Kernel CFI is enabled (`CONFIG_CFI`/`CONFIG_CFI_CLANG`).

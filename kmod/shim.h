@@ -24,17 +24,17 @@
  */
 
 /*
- * Value of the "backend" module parameter: a NUL-terminated string, never
- * NULL, fixed while the module is loaded (charp, 0444, default "rm"). Rust
- * parses it ("rm" or "helper").
+ * Value of the "gpu_access" module parameter: a NUL-terminated string, never
+ * NULL, fixed while the module is loaded (charp, 0444, default "kernel").
+ * Rust parses it ("kernel" or "userspace").
  */
-const char *nvdpcec_shim_param_backend(void);
+const char *nvdpcec_shim_param_gpu_access(void);
 
 /*
  * Kernel control-flow integrity (CONFIG_CFI, called CONFIG_CFI_CLANG before
  * 6.18) is enabled. Rust calls nvidia.ko's ops through function pointers whose
- * kCFI type hashes need not match nvidia's C prototypes, so the in-kernel RM
- * backend is refused on such kernels.
+ * kCFI type hashes need not match nvidia's C prototypes, so kernel GPU access
+ * is refused on such kernels.
  */
 bool nvdpcec_shim_kcfi(void);
 

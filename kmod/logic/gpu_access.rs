@@ -1,28 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! The `backend` module parameter and the `nvidia_branches` modinfo field (tracker D21).
+//! The `gpu_access` module parameter and the `nvidia_branches` modinfo field (tracker D21,
+//! Decision 6).
 //!
-//! The installer picks the backend once and writes it to modprobe.d (`backend=rm` or
-//! `backend=helper`); the module never switches at run time, and loads with `rm` when nothing
-//! is set. To decide, the installer reads the RM backend's driver-branch allowlist from the
-//! built module (`modinfo -F nvidia_branches`), which [`modinfo_entry`] formats at compile time
-//! from the module's one list (`rm::abi::ALLOWED_BRANCHES`).
+//! The installer picks the GPU access path once and writes it to modprobe.d
+//! (`gpu_access=kernel` or `gpu_access=userspace`); the module never switches at run time, and
+//! loads with `kernel` when nothing is set. To decide, the installer reads kernel GPU access's
+//! driver-branch allowlist from the built module (`modinfo -F nvidia_branches`), which
+//! [`modinfo_entry`] formats at compile time from the module's one list
+//! (`rm::abi::ALLOWED_BRANCHES`).
 
-/// Value of the `backend` module parameter.
+/// Value of the `gpu_access` module parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Param {
-    /// `rm` (the default): in-kernel RM; the load fails if the driver or kernel can't be used.
-    Rm,
-    /// `helper`: `/dev/nvidia-dp-cec` for the userspace helper; RM is never touched.
-    Helper,
+pub(crate) enum GpuAccess {
+    /// `kernel` (the default): the module calls NVIDIA's in-kernel RM itself; the load fails if
+    /// the driver or kernel can't be used.
+    Kernel,
+    /// `userspace`: `/dev/nvidia-dp-cec` for the userspace helper; RM is never touched.
+    Userspace,
 }
 
-impl Param {
-    /// Exactly `rm` or `helper`; `None` for anything else.
+impl GpuAccess {
+    /// Exactly `kernel` or `userspace`; `None` for anything else (no alias for the old
+    /// `backend` values).
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
         match value {
-            b"rm" => Some(Param::Rm),
-            b"helper" => Some(Param::Helper),
+            b"kernel" => Some(GpuAccess::Kernel),
+            b"userspace" => Some(GpuAccess::Userspace),
             _ => None,
         }
     }

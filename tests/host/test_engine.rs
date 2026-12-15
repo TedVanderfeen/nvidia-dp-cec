@@ -196,6 +196,18 @@ fn rescan_request_of_scan_done_is_honoured() {
 }
 
 #[test]
+fn a_run_consumes_its_scheduled_time() {
+    // The kernel shell arms its work only when `pull` says so: once the run started, a request
+    // for a later time must arm it again, or the request would be lost.
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    let next = r.sig.next_run();
+    assert!(next.pull(100));
+    assert!(!next.pull(200));
+    r.run();
+    assert!(r.sig.next_run().pull(200));
+}
+
+#[test]
 fn hotplug_rescans_at_once_and_probes_again() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();

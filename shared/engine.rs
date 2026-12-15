@@ -139,8 +139,8 @@ pub(crate) enum Request<'a> {
     },
 }
 
-/// Where the engine reports displays and CEC traffic. Kernel RM backend: `RmPort`, a borrow of
-/// the module's `DisplayRegistry` (kmod/rm_backend.rs). Helper: `CtlDevice` (uapi v2,
+/// Where the engine reports displays and CEC traffic. Kernel GPU access: `KernelPort`, a borrow
+/// of the module's `DisplayRegistry` (kmod/kernel_gpu.rs). Helper: `CtlDevice` (uapi v2,
 /// helper/src/ctl_dev.rs). Tests: FakePort.
 pub(crate) trait CecPort {
     /// The adapter's tunnelling state while the engine works on it: a lock guard (kernel) or a

@@ -78,6 +78,8 @@ pub(crate) const MAX_ADAPTERS: usize = 32;
 /// uapi v2 `nvdpcec_scan_done.rescan_ms` for [`DisplayRegistry::scan_done`]'s answer `by` at
 /// `now`: 0 for no request, else the time left, at least 1 ms. Only relative times cross the
 /// uapi, since the module's and the helper's clocks differ (design §4.4.1 "Time base").
+// Step 5 (userspace GPU access) uses it and removes this `allow`.
+#[allow(dead_code)]
 pub(crate) fn rescan_ms(now: u64, by: Option<u64>) -> u32 {
     by.map_or(0, |t| u32::try_from(t.saturating_sub(now)).unwrap_or(u32::MAX).max(1))
 }
@@ -192,7 +194,8 @@ impl<R: Registrar> DisplayRegistry<R> {
         }
     }
 
-    /// The registrar.
+    /// The registrar (tests).
+    #[cfg(test)]
     pub(crate) fn registrar(&mut self) -> &mut R {
         &mut self.reg
     }
@@ -450,6 +453,8 @@ impl<R: Registrar> DisplayRegistry<R> {
     /// Helper backend: the helper closed the device. Every display becomes an orphan until a
     /// restarted helper reports it again ([`Self::reattach`]) or the grace period ends
     /// ([`Self::remove_orphans`]).
+    // Step 5 (userspace GPU access) uses it and removes this `allow`.
+    #[allow(dead_code)]
     pub(crate) fn orphan_all(&mut self) {
         for s in self.slots.iter_mut().flatten() {
             s.orphaned = true;
@@ -462,6 +467,8 @@ impl<R: Registrar> DisplayRegistry<R> {
     /// [`Self::display_seen`]. Returns the id of the orphaned adapter it takes back, unchanged,
     /// for which the caller replays what the framework last asked (`ctl::replay`); None if the
     /// display was no orphan or has no adapter.
+    // Step 5 (userspace GPU access) uses it and removes this `allow`.
+    #[allow(dead_code)]
     pub(crate) fn reattach(&mut self, pci: PciAddr, display_id: u32) -> Option<AdapterId> {
         let s = self.slots.iter_mut().flatten().find(|s| s.orphaned && s.is(pci, display_id))?;
         s.orphaned = false;
@@ -470,6 +477,8 @@ impl<R: Registrar> DisplayRegistry<R> {
 
     /// Helper backend: the grace period ended. Forgets the displays still orphaned and
     /// unregisters their adapters, without `idle` (no helper to do it).
+    // Step 5 (userspace GPU access) uses it and removes this `allow`.
+    #[allow(dead_code)]
     pub(crate) fn remove_orphans(&mut self) {
         let Self { reg, slots, .. } = self;
         for entry in slots.iter_mut() {

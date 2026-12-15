@@ -8,8 +8,8 @@
  * (AGENTS.md rule 8).
  *
  * The Rust crate root's module! owns module_init/module_exit, the license and
- * the description; this file adds the "backend" parameter and the softdep to
- * the same module.
+ * the description; this file adds the "gpu_access" parameter and the softdep
+ * to the same module.
  */
 
 #include <linux/auxiliary_bus.h>
@@ -47,20 +47,20 @@ static_assert(NVDPCEC_PHYS_ADDR_INVALID == CEC_PHYS_ADDR_INVALID);
 
 /* -------------------------------------------------------------- module */
 
-static char *backend = "rm";
-module_param(backend, charp, 0444);
-MODULE_PARM_DESC(backend,
-		 "rm = in-kernel NVIDIA RM (default), helper = /dev/nvidia-dp-cec for nvidia-dp-cec-helper; set by the installer, no fallback");
+static char *gpu_access = "kernel";
+module_param(gpu_access, charp, 0444);
+MODULE_PARM_DESC(gpu_access,
+		 "kernel = the module calls NVIDIA's in-kernel RM itself (default), userspace = /dev/nvidia-dp-cec for nvidia-dp-cec-helper; set by the installer, no fallback");
 
 /*
- * nvidia.ko first, so the in-kernel RM backend finds nvidia_get_rm_ops(), and
+ * nvidia.ko first, so kernel GPU access finds nvidia_get_rm_ops(), and
  * nvidia-drm, which attaches the GPUs and provides the DRM connectors
  */
 MODULE_SOFTDEP("pre: nvidia nvidia-drm");
 
-const char *nvdpcec_shim_param_backend(void)
+const char *nvdpcec_shim_param_gpu_access(void)
 {
-	return backend;
+	return gpu_access;
 }
 
 bool nvdpcec_shim_kcfi(void)

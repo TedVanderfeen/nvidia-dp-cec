@@ -235,7 +235,6 @@ fn probe_branch_with_hdmi_port() {
     assert_eq!(p.ds_port0, 0x0b);
     assert_eq!(&p.ident, b"\x00\x1c\xf87218\0\0\x10\x01\x02");
     assert_eq!(p.cec_cap, 0x03);
-    assert_eq!(p.uapi_caps(), NVDPCEC_CAP_SNOOPING);
     assert!(f.writes.is_empty());
 }
 
@@ -248,7 +247,7 @@ fn probe_sink_reads_sink_oui() {
     assert!(!p.is_branch && !p.hdmi_branch());
     assert_eq!(p.ds_port0, 0);
     assert_eq!(p.ident[..3], [0xaa, 0xbb, 0xcc]);
-    assert_eq!(p.uapi_caps(), NVDPCEC_CAP_SNOOPING | NVDPCEC_CAP_MULTIPLE_LA);
+    assert_eq!(p.cec_cap, 0x07);
     assert_eq!(f.calls, 3);
 }
 
@@ -259,7 +258,6 @@ fn probe_without_tunneling_reads_only_the_capability() {
     f.set(DP_CEC_TUNNELING_CAPABILITY, 0);
     let p = probe(&mut f, false).unwrap();
     assert!(!p.cec_capable());
-    assert_eq!(p.uapi_caps(), 0);
     assert_eq!(f.reads, [(DP_CEC_TUNNELING_CAPABILITY, 1)]);
 }
 

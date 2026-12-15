@@ -37,7 +37,7 @@
 
 use super::aux::{self, AuxBackend, AuxError};
 use super::dpcd::*;
-use super::uapi::{NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_TX_ERROR, NVDPCEC_TX_NACK, NVDPCEC_TX_OK};
+use super::uapi::{NVDPCEC_TX_ERROR, NVDPCEC_TX_NACK, NVDPCEC_TX_OK};
 
 /// CEC broadcast logical address; its mask bit is always set (F11).
 pub(crate) const CEC_LOG_ADDR_BROADCAST: u32 = 15;
@@ -381,12 +381,6 @@ impl Probe {
     /// A branch device whose first downstream port is HDMI (a DP→HDMI adapter).
     pub(crate) fn hdmi_branch(&self) -> bool {
         self.is_branch && self.ds_port0 & DP_DS_PORT_TYPE_MASK == DP_DS_PORT_TYPE_HDMI
-    }
-
-    /// `nvdpcec_adapter_add.caps` (`NVDPCEC_CAP_*`), as `src/service.c` derives them.
-    pub(crate) fn uapi_caps(&self) -> u32 {
-        (if self.cec_cap & DP_CEC_SNOOPING_CAPABLE != 0 { NVDPCEC_CAP_SNOOPING } else { 0 })
-            | (if self.cec_cap & DP_CEC_MULTIPLE_LA_CAPABLE != 0 { NVDPCEC_CAP_MULTIPLE_LA } else { 0 })
     }
 }
 

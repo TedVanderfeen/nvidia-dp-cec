@@ -32,18 +32,15 @@
 //! Interfaces of the one implementation (design §4):
 //! - [`host`]: the platform services `Clock` and `Host`, and the PCI and physical address types.
 //! - [`rm`]: the RM call paths `RmCall` and `RmClient`, and the RM ABI both use ([`rm::abi`]).
-//! - [`engine`]: what the scan reports (`DisplayFacts`) and where (`CecPort`), `AdapterId`,
-//!   `AdapterIo`, `Request`.
+//! - [`engine`]: the one implementation of the pump run, scan and adapter requests (`Engine`,
+//!   `adapter_request`, `adapter_release`, `Signals`), what the scan reports (`DisplayFacts`)
+//!   and where (`CecPort`), `AdapterId`, `AdapterIo`, `Request`.
 
 pub(crate) mod attach;
 pub(crate) mod aux;
 pub(crate) mod dpcd;
 pub(crate) mod edid;
-// Temporary (design §9 step 2): the module's shells adopt these interfaces in steps 3a-4b;
-// step 4b removes the `allow`s here and on `rm::{RmCall, RmClient, EventTarget}`.
-#[allow(dead_code)]
 pub(crate) mod engine;
-#[allow(dead_code)]
 pub(crate) mod host;
 pub(crate) mod pump;
 pub(crate) mod rm;

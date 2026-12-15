@@ -31,8 +31,6 @@ mod test_attach;
 #[cfg(test)]
 mod test_aux;
 #[cfg(test)]
-mod test_backend;
-#[cfg(test)]
 mod test_ctl;
 #[cfg(test)]
 mod test_discover;
@@ -40,6 +38,8 @@ mod test_discover;
 mod test_edid;
 #[cfg(test)]
 mod test_engine;
+#[cfg(test)]
+mod test_gpu_access;
 #[cfg(test)]
 mod test_pump;
 #[cfg(test)]

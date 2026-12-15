@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
-//! The `backend` parameter and the `nvidia_branches` modinfo string (tracker D21).
+//! The `gpu_access` parameter and the `nvidia_branches` modinfo string (tracker D21).
 
-use crate::logic::backend::*;
+use crate::logic::gpu_access::*;
 
 #[test]
 fn parameter_values() {
-    assert_eq!(Param::parse(b"rm"), Some(Param::Rm));
-    assert_eq!(Param::parse(b"helper"), Some(Param::Helper));
-    // The removed integer values and "auto" are errors, as is anything inexact.
-    for bad in [&b"0"[..], b"1", b"2", b"auto", b"", b"RM", b"rm\n", b" rm", b"helpers"] {
-        assert_eq!(Param::parse(bad), None, "{:?}", core::str::from_utf8(bad));
+    assert_eq!(GpuAccess::parse(b"kernel"), Some(GpuAccess::Kernel));
+    assert_eq!(GpuAccess::parse(b"userspace"), Some(GpuAccess::Userspace));
+    // The old `backend` values (no alias), the removed integer values and "auto" are errors, as
+    // is anything inexact.
+    for bad in [
+        &b"rm"[..], b"helper", b"0", b"1", b"2", b"auto", b"", b"KERNEL", b"kernel\n", b" kernel",
+        b"user", b"userspaces",
+    ] {
+        assert_eq!(GpuAccess::parse(bad), None, "{:?}", core::str::from_utf8(bad));
     }
 }
 
