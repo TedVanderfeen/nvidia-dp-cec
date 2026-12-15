@@ -4,7 +4,26 @@
 
 use crate::fake::*;
 use crate::shared::aux::*;
-use crate::shared::rm::abi::{NV_ERR_TIMEOUT, NV_ERR_TIMEOUT_RETRY};
+use crate::shared::rm::abi::{
+    NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT,
+    NV_ERR_TIMEOUT, NV_ERR_TIMEOUT_RETRY, NV_OK,
+};
+
+/// A reply TIMEOUT: the sink did not answer within the AUX timeout.
+const TIMEOUT: Step = Step { status: NV_OK, reply_type: NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, done: Some(0), retry_ms: 0 };
+
+const fn reply(reply_type: u32) -> AuxFault {
+    AuxFault { status: NV_OK, reply_type }
+}
+
+const fn rm_status(status: u32) -> AuxFault {
+    AuxFault { status, reply_type: 0 }
+}
+
+/// The diagnostics of a transfer that failed with the same fault throughout.
+const fn diag(fault: AuxFault, attempts: u32, rm_retries: u32, slept_us: u32) -> AuxDiag {
+    AuxDiag { first: fault, last: fault, attempts, rm_retries, slept_us }
+}
 
 #[test]
 fn long_reads_are_split_in_order() {
@@ -51,8 +70,25 @@ fn nack_fails_immediately() {
     let mut f = Fake::patterned();
     f.script(&[NACK]);
     let mut buf = [0u8; 1];
-    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::Io));
+    let nack = reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK);
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::Io(diag(nack, 1, 0, 0))));
     assert_eq!(f.calls, 1);
+}
+
+#[test]
+fn nack_after_defers_is_final_and_reports_both() {
+    let mut f = Fake::patterned();
+    f.script(&[DEFER, DEFER, NACK]);
+    let mut buf = [0u8; 1];
+    let want = AuxDiag {
+        first: reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER),
+        last: reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK),
+        attempts: 3,
+        rm_retries: 0,
+        slept_us: 2 * RETRY_SLEEP_US,
+    };
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::Io(want)));
+    assert_eq!(f.calls, 3);
 }
 
 #[test]
@@ -60,7 +96,19 @@ fn endless_defer_gives_up() {
     let mut f = Fake::patterned();
     f.script(&[DEFER; 64]);
     let mut buf = [0u8; 1];
-    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::TimedOut));
+    let defer = reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER);
+    let want = diag(defer, MAX_RETRIES + 1, 0, MAX_RETRIES * RETRY_SLEEP_US);
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::TimedOut(want)));
+    assert_eq!(f.calls, MAX_RETRIES + 1);
+}
+
+#[test]
+fn rm_timeout_statuses_use_the_defer_budget() {
+    let mut f = Fake::patterned();
+    f.script(&[rm(NV_ERR_TIMEOUT, 0); 64]);
+    let mut buf = [0u8; 1];
+    let want = diag(rm_status(NV_ERR_TIMEOUT), MAX_RETRIES + 1, 0, MAX_RETRIES * RETRY_SLEEP_US);
+    assert_eq!(read(&mut f, 0x3004, &mut buf), Err(AuxError::TimedOut(want)));
     assert_eq!(f.calls, MAX_RETRIES + 1);
 }
 
@@ -109,7 +157,8 @@ fn rm_retry_hint_is_honoured_a_few_times() {
     let mut f = Fake::patterned();
     f.script(&[rm(0x1f, 1); 4]);
     let mut buf = [0u8; 1];
-    assert_eq!(read(&mut f, 0x3004, &mut buf), Err(AuxError::Io));
+    let want = diag(rm_status(0x1f), MAX_RM_RETRIES + 1, MAX_RM_RETRIES, 1000 * MAX_RM_RETRIES);
+    assert_eq!(read(&mut f, 0x3004, &mut buf), Err(AuxError::Io(want)));
     assert_eq!(f.calls, MAX_RM_RETRIES + 1);
 }
 
@@ -119,7 +168,7 @@ fn other_rm_errors_fail_immediately() {
     let mut f = Fake::patterned();
     f.script(&[rm(0x1b, 0)]);
     let mut buf = [0u8; 1];
-    assert_eq!(read(&mut f, 0x3004, &mut buf), Err(AuxError::Io));
+    assert_eq!(read(&mut f, 0x3004, &mut buf), Err(AuxError::Io(diag(rm_status(0x1b), 1, 0, 0))));
     assert_eq!(f.calls, 1);
 }
 
@@ -160,7 +209,41 @@ fn writes_outside_the_tunneling_block_are_refused() {
 
 #[test]
 fn errors_map_to_the_c_errnos() {
-    assert_eq!(AuxError::Io.to_errno(), -5);
-    assert_eq!(AuxError::TimedOut.to_errno(), -110);
+    assert_eq!(AuxError::Io(AuxDiag::default()).to_errno(), -5);
+    assert_eq!(AuxError::TimedOut(AuxDiag::default()).to_errno(), -110);
     assert_eq!(AuxError::Inval.to_errno(), -22);
+}
+
+fn failure_text(steps: &[Step]) -> String {
+    let mut f = Fake::patterned();
+    f.script(steps);
+    read(&mut f, 0x3004, &mut [0u8; 1]).unwrap_err().to_string()
+}
+
+#[test]
+fn diagnostics_name_the_rm_status() {
+    // NV_ERR_INSUFFICIENT_PERMISSIONS
+    assert_eq!(failure_text(&[rm(0x1b, 0)]), "EIO: RM status 0x1b; 1 attempt, 0 RM retry hints, 0.0 ms slept");
+}
+
+#[test]
+fn diagnostics_name_a_reply_timeout() {
+    assert_eq!(failure_text(&[TIMEOUT; 17]), "ETIMEDOUT: reply TIMEOUT; 17 attempts, 0 RM retry hints, 8.0 ms slept");
+}
+
+#[test]
+fn diagnostics_count_rm_hints_and_their_sleep() {
+    assert_eq!(
+        failure_text(&[rm(NV_ERR_TIMEOUT_RETRY, 20), NACK]),
+        "EIO: first RM status 0x66, last reply NACK; 2 attempts, 1 RM retry hint, 20.0 ms slept"
+    );
+    assert_eq!(
+        failure_text(&[rm(0x1f, 70), rm(0x1f, 70), rm(0x1f, 70), rm(0x1f, 70)]),
+        "EIO: RM status 0x1f; 4 attempts, 3 RM retry hints, 150.0 ms slept"
+    );
+}
+
+#[test]
+fn invalid_transfers_have_no_diagnostics() {
+    assert_eq!(AuxError::Inval.to_string(), "EINVAL");
 }

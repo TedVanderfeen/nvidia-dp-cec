@@ -10,6 +10,13 @@ use crate::shared::uapi::*;
 
 const CTL: u32 = DP_CEC_TUNNELING_CONTROL;
 const FLAGS: u32 = DP_CEC_TUNNELING_IRQ_FLAGS;
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
+/// The errno of a failed call: the failure kind, without the diagnostics.
+fn errno<T: core::fmt::Debug>(r: Result<T, AuxError>) -> i32 {
+    r.unwrap_err().to_errno()
+}
 
 fn control(enabled: bool, snoop: bool, mask: u16) -> Control {
     Control { enabled, snoop, mask }
@@ -104,7 +111,7 @@ fn poll_rx_read_failure_leaves_flags_for_the_next_poll() {
     f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED);
     f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x0f);
     f.script(&[ACK_ALL, ACK_ALL, NACK]);
-    assert_eq!(poll(&mut f), Err(AuxError::Io));
+    assert_eq!(errno(poll(&mut f)), EIO);
     assert_eq!(f.at(FLAGS), DP_CEC_RX_MESSAGE_INFO_VALID);
     assert_eq!(poll(&mut f).unwrap().rx(), Some(&[0x0f][..]));
 }
@@ -198,7 +205,7 @@ fn apply_control_writes_mask_after_control() {
     // no mask write after a failed control write
     f.writes.clear();
     f.script(&[NACK]);
-    assert_eq!(apply_control(&mut f, &control(true, false, 0)), Err(AuxError::Io));
+    assert_eq!(errno(apply_control(&mut f, &control(true, false, 0))), EIO);
     assert!(f.writes.is_empty());
 }
 
@@ -211,7 +218,7 @@ fn idle_disables_and_keeps_broadcast() {
     // the mask is written even if the control write failed
     f.writes.clear();
     f.script(&[NACK]);
-    assert_eq!(idle(&mut f), Err(AuxError::Io));
+    assert_eq!(errno(idle(&mut f)), EIO);
     assert_eq!(f.writes, [(0x300e, vec![0x00, 0x80])]);
 }
 
@@ -278,11 +285,11 @@ fn probe_errors() {
     // CEC capability unreadable: fail
     let mut f = ch7218_like();
     f.script(&[NACK]);
-    assert_eq!(probe(&mut f, false), Err(AuxError::Io));
+    assert_eq!(errno(probe(&mut f, false)), EIO);
     // caps unreadable: fail
     let mut f = ch7218_like();
     f.script(&[ACK_ALL, NACK]);
-    assert_eq!(probe(&mut f, false), Err(AuxError::Io));
+    assert_eq!(errno(probe(&mut f, false)), EIO);
     // port and ident are best effort
     let mut f = ch7218_like();
     f.script(&[ACK_ALL, ACK_ALL, NACK, NACK]);
@@ -428,11 +435,11 @@ fn service_link_down_never_disables_block_reads() {
     let mut blk = BlockReads::default();
     for _ in 0..3 {
         f.script(&[NACK, NACK]);
-        assert_eq!(service(&mut f, &mut blk, &on(), true), Err(AuxError::Io));
+        assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), EIO);
     }
     // DEFER/timeouts exhausted: transient, not counted either
     f.script(&[DEFER; 17]);
-    assert_eq!(service(&mut f, &mut blk, &on(), true), Err(AuxError::TimedOut));
+    assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), ETIMEDOUT);
     // one real refusal is not enough
     f.script(&[NACK]);
     assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, None);
@@ -440,3 +447,4 @@ fn service_link_down_never_disables_block_reads() {
     service(&mut f, &mut blk, &on(), true).unwrap();
     assert_eq!(f.reads, [(CTL, 15)]);
 }
+

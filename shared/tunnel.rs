@@ -301,7 +301,7 @@ pub(crate) fn service<B: AuxBackend + ?Sized>(
         Ok(()) => {}
         // NACK or an RM error: the adapter may refuse the block, or the link
         // is down, and then the single-register reads fail too.
-        Err(AuxError::Io) => {
+        Err(AuxError::Io(_)) => {
             out.ev = poll(b)?;
             out.rearmed = ensure_state(b, c)?;
             block.fails += 1;

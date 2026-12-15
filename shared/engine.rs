@@ -277,15 +277,6 @@ impl fmt::Display for Hex<'_> {
     }
 }
 
-/// The errno name of an AUX error, as the kernel prints its `Error`.
-fn err_name(e: AuxError) -> &'static str {
-    match e {
-        AuxError::Io => "EIO",
-        AuxError::TimedOut => "ETIMEDOUT",
-        AuxError::Inval => "EINVAL",
-    }
-}
-
 /// Logs a debug message, formatting it only when debug messages are enabled.
 fn debug<H: Host>(host: &H, msg: fmt::Arguments<'_>) {
     if host.log_enabled(Level::Debug) {
@@ -617,8 +608,9 @@ fn service<R: RmClient, H: Host>(
                 out.rx = Some(ev);
             }
             Err(e) => {
+                // Once per run of errors, with what the first failed transfer saw.
                 if io.poll_errors == 0 {
-                    host.log(Level::Warn, format_args!("{}: poll failed ({})", who, err_name(e)));
+                    host.log(Level::Warn, format_args!("{}: poll failed ({})", who, e));
                 }
                 io.poll_errors = io.poll_errors.saturating_add(1);
             }

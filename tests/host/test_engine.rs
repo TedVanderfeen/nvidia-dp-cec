@@ -394,7 +394,10 @@ fn poll_failures_are_logged_once_and_the_recovery_counted() {
     r.run_at(10 + STATE_CHECK_MS);
     let warns = r.host.logs.borrow().iter().filter(|(l, m)| *l == Level::Warn && m.contains("poll failed")).count();
     assert_eq!(warns, 1);
-    assert!(r.host.logged(Level::Warn, "GPU 0000:01:00.0 display 0x100: poll failed (EIO)"));
+    assert!(r.host.logged(
+        Level::Warn,
+        "GPU 0000:01:00.0 display 0x100: poll failed (EIO: reply NACK; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
+    ));
     r.dpcd(TV, |f| f.script.clear());
     r.run_at(10 + 2 * STATE_CHECK_MS);
     assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 2 errors"));

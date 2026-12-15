@@ -31,8 +31,8 @@ pub(crate) struct Card {
 /// The `strerror()` text of an AUX error's errno (glibc).
 pub(crate) fn strerror(e: AuxError) -> &'static str {
     match e {
-        AuxError::Io => "Input/output error",
-        AuxError::TimedOut => "Connection timed out",
+        AuxError::Io(_) => "Input/output error",
+        AuxError::TimedOut(_) => "Connection timed out",
         AuxError::Inval => "Invalid argument",
     }
 }
