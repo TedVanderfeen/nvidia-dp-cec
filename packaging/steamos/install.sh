@@ -411,11 +411,20 @@ uninstall_all() {
 	finish "removed $NAME"
 }
 
+# cleanup STATUS: delete $WORK, keeping the build log of a failed run
+cleanup() {
+	local log=${TMPDIR:-/tmp}/nvidia-dp-cec-build.log
+	if [ "$1" != 0 ] && [ -s "$WORK/out/build.log" ] && cp "$WORK/out/build.log" "$log"; then
+		say "build log: $log"
+	fi
+	rm -rf "$WORK"
+}
+
 VERSION=$(source_version)
 resolve_desktop_user
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/nvidia-dp-cec-install.XXXXXX")
 STAGE=$WORK/stage
-trap 'rm -rf "$WORK"' EXIT
+trap 'cleanup $?' EXIT
 trap 'exit 130' INT TERM HUP
 if [ "$UNINSTALL" = 1 ]; then
 	uninstall_all

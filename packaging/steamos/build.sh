@@ -87,7 +87,7 @@ in_chroot() {
 	chroot "$M" /usr/bin/env -i HOME=/root PATH=/usr/bin LANG=C.UTF-8 \
 		KVER="$KVER" JOBS="$(nproc)" /bin/bash -euo pipefail -c "$1" >>"$LOG" 2>&1 || {
 		tail -n 30 "$LOG" >&2
-		die "build step failed (full log: $LOG): $1"
+		die "build step failed (log: $LOG): $1"
 	}
 }
 
