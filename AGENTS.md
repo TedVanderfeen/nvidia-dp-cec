@@ -180,6 +180,11 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
   versions. `docs/development.md` may use the past for design rationale
   ("we tried X; it failed because Y, so Z"), not as a changelog. History
   lives in the tracker and `docs/reports/`.
+- Name the concrete thing, never a broad label: not "the framework does the
+  protocol" but which component (`drivers/media/cec`, cecd, the adapter's
+  firmware, RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL`) does which job
+  (logical-address claiming, retransmission, ...). The same applies to
+  "the driver", "the stack", "the registers", "the state".
 - Reference sources:
   - NVIDIA open-gpu-kernel-modules: `src/common/sdk/nvidia/inc/`,
     `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags, and

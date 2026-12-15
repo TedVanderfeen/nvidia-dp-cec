@@ -3,13 +3,14 @@
 HDMI-CEC on Linux for NVIDIA GPUs, through DisplayPort→HDMI adapters that
 support CEC-Tunneling-over-AUX.
 
-Linux supports CEC over DisplayPort adapters in the kernel (`drm_dp_cec`), but
-only for display drivers that hand it their DP AUX channel: amdgpu, i915 and
-nouveau do, NVIDIA's driver does not. `nvidia-dp-cec.ko` fills that gap with a
-standard `/dev/cecN` for each adapter. No extra hardware is needed beyond the
-adapter.
+The Linux kernel supports CEC over these adapters (`drm_dp_cec.c`), but only
+for display drivers that give it a `struct drm_dp_aux`, the object that
+performs DisplayPort AUX transfers: amdgpu, i915 and nouveau do, NVIDIA's
+driver does not. `nvidia-dp-cec.ko` registers a standard `/dev/cecN` for each
+adapter instead. No extra hardware is needed beyond the adapter.
 
-Anything that speaks Linux CEC then works with the NVIDIA driver:
+Every program that uses the kernel CEC API (`/dev/cecN`) then works with the
+NVIDIA driver:
 
 - **SteamOS (primary target):** Steam's HDMI-CEC settings: wake the TV on
   resume, standby on suspend, the TV remote as input, TV/AVR volume. The one
@@ -27,19 +28,26 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
 |---|---|
 |Kernel|Linux 6.17 or newer with `CONFIG_RUST=y`, and kernel headers that include the Rust metadata (`rust/*.rmeta`). SteamOS's and CachyOS's kernels qualify|
 |NVIDIA driver|The open kernel modules on a supported branch (565, 570, 575, 580, 590, 595, 610, 615, 620, 621) on a kernel without kernel control-flow integrity (kCFI): the module alone (kernel GPU access). Anything else from 535 on (the closed driver, another branch, or a kCFI kernel): the module plus a small root helper (userspace GPU access). The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
-|Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Proven: Chrontel CH7218|
+|Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
 |Build|For the module, the exact rustc build that built your kernel, fetched automatically for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS). For the helper, stable Rust 1.82 or newer with cargo. On SteamOS the installer builds both in a container|
 
 ## How it works
 
-The adapter carries CEC over DisplayPort: the GPU reads and writes CEC
-messages through a block of adapter registers on the DP AUX channel. The
-module registers each adapter with the kernel CEC framework, with its DRM
-connector and the TV's physical address, and moves messages between the
-framework and those registers; the framework does the CEC protocol. The
-module reaches the registers in one of two ways, chosen once at install time:
-it calls the NVIDIA driver's Resource Manager itself (kernel GPU access), or
-a root helper does the register access for it (userspace GPU access).
+The adapter exposes CEC as registers in its DisplayPort configuration space
+(DPCD `0x3000`–`0x30FF`), which the GPU reads and writes over the DP AUX
+channel. The module registers each adapter with the kernel's CEC framework
+(`drivers/media/cec`), giving it the DRM connector and the TV's physical
+address from the EDID. It writes each outgoing CEC message into the adapter's
+transmit buffer and reads incoming ones from its receive buffer; the adapter
+handles the bit timing on the HDMI CEC line and the retransmissions. The
+framework handles everything above that: claiming a logical address,
+answering core messages such as `<Give Physical Address>`, and the `/dev/cecN`
+interface that programs use.
+
+The module reaches the adapter's registers in one of two ways, chosen once at
+install time: it calls the AUX control of the NVIDIA driver's Resource
+Manager (RM) API in the kernel itself (kernel GPU access), or a root helper
+makes the same RM call through `/dev/nvidiactl` for it (userspace GPU access).
 
 Details: [`docs/development.md`](docs/development.md#architecture).
 
