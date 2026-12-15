@@ -9,10 +9,6 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-// Temporary (design §9 step 2): until step 3a moves the RM display logic into shared/rm, parts
-// of `shared::rm` are used only by kmod/rm, whose W=1 build is their dead-code gate (§3.1).
-// Step 3a removes this `allow`.
-#[allow(dead_code)]
 #[path = "../../shared/mod.rs"]
 mod shared;
 
@@ -30,7 +26,6 @@ mod fake_port;
 #[cfg(test)]
 mod fake_registrar;
 #[cfg(test)]
-#[allow(dead_code)]
 mod fake_rm;
 #[cfg(test)]
 mod test_attach;
@@ -48,6 +43,8 @@ mod test_edid;
 mod test_pump;
 #[cfg(test)]
 mod test_registry;
+#[cfg(test)]
+mod test_rm_gpu;
 #[cfg(test)]
 mod test_scan;
 #[cfg(test)]

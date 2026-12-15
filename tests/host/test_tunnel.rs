@@ -229,7 +229,7 @@ fn ch7218_like() -> Fake {
 #[test]
 fn probe_branch_with_hdmi_port() {
     let mut f = ch7218_like();
-    let p = probe(&mut f).unwrap();
+    let p = probe(&mut f, false).unwrap();
     assert_eq!(p.caps[..], f.mem[..DP_RECEIVER_CAP_SIZE]);
     assert!(p.is_branch && p.hdmi_branch() && p.cec_capable());
     assert_eq!(p.ds_port0, 0x0b);
@@ -244,7 +244,7 @@ fn probe_sink_reads_sink_oui() {
     let mut f = ch7218_like();
     f.set(DP_DOWNSTREAMPORT_PRESENT, 0);
     f.set(DP_CEC_TUNNELING_CAPABILITY, 0x07);
-    let p = probe(&mut f).unwrap();
+    let p = probe(&mut f, false).unwrap();
     assert!(!p.is_branch && !p.hdmi_branch());
     assert_eq!(p.ds_port0, 0);
     assert_eq!(p.ident[..3], [0xaa, 0xbb, 0xcc]);
@@ -257,10 +257,22 @@ fn probe_without_tunneling_reads_only_the_capability() {
     // review E2b: one read per non-CEC display
     let mut f = ch7218_like();
     f.set(DP_CEC_TUNNELING_CAPABILITY, 0);
-    let p = probe(&mut f).unwrap();
+    let p = probe(&mut f, false).unwrap();
     assert!(!p.cec_capable());
     assert_eq!(p.uapi_caps(), 0);
     assert_eq!(f.reads, [(DP_CEC_TUNNELING_CAPABILITY, 1)]);
+}
+
+#[test]
+fn probe_full_reads_caps_and_ident_without_tunneling() {
+    // the helper's `probe` command shows every display
+    let mut f = ch7218_like();
+    f.set(DP_CEC_TUNNELING_CAPABILITY, 0);
+    let p = probe(&mut f, true).unwrap();
+    assert!(!p.cec_capable() && p.hdmi_branch());
+    assert_eq!(p.caps[..], f.mem[..DP_RECEIVER_CAP_SIZE]);
+    assert_eq!(&p.ident, b"\x00\x1c\xf87218\0\0\x10\x01\x02");
+    assert!(f.writes.is_empty());
 }
 
 #[test]
@@ -268,15 +280,15 @@ fn probe_errors() {
     // CEC capability unreadable: fail
     let mut f = ch7218_like();
     f.script(&[NACK]);
-    assert_eq!(probe(&mut f), Err(AuxError::Io));
+    assert_eq!(probe(&mut f, false), Err(AuxError::Io));
     // caps unreadable: fail
     let mut f = ch7218_like();
     f.script(&[ACK_ALL, NACK]);
-    assert_eq!(probe(&mut f), Err(AuxError::Io));
+    assert_eq!(probe(&mut f, false), Err(AuxError::Io));
     // port and ident are best effort
     let mut f = ch7218_like();
     f.script(&[ACK_ALL, ACK_ALL, NACK, NACK]);
-    let p = probe(&mut f).unwrap();
+    let p = probe(&mut f, false).unwrap();
     assert_eq!((p.ds_port0, p.ident), (0, [0; DP_DEVICE_ID_LEN]));
     assert!(p.cec_capable());
 }

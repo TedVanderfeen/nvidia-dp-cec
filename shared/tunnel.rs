@@ -390,12 +390,14 @@ impl Probe {
     }
 }
 
-/// Read-only DPCD probe of one display: CEC tunneling capability first, and
-/// only for a display that has it, receiver caps, branch and downstream port 0
-/// and device identification (review E2b: one read per non-CEC display). Fails
-/// if the CEC capability or the caps can't be read; the port and ident reads
-/// are best effort.
-pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Probe, AuxError> {
+/// Read-only DPCD probe of one display: CEC tunneling capability first, then
+/// receiver caps, branch and downstream port 0 and device identification.
+/// `full = false` (the scan, review E2b) stops after the capability for a
+/// display without CEC tunneling, so a non-CEC display costs one read;
+/// `full = true` (the helper's `probe` command) reads everything for every
+/// display. Fails if the CEC capability or the caps can't be read; the port
+/// and ident reads are best effort.
+pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B, full: bool) -> Result<Probe, AuxError> {
     let mut p = Probe {
         caps: [0; DP_RECEIVER_CAP_SIZE],
         is_branch: false,
@@ -406,7 +408,7 @@ pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Probe, AuxError
     let mut cap = [0u8];
     aux::read(b, DP_CEC_TUNNELING_CAPABILITY, &mut cap)?;
     p.cec_cap = cap[0];
-    if !p.cec_capable() {
+    if !full && !p.cec_capable() {
         return Ok(p);
     }
     aux::read(b, DP_DPCD_REV, &mut p.caps)?;

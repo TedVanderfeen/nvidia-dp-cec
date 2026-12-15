@@ -6,7 +6,7 @@
 //! # Discovery
 //!
 //! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`] the pump work scans.
-//! First it sets up the GPUs RM newly attached ([`Rm::attach`], [`crate::shared::attach`]): at
+//! First it sets up the GPUs RM newly attached ([`Session::attach`], [`crate::shared::attach`]): at
 //! boot the module can load before nvidia-drm has opened the GPU, and then it waits, logging
 //! once that it waits and once when a GPU appears. Then the connected DP displays of every GPU
 //! are listed and probed ([`tunnel::probe`]), each only when [`crate::shared::scan`] says so:
@@ -24,7 +24,8 @@
 //!
 //! # Event flow
 //!
-//! RM's DP IRQ and hotplug callbacks ([`EventSink`]) record the event in atomics and pull the
+//! RM's DP IRQ and hotplug callbacks ([`RmBackend::on_dp_irq`], [`RmBackend::on_hotplug`])
+//! record the event in atomics and pull the
 //! pump work forward: at once for hotplug, [`pump::IRQ_COALESCE_MS`] later for a DP IRQ, so that
 //! its duplicate (F16) lands in the same run. The pump work ([`RmBackend::pump`]) runs
 //! [`Pump::begin`], then scans, polls the enabled adapters [`Pump::polls`] picks (an IRQ polls
@@ -44,30 +45,35 @@
 //! - [`Cec`] methods (which take the framework's adapter lock) and dropping a [`Cec`] are called
 //!   with at most `State` held, never `io`;
 //! - the CEC callbacks never take `State`;
-//! - [`EventSink`] runs in RM's event dispatch with RM's GPU lock held, possibly on a thread
+//! - the RM event callbacks ([`RmBackend::on_dp_irq`], [`RmBackend::on_hotplug`]) run in RM's
+//!   event dispatch with RM's GPU lock held, possibly on a thread
 //!   inside one of our own RM calls: it takes no lock at all, only atomics,
 //!   `mod_delayed_work()` and a dynamic-debug message.
 //!
 //! # Teardown
 //!
 //! [`RmBackend::stop`]: stop and cancel the pump work, unregister every adapter and idle it,
-//! drop the [`Rm`] (frees the RM client, after which no callback runs), cancel once more.
+//! drop the [`Session`] (frees the RM client, after which no callback runs), cancel once more.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::fmt;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::ffi::c_int;
 use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{Arc, Mutex};
-use kernel::time::{Instant, Monotonic};
+use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
 use crate::logic::discover::{self, name_str, Action, Connector, Lookup, Registration, Slot};
-use crate::rm::{EdidBuf, EventSink, Gpu, OpenError, Rm};
-use crate::shared::attach::{Note, MAX_GPUS};
-use crate::shared::host::PhysAddr;
+use crate::rm::{KernelRm, OpenError};
+use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::shared::host::{Clock, Host, Level, PhysAddr};
+use crate::shared::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
+use crate::shared::rm::gpu::Gpu;
+use crate::shared::rm::session::Session;
 use crate::shared::pump::{
     self, Activity, AdapterClock, AdapterIrq, IrqLog, NextRun, Pump, Verdict,
 };
@@ -95,7 +101,7 @@ pub(crate) struct RmBackend {
     /// [`RmBackend::stop`] after `stopping` is set, the work cancelled and every adapter
     /// unregistered. Read by the pump work (after checking both flags) and by the CEC callbacks
     /// of registered adapters.
-    rm: UnsafeCell<Option<Rm>>,
+    session: UnsafeCell<Option<KBox<Session<KernelRm>>>>,
     wq: Queue,
     t0: Instant<Monotonic>,
     /// When the pump work is scheduled to run ([`RmBackend::run_by`]).
@@ -107,10 +113,10 @@ pub(crate) struct RmBackend {
     stopping: AtomicBool,
 }
 
-// SAFETY: `rm` is only written when no other thread can access it (see the field); every other
-// field is `Sync`.
+// SAFETY: `session` is only written when no other thread can access it (see the field); every
+// other field is `Sync`.
 unsafe impl Sync for RmBackend {}
-// SAFETY: as above; `Rm` is `Send`.
+// SAFETY: as above; `Session<KernelRm>` is `Send`.
 unsafe impl Send for RmBackend {}
 
 impl_has_delayed_work! {
@@ -125,26 +131,53 @@ impl WorkItem for RmBackend {
     }
 }
 
-impl EventSink for RmBackend {
-    fn dp_irq(&self, gpu: usize, display_id: u32) {
-        shim::debug_dp_irq(gpu, display_id);
-        self.run_by(self.irqs.record(gpu, display_id, self.now_ms()));
+/// The kernel's [`Clock`]: milliseconds since the backend started, `fsleep`.
+impl Clock for RmBackend {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(0)
     }
 
-    fn hotplug(&self, _gpu: usize) {
-        self.hotplug.store(true, Ordering::SeqCst);
-        self.kick();
+    fn sleep_us(&self, us: u32) {
+        fsleep(Delta::from_micros(i64::from(us)));
+    }
+}
+
+/// The kernel's [`Host`]: `pr_*!` (debug messages through dynamic debug, never formatted for
+/// the shared code's `log_enabled` check).
+impl Host for RmBackend {
+    fn log(&self, level: Level, msg: fmt::Arguments<'_>) {
+        match level {
+            Level::Err => pr_err!("{}\n", msg),
+            Level::Warn => pr_warn!("{}\n", msg),
+            Level::Info => pr_info!("{}\n", msg),
+            Level::Debug => pr_debug!("{}\n", msg),
+        }
+    }
+
+    fn log_enabled(&self, level: Level) -> bool {
+        level != Level::Debug
     }
 }
 
 /// Pump state and adapters; owned by the pump work.
 struct State {
     pump: Pump,
+    /// GPUs tried so far ([`Session::attach`]); the state lock serialises the attaches.
+    watch: GpuWatch,
     entries: KVec<Entry>,
-    /// What the scan knows per GPU index ([`crate::shared::scan`]); one per [`Rm::gpus`].
+    /// What the scan knows per GPU index ([`crate::shared::scan`]); one per [`Session::gpus`].
     gpus: KVec<GpuDisplays>,
-    /// The scan's EDID buffer.
-    edid: EdidBuf,
+    /// The scan's `GET_EDID_V2` buffer (about 2 KiB, off the stack).
+    edid: KBox<Nv0073CtrlSpecificGetEdidV2Params>,
+}
+
+/// A zeroed `GET_EDID_V2` buffer, built in place.
+fn edid_buf() -> Result<KBox<Nv0073CtrlSpecificGetEdidV2Params>> {
+    let mut b = KBox::<Nv0073CtrlSpecificGetEdidV2Params>::new_uninit(GFP_KERNEL)?;
+    // SAFETY: `b` owns room for one value; zeroing it in place keeps 2 KiB off the stack.
+    unsafe { core::ptr::write_bytes(b.as_mut_ptr(), 0, 1) };
+    // SAFETY: all-zero bytes are a valid value of an `RmParams` struct (integers only).
+    Ok(unsafe { b.assume_init() })
 }
 
 /// A CEC-capable display, registered or waiting to be.
@@ -219,11 +252,26 @@ struct Serviced {
 }
 
 impl RmBackend {
+    /// RM's `NV2080_NOTIFIERS_DP_IRQ` callback (`crate::rm`, atomic context: atomics and
+    /// `mod_delayed_work()` only). `gpu` indexes [`Session::gpus`]; `display_id` is the RM
+    /// display id from the event data, or 0 if RM sent none: a hint ([`IrqLog`]).
+    pub(crate) fn on_dp_irq(&self, gpu: usize, display_id: u32) {
+        shim::debug_dp_irq(gpu, display_id);
+        self.run_by(self.irqs.record(gpu, display_id, self.now_ms()));
+    }
+
+    /// RM's `NV2080_NOTIFIERS_HOTPLUG` callback (atomic context, as [`RmBackend::on_dp_irq`]):
+    /// rescan at once.
+    pub(crate) fn on_hotplug(&self, _gpu: usize) {
+        self.hotplug.store(true, Ordering::SeqCst);
+        self.kick();
+    }
+
     /// Opens RM and starts the pump, whose first run sets up the GPUs. The caller explains an
     /// error (see [`OpenError`]).
     pub(crate) fn start() -> Result<Arc<Self>, OpenError> {
         let wq = Queue::new().map_err(OpenError::Rm)?;
-        let edid = EdidBuf::new().map_err(OpenError::Rm)?;
+        let edid = edid_buf().map_err(OpenError::Rm)?;
         let gpus = KVec::with_capacity(MAX_GPUS, GFP_KERNEL).map_err(|e| OpenError::Rm(e.into()))?;
         let this = Arc::pin_init(
             pin_init!(RmBackend {
@@ -231,11 +279,12 @@ impl RmBackend {
                 // Events armed until a GPU without DP IRQ events shows up (`attach_gpus`).
                 state <- new_mutex!(State {
                     pump: Pump::new(true),
+                    watch: GpuWatch::new(),
                     entries: KVec::new(),
                     gpus,
                     edid,
                 }),
-                rm: UnsafeCell::new(None),
+                session: UnsafeCell::new(None),
                 wq,
                 t0: Instant::now(),
                 next_run: NextRun::new(),
@@ -248,25 +297,24 @@ impl RmBackend {
         )
         .map_err(OpenError::Rm)?;
 
-        let sink: Arc<dyn EventSink> = this.clone();
-        let rm = match Rm::open(sink) {
-            Ok(rm) => rm,
-            Err(e) => {
-                // Callbacks during the failed open may have queued the work (which returns early
-                // while not ready); RM is gone now, so nothing queues it again.
-                this.stopping.store(true, Ordering::SeqCst);
-                this.wq.cancel(&this.work);
-                return Err(e);
-            }
-        };
-
+        // Allocated before the RM client, so that no failure leaves a client without a session
+        // to free it.
+        let mut slot = KBox::<Session<KernelRm>>::new_uninit(GFP_KERNEL)
+            .map_err(|e| OpenError::Rm(e.into()))?;
+        // No event callback can arrive before the session exists: GPUs (and so event objects)
+        // are set up only by the pump work, which waits for `ready`.
+        let rm = KernelRm::open(NonNull::from(&*this))?;
+        // SAFETY: `slot` is a fresh allocation for one `Session<KernelRm>`.
+        unsafe { Session::init_at(slot.as_mut_ptr(), rm) };
+        // SAFETY: `init_at` initialised it.
+        let session = unsafe { slot.assume_init() };
         pr_info!(
             "using the in-kernel RM backend (NVIDIA driver {})\n",
-            rm.driver_version()
+            session.rm().driver_version()
         );
-        // SAFETY: not ready yet: the pump work returns before reading `rm`, and no adapter (so no
-        // CEC callback) exists.
-        unsafe { *this.rm.get() = Some(rm) };
+        // SAFETY: not ready yet: the pump work returns before reading `session`, and no adapter
+        // (so no CEC callback) exists.
+        unsafe { *this.session.get() = Some(session) };
         this.ready.store(true, Ordering::Release);
         this.kick();
         Ok(this)
@@ -277,31 +325,28 @@ impl RmBackend {
         self.stopping.store(true, Ordering::SeqCst);
         self.wq.cancel(&self.work);
         let entries = core::mem::replace(&mut self.state.lock().entries, KVec::new());
-        if let Some(rm) = self.rm() {
+        if let Some(s) = self.session() {
             for e in entries {
                 if let Some(reg) = e.reg {
-                    Self::unregister(rm, reg, true);
+                    self.unregister(s, reg, true);
                 }
             }
         }
         self.ready.store(false, Ordering::SeqCst);
         // SAFETY: `stopping` is set and the work cancelled (a run queued since returns early), and
-        // no adapter is registered, so nothing else reads `rm`.
-        let rm = unsafe { (*self.rm.get()).take() };
+        // no adapter is registered, so nothing else reads `session`.
+        let session = unsafe { (*self.session.get()).take() };
         // Frees the RM client: no event callback runs after this.
-        drop(rm);
+        drop(session);
         self.wq.cancel(&self.work);
     }
 
-    /// The RM session, while ready (see the `rm` field).
-    fn rm(&self) -> Option<&Rm> {
+    /// The RM session, while ready (see the `session` field).
+    fn session(&self) -> Option<&Session<KernelRm>> {
         // SAFETY: callers are the pump work after its flag checks, CEC callbacks of registered
-        // adapters and `stop` before it takes `rm`; no write happens concurrently (see the field).
-        unsafe { (*self.rm.get()).as_ref() }
-    }
-
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(0)
+        // adapters and `stop` before it takes `session`; no write happens concurrently (see the
+        // field).
+        unsafe { (*self.session.get()).as_deref() }
     }
 
     /// Runs the pump work now. Lock-free: safe from RM's callbacks and the CEC callbacks.
@@ -332,7 +377,7 @@ impl RmBackend {
         if self.stopping.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
             return;
         }
-        let Some(rm) = self.rm() else {
+        let Some(s) = self.session() else {
             return;
         };
         let mut guard = self.state.lock();
@@ -347,7 +392,7 @@ impl RmBackend {
         let act = activity(&st.entries);
         let due = st.pump.begin(now, act, self.irqs.pending());
         if due.scan {
-            self.scan(rm, st, now);
+            self.scan(s, st, now);
         }
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
@@ -360,7 +405,7 @@ impl RmBackend {
             };
             let signalled = irqs.is_some_and(|i| i.names(e.gpu, e.display_id));
             let poll = pump.polls(due, signalled, &mut e.irq);
-            let out = reg.adapter.service(rm, now, poll, due.check);
+            let out = reg.adapter.service(s, now, poll, due.check);
             if poll {
                 misrouted |= pump.adapter_polled(signalled, out.found, &mut e.irq);
             }
@@ -394,15 +439,15 @@ impl RmBackend {
     }
 
     /// Sets up the GPUs RM newly attached and logs them (module documentation, "Discovery").
-    fn attach_gpus(rm: &Rm, st: &mut State) {
-        let att = rm.attach();
-        while st.gpus.len() < rm.gpus().len() {
+    fn attach_gpus(&self, s: &Session<KernelRm>, st: &mut State) {
+        let att = s.attach(&mut st.watch, self);
+        while st.gpus.len() < s.gpus().len() {
             // Never allocates: the capacity is `MAX_GPUS`.
             if st.gpus.push(GpuDisplays::new(), GFP_KERNEL).is_err() {
                 break;
             }
         }
-        for gpu in &rm.gpus()[att.added] {
+        for gpu in &s.gpus()[att.added] {
             let (irq, hotplug) = gpu.events_armed();
             if !irq {
                 st.pump.events_unavailable();
@@ -421,10 +466,10 @@ impl RmBackend {
             "polling every 20 ms while tunneling is enabled"
         };
         match att.note {
-            Some(Note::Ready) => pr_info!("{} GPU(s) with a display; {}\n", rm.gpus().len(), mode),
+            Some(Note::Ready) => pr_info!("{} GPU(s) with a display; {}\n", s.gpus().len(), mode),
             Some(Note::Appeared) => pr_info!(
                 "a GPU with a display was attached; {} GPU(s), {}\n",
-                rm.gpus().len(),
+                s.gpus().len(),
                 mode
             ),
             Some(Note::Waiting) => pr_info!(
@@ -437,21 +482,21 @@ impl RmBackend {
     }
 
     /// Rescan (module documentation, "Discovery").
-    fn scan(&self, rm: &Rm, st: &mut State, now: u64) {
-        Self::attach_gpus(rm, st);
+    fn scan(&self, s: &Session<KernelRm>, st: &mut State, now: u64) {
+        self.attach_gpus(s, st);
         for e in st.entries.iter_mut() {
             e.seen = false;
         }
         let mut connector_wait = false;
-        let State { pump, entries, gpus, edid: edid_buf } = st;
-        for (gi, gpu) in rm.gpus().iter().enumerate() {
+        let State { pump, entries, gpus, edid: edid_buf, .. } = st;
+        for (gi, gpu) in s.gpus().iter().enumerate() {
             if !gpu.owns_display() {
                 continue;
             }
             let Some(known) = gpus.get_mut(gi) else {
                 continue;
             };
-            let Ok(dp) = gpu.connected_dp_displays(known) else {
+            let Ok(dp) = gpu.connected_dp_displays(known, self) else {
                 continue;
             };
             for bit in 0..scan::DISPLAY_BITS {
@@ -466,7 +511,7 @@ impl RmBackend {
                     .iter()
                     .position(|e| e.gpu == gi && e.display_id == display_id);
                 let probe = if known.needs_probe(display_id, hash) {
-                    let Ok(p) = tunnel::probe(&mut gpu.aux(display_id)) else {
+                    let Ok(p) = tunnel::probe(&mut gpu.aux(display_id, self), false) else {
                         known.unprobed(display_id);
                         continue;
                     };
@@ -518,7 +563,7 @@ impl RmBackend {
                             "{}: CEC capabilities changed, registering again\n",
                             name_str(&reg.adapter.name)
                         );
-                        Self::unregister(rm, reg, true);
+                        self.unregister(s, reg, true);
                     }
                     e.caps = caps;
                 }
@@ -565,7 +610,7 @@ impl RmBackend {
                                 "{}: DRM connector found, registering again with connector info\n",
                                 name_str(&reg.adapter.name)
                             );
-                            Self::unregister(rm, reg, true);
+                            self.unregister(s, reg, true);
                         }
                         e.reg = self.register(gpu, e, found);
                         e.pa = NVDPCEC_PHYS_ADDR_INVALID;
@@ -606,7 +651,7 @@ impl RmBackend {
                         "{}: display gone, unregistering the adapter\n",
                         name_str(&reg.adapter.name)
                     );
-                    Self::unregister(rm, reg, false);
+                    self.unregister(s, reg, false);
                 }
             }
         }
@@ -619,7 +664,7 @@ impl RmBackend {
     /// (without connector info on an error); `None` to retry at the next scan.
     fn register(
         &self,
-        gpu: &Gpu,
+        gpu: &Gpu<KernelRm>,
         e: &mut Entry,
         found: Result<Connector>,
     ) -> Option<Registered> {
@@ -719,13 +764,13 @@ impl RmBackend {
 
     /// Unregisters an adapter, then (`idle`: its display is still there) leaves the hardware
     /// idle as `drm_dp_cec.c` does; the framework does not disable an unregistered adapter.
-    fn unregister(rm: &Rm, reg: Registered, idle: bool) {
+    fn unregister(&self, s: &Session<KernelRm>, reg: Registered, idle: bool) {
         let Registered { cec, adapter, .. } = reg;
         drop(cec);
         let io = adapter.io.lock();
         if idle && io.ctl.enabled {
-            if let Some(gpu) = rm.gpus().get(adapter.gpu) {
-                let _ = tunnel::idle(&mut gpu.aux(adapter.display_id));
+            if let Some(gpu) = s.gpus().get(adapter.gpu) {
+                let _ = tunnel::idle(&mut gpu.aux(adapter.display_id, self));
             }
         }
     }
@@ -769,22 +814,22 @@ impl Adapter {
         unsafe { self.backend.as_ref() }
     }
 
-    fn gpu<'a>(&self, rm: &'a Rm) -> Option<&'a Gpu> {
-        rm.gpus().get(self.gpu)
+    fn gpu<'a>(&self, s: &'a Session<KernelRm>) -> Option<&'a Gpu<KernelRm>> {
+        s.gpus().get(self.gpu)
     }
 
     /// One adapter's turn in the pump, with `io` held: abort, poll with the state check,
     /// expiry.
-    fn service(&self, rm: &Rm, now: u64, poll: bool, check: bool) -> Serviced {
+    fn service(&self, s: &Session<KernelRm>, now: u64, poll: bool, check: bool) -> Serviced {
         let mut out = Serviced {
             rx: None,
             tx: None,
             found: false,
         };
-        let Some(gpu) = self.gpu(rm) else {
+        let Some(gpu) = self.gpu(s) else {
             return out;
         };
-        let mut aux = gpu.aux(self.display_id);
+        let mut aux = gpu.aux(self.display_id, self.backend());
         let mut guard = self.io.lock();
         let io = &mut *guard;
         if core::mem::take(&mut io.tx_abort) {
@@ -868,13 +913,13 @@ impl Adapter {
     /// matter when enabling.
     fn enable(&self, enable: bool) -> c_int {
         let backend = self.backend();
-        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+        let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
             return if enable { ENODEV.to_errno() } else { 0 };
         };
         let mut io = self.io.lock();
         io.ctl.enabled = enable;
         io.clock.state_written(backend.now_ms());
-        let res = tunnel::apply_control(&mut gpu.aux(self.display_id), &io.ctl);
+        let res = tunnel::apply_control(&mut gpu.aux(self.display_id, backend), &io.ctl);
         if !enable && io.clock.tx_end() {
             io.tx_abort = true;
         }
@@ -889,14 +934,14 @@ impl Adapter {
     /// `adap_monitor_all_enable`: snooping, applied while tunneling is enabled.
     fn monitor_all(&self, enable: bool) -> c_int {
         let backend = self.backend();
-        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+        let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
             return if enable { ENODEV.to_errno() } else { 0 };
         };
         let mut io = self.io.lock();
         io.ctl.snoop = enable;
         io.clock.state_written(backend.now_ms());
         let res = if io.ctl.enabled {
-            tunnel::apply_control(&mut gpu.aux(self.display_id), &io.ctl)
+            tunnel::apply_control(&mut gpu.aux(self.display_id, backend), &io.ctl)
         } else {
             Ok(())
         };
@@ -909,13 +954,13 @@ impl Adapter {
     /// `adap_log_addr`: the logical-address mask (broadcast bit always set, F11).
     fn log_addr(&self, mask: u16, addr_valid: bool) -> c_int {
         let backend = self.backend();
-        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+        let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
             return if addr_valid { ENODEV.to_errno() } else { 0 };
         };
         let mut io = self.io.lock();
         io.ctl.mask = mask;
         io.clock.state_written(backend.now_ms());
-        match tunnel::set_log_addr_mask(&mut gpu.aux(self.display_id), mask) {
+        match tunnel::set_log_addr_mask(&mut gpu.aux(self.display_id, backend), mask) {
             Err(e) if addr_valid => aux_err(e).to_errno(),
             _ => 0,
         }
@@ -924,14 +969,14 @@ impl Adapter {
     /// `adap_transmit`: start the transmit; its result arrives through the pump.
     fn transmit(&self, attempts: u8, msg: &[u8]) -> c_int {
         let backend = self.backend();
-        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+        let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
             return ENODEV.to_errno();
         };
         let mut io = self.io.lock();
         // The framework transmits one message at a time: whatever was pending is over for it.
         io.clock.tx_end();
         io.tx_abort = false;
-        match tunnel::transmit(&mut gpu.aux(self.display_id), msg, u32::from(attempts.max(1))) {
+        match tunnel::transmit(&mut gpu.aux(self.display_id, backend), msg, u32::from(attempts.max(1))) {
             Ok(()) => {
                 io.clock.tx_begin(backend.now_ms());
                 drop(io);

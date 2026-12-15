@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! In-kernel NVIDIA Resource Manager access for the open driver 565+ (tracker F17, D19).
+//! In-kernel NVIDIA Resource Manager access for the open driver 565+ (tracker F17, D19): the
+//! kernel's [`RmClient`] and [`RmCall`]s, under the shared RM logic (`crate::shared::rm`).
 //!
 //! RM is reached only through nvidia.ko's `nvidia_get_rm_ops()`, resolved at run time by the C
 //! shim (`nvdpcec_shim_rm_get()`, AGENTS.md rule 5). Of its ops table only `op`,
@@ -9,30 +10,26 @@
 //!
 //! # API
 //!
-//! - [`Rm::open`]`(sink: Arc<dyn EventSink>) -> Result<Rm, OpenError>`: version handshake,
-//!   allowlist, then one RM client, with no GPU yet.
-//! - [`Rm::attach`]`(&self) -> Attach`: sets up every GPU RM newly lists as attached
-//!   (`shared::attach`, D21): per GPU a device, a display-common object, a subdevice and the DP
-//!   IRQ and hotplug event callbacks. Call it at every display scan; RM attaches a GPU only
-//!   once nvidia-drm/nvidia-modeset has opened it, which at boot can be after this module
-//!   loaded.
-//! - [`Rm::driver_version`]`(&self) -> &str`: the running driver, e.g. `"620.85.02"`. A `&str`
-//!   rather than `&CStr` because `kernel::str::CStr` became `core::ffi::CStr` after 6.17.
-//! - [`Rm::gpus`]`(&self) -> &[Gpu]`: the GPUs set up so far that have a display. The list
-//!   only grows; indices into it are the `gpu` arguments of [`EventSink`].
+//! - [`KernelRm::open`]`(backend: NonNull<RmBackend>) -> Result<KernelRm, OpenError>`: version
+//!   handshake, allowlist, then one RM client, with no GPU yet. The caller puts it into a
+//!   `shared::rm::session::Session` (built in place with `Session::init_at`), whose `attach`
+//!   sets up the GPUs and whose drop frees the client, closes the GPUs, frees their stacks and
+//!   finally drops the nvidia.ko reference (`nvdpcec_shim_rm_put()`).
+//! - [`KernelRm`] is the client ([`RmClient`], and [`RmCall`] on its own stack): GPU ids from
+//!   `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (F27), `open_gpu` + a per-GPU stack ([`KernelGpu`]),
+//!   `NV01_EVENT_KERNEL_CALLBACK_EX` event objects whose callback reaches
+//!   [`RmBackend::on_dp_irq`] / [`RmBackend::on_hotplug`].
+//! - [`KernelRm::driver_version`]`(&self) -> &str`: the running driver, e.g. `"620.85.02"`. A
+//!   `&str` rather than `&CStr` because `kernel::str::CStr` became `core::ffi::CStr` after 6.17.
+//! - [`KernelGpu`]: one GPU's [`RmCall`] path on its own stack.
 //! - [`allowed_branches`]: the driver-branch allowlist, also in the module's `nvidia_branches`
 //!   modinfo field for the installer.
-//! - [`Gpu::gpu_id`], [`Gpu::pci`], [`Gpu::connected_dp_displays`] (a display-id mask, with the
-//!   caller's `shared::scan::GpuDisplays` cache), [`Gpu::edid`] (into a reusable [`EdidBuf`]),
-//!   [`Gpu::aux`] (a [`GpuAux`], the `shared::aux::AuxBackend`), [`Gpu::events_armed`].
-//! - Dropping the [`Rm`] frees the RM client (and every object under it), closes the GPUs,
-//!   frees the stacks and finally drops the nvidia.ko reference (`nvdpcec_shim_rm_put()`).
 //!
 //! # Concurrency
 //!
-//! [`Rm`] is `Send + Sync`. Each [`Gpu`] serialises its RM calls on its own mutex-guarded
-//! `nvidia_stack_t`, held for exactly one RM call (one AUX transaction, AGENTS.md rule 2). RM
-//! calls may sleep: call them from process context only.
+//! [`KernelRm`] and [`KernelGpu`] are `Send + Sync`. Each serialises its RM calls on its own
+//! mutex-guarded `nvidia_stack_t`, held for exactly one RM call (one AUX transaction, AGENTS.md
+//! rule 2). RM calls may sleep: call them from process context only.
 //!
 //! # Event callbacks
 //!
@@ -46,9 +43,12 @@
 //! by *any* thread that is inside an RM call and polls GSP for its reply (`_kgspRpcRecvPoll`),
 //! including this module's own AUX calls. So the callback runs in process context as observed in
 //! 620.85.02, but with RM's GPU lock (and possibly its API lock) held, possibly on a thread that
-//! holds one of this module's GPU mutexes. [`EventSink`] implementations must therefore treat
-//! the context as atomic: only queue work, never call into [`Rm`] or take a lock that is held
-//! around RM calls.
+//! holds one of this module's GPU mutexes. [`RmBackend::on_dp_irq`] and
+//! [`RmBackend::on_hotplug`] therefore treat the context as atomic: only atomics and queueing
+//! work, never an RM call or a lock that is held around RM calls. Calls can arrive from the
+//! moment `Session::attach` arms a GPU until the session's drop has freed the RM client. RM
+//! delivers each notification once per subscribed event object and GSP post, so expect
+//! duplicates (F16).
 //!
 //! Both notifiers are broadcasts and subscribing consumes nothing nvkms needs (AGENTS.md rule
 //! 3): `gpuNotifySubDeviceEvent()` (`src/nvidia/src/kernel/gpu/gpu_rmapi.c`) walks every
@@ -61,33 +61,21 @@
 mod abi;
 mod api;
 
-use core::ops::Range;
 use core::pin::Pin;
-use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::ptr::{self, NonNull};
 use kernel::ffi::c_void;
 use kernel::new_mutex;
 use kernel::prelude::*;
-use kernel::sync::{Arc, Mutex};
-use kernel::time::{delay::fsleep, Delta};
+use kernel::sync::Mutex;
 
 use crate::logic::backend;
-use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
-use crate::shared::aux::{AuxBackend, AuxReply};
-use crate::shared::dpcd;
-use crate::shared::host::PciAddr;
-use crate::shared::rm::abi::{
-    self as shared_abi, RmParams, SystemCtrl, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV_OK,
-};
-use crate::shared::rm::{parse_major, EventKind};
-use crate::shared::scan::GpuDisplays;
+use crate::rm_backend::RmBackend;
+use crate::shared::attach::MAX_GPUS;
+use crate::shared::rm::abi::{RmParams, NV_OK};
+use crate::shared::rm::{parse_major, EventKind, EventTarget, RmCall, RmClient};
 use api::{Api, ModuleRef, Stack};
 
 const _: () = assert!(MAX_GPUS == abi::NV0000_CTRL_GPU_MAX_ATTACHED_GPUS);
-
-/// Ids of `GET_SUPPORTED`/`GET_CONNECT_STATE`: every allowed branch is 555 or later.
-const SYSTEM_CTRL: SystemCtrl = SystemCtrl::for_major(abi::ALLOWED_BRANCHES[0]);
-const _: () = assert!(abi::ALLOWED_BRANCHES[0] >= 555);
 
 const BRANCHES_KEY: &[u8] = b"nvidia_branches";
 const BRANCHES_LEN: usize = backend::modinfo_len(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
@@ -110,24 +98,7 @@ pub(crate) fn allowed_branches() -> &'static str {
     core::str::from_utf8(list).unwrap_or("")
 }
 
-/// Receiver of RM display events.
-///
-/// Called from RM's event dispatch (see the module documentation): treat it as atomic context,
-/// only queue work, never call into [`Rm`]. `gpu` indexes [`Rm::gpus`]. Calls can arrive from
-/// the moment [`Rm::open`] arms a GPU (before it returns) until dropping the [`Rm`] has freed
-/// the RM client; work queued from here must not outlive the [`Rm`]. RM delivers each
-/// notification once per subscribed event object and GSP post, so expect duplicates (F16).
-pub(crate) trait EventSink: Send + Sync {
-    /// `NV2080_NOTIFIERS_DP_IRQ`: an IRQ_HPD on one of the GPU's DisplayPort connectors.
-    /// `display_id` is the RM display id from the event data (`Nv2080DpIrqNotification`), or 0
-    /// if RM sent none (`osNotifyEvent()` passes no data). Treat it as a hint: on 0 or an unknown
-    /// id, service every display of the GPU.
-    fn dp_irq(&self, gpu: usize, display_id: u32);
-    /// `NV2080_NOTIFIERS_HOTPLUG`: a display was connected or disconnected; rescan the GPU.
-    fn hotplug(&self, gpu: usize);
-}
-
-/// Why [`Rm::open`] failed. `open` logs the details of [`OpenError::Handshake`] and
+/// Why [`KernelRm::open`] failed. `open` logs the details of [`OpenError::Handshake`] and
 /// [`OpenError::Rm`]; the caller explains the others.
 #[derive(Debug)]
 pub(crate) enum OpenError {
@@ -155,14 +126,6 @@ impl From<OpenError> for Error {
     }
 }
 
-/// What one [`Rm::attach`] did.
-pub(crate) struct Attach {
-    /// The GPUs it set up, as indices into [`Rm::gpus`].
-    pub(crate) added: Range<usize>,
-    /// What to log about waiting for GPUs. [`Note::CheckFailed`] is logged by `attach` itself.
-    pub(crate) note: Option<Note>,
-}
-
 /// Longest accepted `NV_VERSION_STRING`, including the NUL.
 const VERSION_MAX: usize = 64;
 
@@ -170,29 +133,38 @@ const VERSION_MAX: usize = 64;
 /// the call only writes back the running driver's `version_string` (tracker F17).
 const HANDSHAKE_VERSION: &[u8] = b"nvidia-dp-cec\0";
 
-/// The RM session: one client, the GPUs with a display, their event callbacks.
-pub(crate) struct Rm {
+/// The kernel's RM client: one `NV01_ROOT` client on its own stack.
+///
+/// Dropping it does not free the client: the `Session` that owns it does, before its GPUs and
+/// then this drop (stack, then the nvidia.ko reference).
+pub(crate) struct KernelRm {
     api: Api,
     h_client: u32,
+    major: u32,
     stack: Pin<KBox<Mutex<Stack>>>,
-    sink: Arc<dyn EventSink>,
-    /// GPUs tried so far; held for a whole [`Rm::attach`], which serialises appends to `gpus`.
-    watch: Pin<KBox<Mutex<GpuWatch>>>,
-    gpus: GpuList,
+    /// What the event callbacks reach (see [`EventCtx`]).
+    backend: NonNull<RmBackend>,
     version: [u8; VERSION_MAX],
     version_len: usize,
     // Dropped last: every stack is freed and every GPU closed before nvidia.ko is released.
     _module: ModuleRef,
 }
 
-impl Rm {
-    /// Resolves RM, checks the driver branch and allocates the RM client. GPUs are set up by
-    /// [`Rm::attach`].
+// SAFETY: `backend` is only copied into event contexts (see `EventCtx`); `RmBackend` is `Sync`.
+// The rest is `Send + Sync` (the stack behind a mutex).
+unsafe impl Send for KernelRm {}
+// SAFETY: as above.
+unsafe impl Sync for KernelRm {}
+
+impl KernelRm {
+    /// Resolves RM, checks the driver branch and allocates the RM client. Event callbacks of the
+    /// GPUs set up on it later go to `backend`, which must outlive the client (it does: the
+    /// backend drops the session first, `RmBackend::stop`).
     ///
     /// Version handshake (F17): `nvidia_get_rm_ops()` is called with a string that never
     /// matches, which makes it write back only the running driver's version; the major is checked
     /// against [`abi::ALLOWED_BRANCHES`]; a second call with the running string fills the table.
-    pub(crate) fn open(sink: Arc<dyn EventSink>) -> Result<Rm, OpenError> {
+    pub(crate) fn open(backend: NonNull<RmBackend>) -> Result<KernelRm, OpenError> {
         let (module, get_rm_ops) = ModuleRef::get().map_err(OpenError::Unavailable)?;
 
         let mut ops = abi::NvidiaModesetRmOps::with_version(HANDSHAKE_VERSION.as_ptr());
@@ -235,326 +207,44 @@ impl Rm {
 
         let stack = api.alloc_stack().map_err(OpenError::Rm)?;
         let stack = KBox::pin_init(new_mutex!(stack), GFP_KERNEL).map_err(OpenError::Rm)?;
-        let watch =
-            KBox::pin_init(new_mutex!(GpuWatch::new()), GFP_KERNEL).map_err(OpenError::Rm)?;
-        let gpus = GpuList::new().map_err(OpenError::Rm)?;
-        let mut rm = Rm {
+        let h_client = {
+            let mut stack = stack.lock();
+            // SAFETY: not an event class; no parameters.
+            unsafe {
+                api.alloc::<crate::shared::rm::abi::Nv2080AllocParams>(
+                    &mut stack,
+                    0,
+                    0,
+                    abi::NV01_ROOT,
+                    None,
+                )
+            }
+        };
+        let h_client = h_client.map_err(|st| {
+            pr_err!("RM client allocation failed (status {:#x})\n", st);
+            OpenError::Rm(EIO)
+        })?;
+        Ok(KernelRm {
             api,
-            h_client: 0,
+            h_client,
+            major,
             stack,
-            sink,
-            watch,
-            gpus,
+            backend,
             version,
             version_len,
             _module: module,
-        };
-
-        {
-            let mut stack = rm.stack.lock();
-            // SAFETY: no parameters.
-            let h_client = unsafe {
-                rm.api
-                    .alloc::<shared_abi::Nv2080AllocParams>(&mut stack, 0, 0, abi::NV01_ROOT, None)
-            };
-            rm.h_client = h_client.map_err(|st| {
-                pr_err!("RM client allocation failed (status {:#x})\n", st);
-                OpenError::Rm(EIO)
-            })?;
-        }
-        Ok(rm)
-    }
-
-    /// Sets up every GPU RM lists as attached that was not tried before (module documentation,
-    /// `shared::attach`). Logs a failed attached-GPU query once per run of failures.
-    pub(crate) fn attach(&self) -> Attach {
-        let mut watch = self.watch.lock();
-        let first = self.gpus().len();
-        let ok = match self.attached_gpu_ids() {
-            Ok(p) => {
-                for &gpu_id in p
-                    .gpu_ids
-                    .iter()
-                    .take_while(|&&id| id != abi::NV0000_CTRL_GPU_INVALID_ID)
-                {
-                    if !watch.is_new(gpu_id) {
-                        continue;
-                    }
-                    let usable = match self.setup_gpu(gpu_id, self.gpus().len()) {
-                        // SAFETY: `watch` is locked, so no other push runs.
-                        Ok(Some(gpu)) => match unsafe { self.gpus.push(gpu) } {
-                            Ok(()) => true,
-                            Err(mut gpu) => {
-                                gpu.release();
-                                false
-                            }
-                        },
-                        Ok(None) => false,
-                        Err(e) => {
-                            pr_warn!("GPU {:#x}: skipped ({:?})\n", gpu_id, e);
-                            false
-                        }
-                    };
-                    watch.tried(gpu_id, usable);
-                }
-                Ok(())
-            }
-            Err(st) => Err(st),
-        };
-        let note = watch.checked(ok.is_ok());
-        if let (Err(st), Some(Note::CheckFailed)) = (ok, note) {
-            pr_warn!(
-                "GET_ATTACHED_IDS failed (status {:#x}); retrying at every scan\n",
-                st
-            );
-        }
-        Attach {
-            added: first..self.gpus().len(),
-            note,
-        }
+        })
     }
 
     /// The running driver's version, e.g. `"620.85.02"`.
     pub(crate) fn driver_version(&self) -> &str {
         core::str::from_utf8(&self.version[..self.version_len]).unwrap_or("")
     }
-
-    /// The GPUs with a display set up so far; [`EventSink`] indices refer to this slice. It only
-    /// grows ([`Rm::attach`]); a slice taken earlier stays valid.
-    pub(crate) fn gpus(&self) -> &[Gpu] {
-        self.gpus.as_slice()
-    }
-
-    /// `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`: GPUs RM has initialised (nvkms enumerates the same
-    /// way, `OpenDevice()` in nvkms-rm.c). A GPU nobody has opened yet is not attached. `Err`:
-    /// the RM status.
-    fn attached_gpu_ids(&self) -> Result<abi::Nv0000CtrlGpuGetAttachedIdsParams, u32> {
-        let mut p = abi::Nv0000CtrlGpuGetAttachedIdsParams::zeroed();
-        let st = self.api.control(
-            &mut self.stack.lock(),
-            self.h_client,
-            self.h_client,
-            abi::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
-            &mut p,
-        );
-        if st != NV_OK {
-            return Err(st);
-        }
-        Ok(p)
-    }
-
-    /// Opens one GPU and allocates its objects. `Ok(None)`: the GPU has no display.
-    fn setup_gpu(&self, gpu_id: u32, index: usize) -> Result<Option<Gpu>> {
-        let mut id = shared_abi::Nv0000CtrlGpuGetIdInfoV2Params::zeroed();
-        id.gpu_id = gpu_id;
-        let mut pci = shared_abi::Nv0000CtrlGpuGetPciInfoParams::zeroed();
-        pci.gpu_id = gpu_id;
-        {
-            let mut stack = self.stack.lock();
-            let st = self.api.control(
-                &mut stack,
-                self.h_client,
-                self.h_client,
-                shared_abi::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
-                &mut id,
-            );
-            if st != NV_OK {
-                pr_warn!(
-                    "GPU {:#x}: GET_ID_INFO_V2 failed (status {:#x})\n",
-                    gpu_id,
-                    st
-                );
-                return Err(EIO);
-            }
-            let st = self.api.control(
-                &mut stack,
-                self.h_client,
-                self.h_client,
-                shared_abi::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
-                &mut pci,
-            );
-            if st != NV_OK {
-                pr_warn!(
-                    "GPU {:#x}: GET_PCI_INFO failed (status {:#x})\n",
-                    gpu_id,
-                    st
-                );
-                return Err(EIO);
-            }
-            let rc = self.api.open_gpu(&mut stack, gpu_id);
-            if rc != 0 {
-                pr_warn!("GPU {:#x}: open_gpu failed ({})\n", gpu_id, rc);
-                return Err(Error::from_errno(rc));
-            }
-        }
-
-        let gpu_stack = match self.api.alloc_stack() {
-            Ok(s) => KBox::pin_init(new_mutex!(s), GFP_KERNEL),
-            Err(e) => Err(e),
-        };
-        let gpu_stack = match gpu_stack {
-            Ok(s) => s,
-            Err(e) => {
-                self.api.close_gpu(&mut self.stack.lock(), gpu_id);
-                return Err(e);
-            }
-        };
-        let mut gpu = Gpu {
-            api: self.api,
-            h_client: self.h_client,
-            gpu_id,
-            index,
-            device_instance: id.device_instance,
-            sub_device_instance: id.sub_device_instance,
-            pci: PciAddr {
-                domain: pci.domain,
-                bus: u32::from(pci.bus),
-                devfn: u32::from(pci.slot) << 3,
-            },
-            h_device: 0,
-            h_disp: 0,
-            h_subdev: 0,
-            owns_device: false,
-            stack: gpu_stack,
-            dp_irq: None,
-            hotplug: None,
-        };
-        let res = match gpu.alloc_objects(self.gpus()) {
-            Ok(true) => {
-                gpu.arm_events(&self.sink);
-                return Ok(Some(gpu));
-            }
-            Ok(false) => Ok(None),
-            Err(e) => Err(e),
-        };
-        gpu.release();
-        res
-    }
 }
 
-impl Drop for Rm {
-    fn drop(&mut self) {
-        let mut stack = self.stack.lock();
-        if self.h_client != 0 {
-            // Frees every object under the client, event objects included; RM takes the GPU
-            // lock for it, so no callback is running or will run once this returns
-            // (`RS_FLAGS_ACQUIRE_GPUS_LOCK`, src/nvidia/src/kernel/rmapi/resource_list.h).
-            let st = self
-                .api
-                .free(&mut stack, self.h_client, self.h_client, self.h_client);
-            if st != NV_OK {
-                pr_warn!("RM client free failed (status {:#x})\n", st);
-            }
-        }
-        for gpu in self.gpus() {
-            self.api.close_gpu(&mut stack, gpu.gpu_id);
-        }
-        // Fields drop next: the stacks, the callback contexts (no longer referenced by RM), then
-        // the nvidia.ko reference.
-    }
-}
-
-/// The set-up GPUs: room for [`MAX_GPUS`], allocated once; append-only, so elements never move
-/// and a `&[Gpu]` taken earlier stays valid while [`Rm::attach`] (the pump work) appends and CEC
-/// callbacks read.
-struct GpuList {
-    /// Raw parts of a `KVec<Gpu>` of capacity `cap`; elements `..len` are initialised.
-    ptr: *mut Gpu,
-    cap: usize,
-    len: AtomicUsize,
-}
-
-// SAFETY: `GpuList` owns its `Gpu`s, which are `Send`.
-unsafe impl Send for GpuList {}
-// SAFETY: shared access only reads published elements (`as_slice`), which are `Sync`; `push`
-// writes past them, serialised by its caller.
-unsafe impl Sync for GpuList {}
-
-impl GpuList {
-    fn new() -> Result<Self> {
-        let (ptr, _, cap) = KVec::<Gpu>::with_capacity(MAX_GPUS, GFP_KERNEL)?.into_raw_parts();
-        Ok(GpuList {
-            ptr,
-            cap,
-            len: AtomicUsize::new(0),
-        })
-    }
-
-    fn as_slice(&self) -> &[Gpu] {
-        let len = self.len.load(Ordering::Acquire);
-        // SAFETY: elements `..len` are initialised (published by `push` with `Release`) and are
-        // neither moved, changed nor dropped while `self` exists.
-        unsafe { core::slice::from_raw_parts(self.ptr, len) }
-    }
-
-    /// Appends `gpu`; gives it back when the list is full.
-    ///
-    /// # Safety
-    ///
-    /// No other `push` runs concurrently.
-    unsafe fn push(&self, gpu: Gpu) -> Result<(), Gpu> {
-        let len = self.len.load(Ordering::Relaxed);
-        if len == self.cap {
-            return Err(gpu);
-        }
-        // SAFETY: `len < cap`: the slot is allocated, uninitialised and not visible to readers,
-        // which see `..len`; no concurrent `push` writes it (caller).
-        unsafe { self.ptr.add(len).write(gpu) };
-        self.len.store(len + 1, Ordering::Release);
-        Ok(())
-    }
-}
-
-impl Drop for GpuList {
-    fn drop(&mut self) {
-        // SAFETY: the raw parts of the `KVec` from `new`, with `len` initialised elements.
-        drop(unsafe { KVec::from_raw_parts(self.ptr, *self.len.get_mut(), self.cap) });
-    }
-}
-
-/// One GPU with a display.
-pub(crate) struct Gpu {
-    api: Api,
-    h_client: u32,
-    gpu_id: u32,
-    index: usize,
-    device_instance: u32,
-    sub_device_instance: u32,
-    pci: PciAddr,
-    h_device: u32,
-    /// `NV04_DISPLAY_COMMON`, the target of every 0x0073 control.
-    h_disp: u32,
-    /// `NV20_SUBDEVICE_0`, the parent of the event objects.
-    h_subdev: u32,
-    /// False when the device object belongs to another GPU of the same RM device (SLI).
-    owns_device: bool,
-    stack: Pin<KBox<Mutex<Stack>>>,
-    dp_irq: Option<KBox<EventCtx>>,
-    hotplug: Option<KBox<EventCtx>>,
-}
-
-impl Gpu {
-    /// RM's GPU id.
-    pub(crate) fn gpu_id(&self) -> u32 {
-        self.gpu_id
-    }
-
-    /// The GPU's PCI address.
-    pub(crate) fn pci(&self) -> PciAddr {
-        self.pci
-    }
-
-    /// False when this GPU shares its device and display objects with an earlier GPU of the same
-    /// RM device (SLI): its displays are already listed there (`same_display_object()` in
-    /// `src/discover.c`).
-    pub(crate) fn owns_display(&self) -> bool {
-        self.owns_device
-    }
-
-    /// Whether the DP IRQ and hotplug callbacks are armed. Without DP IRQ the caller has to poll
-    /// (D17); without hotplug, rescan periodically.
-    pub(crate) fn events_armed(&self) -> (bool, bool) {
-        (self.dp_irq.is_some(), self.hotplug.is_some())
+impl RmCall for KernelRm {
+    fn h_client(&self) -> u32 {
+        self.h_client
     }
 
     fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
@@ -562,398 +252,161 @@ impl Gpu {
             .control(&mut self.stack.lock(), self.h_client, h_object, cmd, params)
     }
 
-    /// `GET_SUPPORTED`'s display mask.
-    fn supported_displays(&self) -> Result<u32> {
-        let mut sup = shared_abi::Nv0073CtrlSystemGetSupportedParams::zeroed();
-        sup.sub_device_instance = self.sub_device_instance;
+    unsafe fn alloc<P: RmParams>(
+        &self,
+        h_parent: u32,
+        class: u32,
+        params: Option<&mut P>,
+    ) -> core::result::Result<u32, u32> {
+        // SAFETY: forwarded from the caller (event classes: `data` outlives the object).
+        unsafe {
+            self.api
+                .alloc(&mut self.stack.lock(), self.h_client, h_parent, class, params)
+        }
+    }
+
+    fn free(&self, h_parent: u32, h_object: u32) -> u32 {
+        let st = self
+            .api
+            .free(&mut self.stack.lock(), self.h_client, h_parent, h_object);
+        if st != NV_OK && h_object == self.h_client {
+            pr_warn!("RM client free failed (status {:#x})\n", st);
+        }
+        st
+    }
+}
+
+impl RmClient for KernelRm {
+    type Gpu = KernelGpu;
+    type EventKeep = KBox<EventCtx>;
+
+    fn driver_major(&self) -> u32 {
+        self.major
+    }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`: GPUs RM has initialised (nvkms enumerates the same
+    /// way, `OpenDevice()` in nvkms-rm.c). A GPU nobody has opened yet is not attached.
+    fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> core::result::Result<usize, u32> {
+        let mut p = abi::Nv0000CtrlGpuGetAttachedIdsParams::zeroed();
         let st = self.control(
-            self.h_disp,
-            SYSTEM_CTRL.get_supported,
-            &mut sup,
+            self.h_client,
+            abi::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
+            &mut p,
         );
         if st != NV_OK {
-            pr_warn!(
-                "GPU {:#x}: GET_SUPPORTED failed (status {:#x})\n",
-                self.gpu_id,
-                st
-            );
-            return Err(EIO);
+            return Err(st);
         }
-        Ok(sup.display_mask)
-    }
-
-    /// The cached connect state (no DDC, no load detection) of the displays in `supported`.
-    fn connect_state(&self, supported: u32) -> Result<u32> {
-        let mut cs = shared_abi::Nv0073CtrlSystemGetConnectStateParams::zeroed();
-        cs.sub_device_instance = self.sub_device_instance;
-        cs.flags = shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_METHOD_CACHED
-            | shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_DDC_DISABLE
-            | shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_LOAD_DISABLE;
-        cs.display_mask = supported;
-        let st = self.control(
-            self.h_disp,
-            SYSTEM_CTRL.get_connect_state,
-            &mut cs,
-        );
-        if st != NV_OK {
-            pr_warn!(
-                "GPU {:#x}: GET_CONNECT_STATE failed (status {:#x})\n",
-                self.gpu_id,
-                st
-            );
-            return Err(EIO);
-        }
-        Ok(cs.display_mask)
-    }
-
-    /// Display ids (a mask) of the connected DisplayPort displays, as `src/discover.c` finds
-    /// them: supported displays, their cached connect state, then the output resource of each,
-    /// keeping SOR with protocol DP A/B. `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
-    /// and the `OR_GET_INFO`s come from `cache` while it holds them for this connect mask
-    /// (`shared::scan`).
-    pub(crate) fn connected_dp_displays(&self, cache: &mut GpuDisplays) -> Result<u32> {
-        let supported = match cache.supported() {
-            Some(s) => s,
-            None => {
-                let s = self.supported_displays()?;
-                cache.set_supported(s);
-                s
-            }
-        };
-        let mut connected = self.connect_state(supported)?;
-        if let Some(dp) = cache.dp_displays(connected) {
-            return Ok(dp);
-        }
-        // Unknown, or the connect mask changed (which forgot `supported` too).
-        if cache.supported().is_none() {
-            let s = self.supported_displays()?;
-            cache.set_supported(s);
-            if s != supported {
-                connected = self.connect_state(s)?;
-            }
-        }
-
-        let mut out = 0;
-        let mut complete = true;
-        for bit in 0..u32::BITS {
-            let display_id = 1u32 << bit;
-            if connected & display_id == 0 {
-                continue;
-            }
-            let mut or = shared_abi::Nv0073CtrlSpecificOrGetInfoParams::zeroed();
-            or.sub_device_instance = self.sub_device_instance;
-            or.display_id = display_id;
-            let st = self.control(
-                self.h_disp,
-                shared_abi::NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO,
-                &mut or,
-            );
-            if st != NV_OK {
-                pr_warn!(
-                    "display {:#x}: OR_GET_INFO failed (status {:#x})\n",
-                    display_id,
-                    st
-                );
-                complete = false;
-                continue;
-            }
-            if or.type_ == shared_abi::NV0073_CTRL_SPECIFIC_OR_TYPE_SOR
-                && (or.protocol == shared_abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A
-                    || or.protocol == shared_abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_B)
-            {
-                out |= display_id;
-            }
-        }
-        if complete {
-            cache.set_list(connected, out);
-        }
-        Ok(out)
-    }
-
-    /// The EDID RM has cached for `display_id` (`COPY_CACHE_YES`: no DDC traffic, tracker F10),
-    /// in `buf`; empty if RM has none.
-    pub(crate) fn edid<'a>(&self, display_id: u32, buf: &'a mut EdidBuf) -> &'a [u8] {
-        let p = &mut *buf.0;
-        p.sub_device_instance = self.sub_device_instance;
-        p.display_id = display_id;
-        p.buffer_size = shared_abi::NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES as u32;
-        p.flags = shared_abi::NV0073_CTRL_SPECIFIC_GET_EDID_FLAGS_COPY_CACHE_YES;
-        let st = self.control(self.h_disp, shared_abi::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, p);
-        let len = p.buffer_size as usize;
-        if st == NV_OK && len <= p.edid_buffer.len() {
-            &p.edid_buffer[..len]
-        } else {
-            &[]
-        }
-    }
-
-    /// The AUX channel of `display_id`: one `NV0073_CTRL_CMD_DP_AUXCH_CTRL` per transaction.
-    pub(crate) fn aux(&self, display_id: u32) -> GpuAux<'_> {
-        GpuAux {
-            gpu: self,
-            display_id,
-        }
-    }
-
-    /// One native AUX transaction (rules 1 and 2): 1..=16 bytes, writes only inside the CEC
-    /// tunneling block, the stack mutex held for this one RM call only.
-    fn aux_xfer(&self, display_id: u32, write: bool, addr: u32, data: &mut [u8]) -> AuxReply {
-        let len = data.len();
-        // Rule 1 again, in defence in depth after `aux::write`: writes only inside the CEC
-        // tunneling block.
-        let allowed = (1..=shared_abi::NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE).contains(&len)
-            && (!write || dpcd::writable(addr, len));
-        if !allowed {
-            return AuxReply {
-                status: shared_abi::NV_ERR_INVALID_ARGUMENT,
-                reply_type: 0,
-                done: 0,
-                retry_ms: 0,
-            };
-        }
-
-        let mut p = shared_abi::Nv0073CtrlDpAuxchCtrlParams::zeroed();
-        p.sub_device_instance = self.sub_device_instance;
-        p.display_id = display_id;
-        p.cmd = shared_abi::NV0073_CTRL_DP_AUXCH_CMD_TYPE_AUX
-            | if write {
-                shared_abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE
-            } else {
-                shared_abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ
-            };
-        p.addr = addr;
-        p.size = len as u32 - 1;
-        if write {
-            p.data[..len].copy_from_slice(data);
-        }
-        let status = self.control(self.h_disp, shared_abi::NV0073_CTRL_CMD_DP_AUXCH_CTRL, &mut p);
-        if !write && status == NV_OK && p.reply_type == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK {
-            let n = len.min(p.size as usize);
-            data[..n].copy_from_slice(&p.data[..n]);
-        }
-        AuxReply {
-            status,
-            reply_type: p.reply_type,
-            done: p.size,
-            retry_ms: p.retry_time_ms,
-        }
-    }
-
-    /// Device (shared with an earlier GPU of the same RM device), display common and subdevice.
-    /// `Ok(false)`: no display (`NV04_DISPLAY_COMMON` refused).
-    fn alloc_objects(&mut self, earlier: &[Gpu]) -> Result<bool> {
-        let mut guard = self.stack.lock();
-        let stack = &mut *guard;
-        // GPUs linked into one RM device share its device and display objects (src/rm.c).
-        if let Some(other) = earlier
+        let n = p
+            .gpu_ids
             .iter()
-            .find(|g| g.device_instance == self.device_instance)
-        {
-            self.h_device = other.h_device;
-            self.h_disp = other.h_disp;
-        } else {
-            let mut dev = shared_abi::Nv0080AllocParams::zeroed();
-            dev.device_id = self.device_instance;
-            dev.h_client_share = self.h_client;
-            // SAFETY: plain parameters.
-            let h = unsafe {
-                self.api.alloc(
-                    stack,
-                    self.h_client,
-                    self.h_client,
-                    shared_abi::NV01_DEVICE_0,
-                    Some(&mut dev),
-                )
-            };
-            self.h_device = h.map_err(|st| {
-                pr_warn!(
-                    "GPU {:#x}: device allocation failed (status {:#x})\n",
-                    self.gpu_id,
-                    st
-                );
-                EIO
-            })?;
-            self.owns_device = true;
-            // SAFETY: no parameters.
-            let h = unsafe {
-                self.api.alloc::<shared_abi::Nv2080AllocParams>(
-                    stack,
-                    self.h_client,
-                    self.h_device,
-                    shared_abi::NV04_DISPLAY_COMMON,
-                    None,
-                )
-            };
-            match h {
-                Ok(h) => self.h_disp = h,
-                Err(st) => {
-                    pr_info!("GPU {:#x}: no display (status {:#x})\n", self.gpu_id, st);
-                    return Ok(false);
-                }
+            .take_while(|&&id| id != abi::NV0000_CTRL_GPU_INVALID_ID)
+            .count();
+        out[..n].copy_from_slice(&p.gpu_ids[..n]);
+        Ok(n)
+    }
+
+    /// `open_gpu` (client stack), then the GPU's own stack; a failed stack closes the GPU again.
+    fn open_gpu(&self, gpu_id: u32) -> core::result::Result<KernelGpu, i32> {
+        let rc = self.api.open_gpu(&mut self.stack.lock(), gpu_id);
+        if rc != 0 {
+            return Err(rc);
+        }
+        let stack = match self.api.alloc_stack() {
+            Ok(s) => KBox::pin_init(new_mutex!(s), GFP_KERNEL),
+            Err(e) => Err(e),
+        };
+        match stack {
+            Ok(stack) => Ok(KernelGpu {
+                api: self.api,
+                h_client: self.h_client,
+                stack,
+            }),
+            Err(e) => {
+                self.close_gpu(gpu_id);
+                Err(e.to_errno())
             }
         }
-        let mut sub = shared_abi::Nv2080AllocParams {
-            sub_device_id: self.sub_device_instance,
-        };
-        // SAFETY: plain parameters.
-        let h = unsafe {
-            self.api.alloc(
-                stack,
-                self.h_client,
-                self.h_device,
-                shared_abi::NV20_SUBDEVICE_0,
-                Some(&mut sub),
-            )
-        };
-        self.h_subdev = h.map_err(|st| {
-            pr_warn!(
-                "GPU {:#x}: subdevice allocation failed (status {:#x})\n",
-                self.gpu_id,
-                st
-            );
-            EIO
-        })?;
-        Ok(true)
     }
 
-    /// Arms the DP IRQ and hotplug callbacks; a failure leaves that event unarmed.
-    fn arm_events(&mut self, sink: &Arc<dyn EventSink>) {
-        self.dp_irq = self.arm_event(sink, EventKind::DpIrq);
-        self.hotplug = self.arm_event(sink, EventKind::Hotplug);
+    fn close_gpu(&self, gpu_id: u32) {
+        self.api.close_gpu(&mut self.stack.lock(), gpu_id);
     }
 
-    fn arm_event(&self, sink: &Arc<dyn EventSink>, kind: EventKind) -> Option<KBox<EventCtx>> {
-        let notify_index = kind.notify_index();
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` whose `data` is the heap-allocated callback struct of a
+    /// new [`EventCtx`]; None when that allocation fails.
+    fn event_target(&self, gpu: usize, kind: EventKind) -> Option<EventTarget<KBox<EventCtx>>> {
         let mut ctx = KBox::new(
             EventCtx {
                 cb: abi::Nvos10EventKernelCallbackEx {
                     func: Some(event_callback),
                     arg: ptr::null_mut(),
                 },
-                sink: sink.clone(),
-                gpu: self.index,
+                backend: self.backend,
+                gpu,
                 kind,
             },
             GFP_KERNEL,
         )
         .ok()?;
         ctx.cb.arg = ptr::from_mut(&mut *ctx).cast();
+        let data = ptr::from_ref(&ctx.cb) as u64;
+        Some(EventTarget {
+            class: abi::NV01_EVENT_KERNEL_CALLBACK_EX,
+            data,
+            keep: ctx,
+        })
+    }
+}
 
-        let mut guard = self.stack.lock();
-        let stack = &mut *guard;
-        let mut ev = shared_abi::Nv0005AllocParams {
-            h_parent_client: self.h_client,
-            h_src_resource: self.h_subdev,
-            h_class: abi::NV01_EVENT_KERNEL_CALLBACK_EX,
-            notify_index,
-            data: ptr::from_ref(&ctx.cb) as u64,
-        };
-        // SAFETY: `ctx` (and the callback struct in it) lives on the heap until this GPU is
-        // dropped, which happens only after the RM client, and with it this event object, has
-        // been freed (`Rm::drop`, `Gpu::release`).
-        let h_event = unsafe {
-            self.api.alloc(
-                stack,
-                self.h_client,
-                self.h_subdev,
-                abi::NV01_EVENT_KERNEL_CALLBACK_EX,
-                Some(&mut ev),
-            )
-        };
-        let h_event = match h_event {
-            Ok(h) => h,
-            Err(st) => {
-                pr_warn!(
-                    "GPU {:#x}: event {} allocation failed (status {:#x})\n",
-                    self.gpu_id,
-                    notify_index,
-                    st
-                );
-                return None;
-            }
-        };
-        let mut sn = shared_abi::Nv2080CtrlEventSetNotificationParams::zeroed();
-        sn.event = notify_index;
-        sn.action = shared_abi::NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
-        let st = self.api.control(
-            stack,
-            self.h_client,
-            self.h_subdev,
-            shared_abi::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
-            &mut sn,
-        );
-        if st != NV_OK {
-            pr_warn!(
-                "GPU {:#x}: enabling event {} failed (status {:#x})\n",
-                self.gpu_id,
-                notify_index,
-                st
-            );
-            self.api.free(stack, self.h_client, self.h_subdev, h_event);
-            return None;
-        }
-        Some(ctx)
+/// One opened GPU's call path: its own `nvidia_stack_t`, so that the GPUs' AUX calls do not
+/// wait for each other.
+pub(crate) struct KernelGpu {
+    api: Api,
+    h_client: u32,
+    stack: Pin<KBox<Mutex<Stack>>>,
+}
+
+impl RmCall for KernelGpu {
+    fn h_client(&self) -> u32 {
+        self.h_client
     }
 
-    /// Frees this GPU's own objects and closes it (setup failure; `Rm::drop` frees the client
-    /// instead).
-    fn release(&mut self) {
-        let mut guard = self.stack.lock();
-        let stack = &mut *guard;
-        if self.h_subdev != 0 {
+    fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
+        self.api
+            .control(&mut self.stack.lock(), self.h_client, h_object, cmd, params)
+    }
+
+    unsafe fn alloc<P: RmParams>(
+        &self,
+        h_parent: u32,
+        class: u32,
+        params: Option<&mut P>,
+    ) -> core::result::Result<u32, u32> {
+        // SAFETY: forwarded from the caller (event classes: `data` outlives the object).
+        unsafe {
             self.api
-                .free(stack, self.h_client, self.h_device, self.h_subdev);
+                .alloc(&mut self.stack.lock(), self.h_client, h_parent, class, params)
         }
-        if self.owns_device {
-            // Frees the display object with it.
-            self.api
-                .free(stack, self.h_client, self.h_client, self.h_device);
-        }
-        self.api.close_gpu(stack, self.gpu_id);
-    }
-}
-
-/// Reusable `GET_EDID_V2` parameters (about 2 KiB) for [`Gpu::edid`], so that scans don't
-/// allocate.
-pub(crate) struct EdidBuf(KBox<shared_abi::Nv0073CtrlSpecificGetEdidV2Params>);
-
-impl EdidBuf {
-    pub(crate) fn new() -> Result<Self> {
-        let mut b = KBox::<shared_abi::Nv0073CtrlSpecificGetEdidV2Params>::new_uninit(GFP_KERNEL)?;
-        // SAFETY: `b` owns room for one value; zeroing it in place keeps 2 KiB off the stack.
-        unsafe { ptr::write_bytes(b.as_mut_ptr(), 0, 1) };
-        // SAFETY: all-zero bytes are a valid value of an `RmParams` struct (integers only).
-        Ok(Self(unsafe { b.assume_init() }))
-    }
-}
-
-/// [`AuxBackend`] of one display; see [`Gpu::aux`].
-pub(crate) struct GpuAux<'a> {
-    gpu: &'a Gpu,
-    display_id: u32,
-}
-
-impl AuxBackend for GpuAux<'_> {
-    fn xfer(&mut self, write: bool, addr: u32, data: &mut [u8]) -> AuxReply {
-        self.gpu.aux_xfer(self.display_id, write, addr, data)
     }
 
-    fn sleep_us(&mut self, us: u32) {
-        fsleep(Delta::from_micros(i64::from(us)));
+    fn free(&self, h_parent: u32, h_object: u32) -> u32 {
+        self.api
+            .free(&mut self.stack.lock(), self.h_client, h_parent, h_object)
     }
 }
 
 /// What an armed event's callback needs; RM holds a pointer to `cb`, and `cb.arg` points to the
-/// whole context.
-struct EventCtx {
+/// whole context. Kept by the GPU (`RmClient::EventKeep`) until after the RM client is freed.
+pub(crate) struct EventCtx {
     cb: abi::Nvos10EventKernelCallbackEx,
-    sink: Arc<dyn EventSink>,
+    backend: NonNull<RmBackend>,
     gpu: usize,
     kind: EventKind,
 }
 
 // SAFETY: `cb` only holds a function pointer and a pointer to this (heap-pinned) context, which
-// RM reads; the rest is `Send + Sync`.
+// RM reads; `backend` is only used as `&RmBackend`, which is `Sync`, and outlives the context
+// (`KernelRm::open`).
 unsafe impl Send for EventCtx {}
 // SAFETY: as above; the callback takes `&EventCtx` only.
 unsafe impl Sync for EventCtx {}
@@ -966,9 +419,11 @@ unsafe extern "C" fn event_callback(
     _data: u32,
     _status: u32,
 ) {
-    // SAFETY: `arg` is the `EventCtx` given to RM in `Gpu::arm_event`; it outlives the RM event
-    // object (see there).
+    // SAFETY: `arg` is the `EventCtx` given to RM in `KernelRm::event_target`; it outlives the
+    // RM event object (see `shared::rm::gpu`).
     let ctx = unsafe { &*arg.cast::<EventCtx>() };
+    // SAFETY: the backend outlives the RM client and so every event object (`KernelRm::open`).
+    let backend = unsafe { ctx.backend.as_ref() };
     match ctx.kind {
         EventKind::DpIrq => {
             let display_id = if data.is_null() {
@@ -978,9 +433,9 @@ unsafe extern "C" fn event_callback(
                 // `Nv2080DpIrqNotification` (as nvkms-rm.c `ReceiveDPIRQEvent()` reads it).
                 unsafe { data.cast::<abi::Nv2080DpIrqNotification>().read_unaligned() }.display_id
             };
-            ctx.sink.dp_irq(ctx.gpu, display_id);
+            backend.on_dp_irq(ctx.gpu, display_id);
         }
-        EventKind::Hotplug => ctx.sink.hotplug(ctx.gpu),
+        EventKind::Hotplug => backend.on_hotplug(ctx.gpu),
     }
 }
 

@@ -11,12 +11,17 @@
 //!   event object a client allocates for one.
 //! - [`parse_major`]: the major of a driver version string.
 //! - [`abi`]: the RM structs and ids both call paths use.
+//! - [`gpu`]: one GPU over any client: display discovery, the RM EDID cache, the AUX channel
+//!   (`Gpu`, `GpuAux`).
+//! - [`session`]: the client and its GPUs, set up as RM attaches them (`Session`, `Attach`).
 //!
 //! The contract every implementation satisfies (design `docs/reports/oo-design-76859d7.md`
 //! §7.1, Liskov): every `control` is exactly one RM call (AGENTS.md rule 2); statuses are RM
 //! statuses; `alloc` returns RM-chosen handles; freeing the client frees everything under it.
 
 pub(crate) mod abi;
+pub(crate) mod gpu;
+pub(crate) mod session;
 
 use super::attach::MAX_GPUS;
 use abi::RmParams;
@@ -25,7 +30,6 @@ use abi::RmParams;
 /// `nvidia_stack_t` behind a mutex held for exactly this call (rule 2), with NVOS21/NVOS64 chosen by
 /// branch (F17). Helper: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00). Tests:
 /// FakeRm.
-#[allow(dead_code)] // Temporary (design §9 step 2): the module adopts it in step 3a.
 pub(crate) trait RmCall {
     /// The RM client every call is made on.
     fn h_client(&self) -> u32;
@@ -45,7 +49,6 @@ pub(crate) trait RmCall {
 /// An RM client: client-level calls (it is a call path, hence the supertrait), GPU enumeration and
 /// opening, and how events reach its shell. Kernel: `KernelRm` (kmod/rm/mod.rs). Helper: `IoctlRm`
 /// (helper/src/nvctl.rs). Tests: FakeRm.
-#[allow(dead_code)] // Temporary (design §9 step 2): the module adopts it in step 3a.
 pub(crate) trait RmClient: RmCall {
     /// Call path of one opened GPU (kernel: its own stack; helper: the shared fd, `Copy`).
     type Gpu: RmCall;
@@ -91,7 +94,6 @@ impl EventKind {
 
 /// The event object an [`RmClient`] allocates for one [`EventKind`]: its class, the
 /// `NV0005_ALLOC_PARAMETERS.data` for it, and what must outlive the object.
-#[allow(dead_code)] // Temporary (design §9 step 2): the module adopts it in step 3a.
 pub(crate) struct EventTarget<K> {
     pub(crate) class: u32,
     pub(crate) data: u64,
