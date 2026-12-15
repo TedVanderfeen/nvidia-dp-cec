@@ -21,7 +21,6 @@ mod fake;
 // test_registry) use these fakes and remove the `allow`s, also the one on
 // `fake::FakeHost`.
 #[cfg(test)]
-#[allow(dead_code)]
 mod fake_port;
 #[cfg(test)]
 mod fake_registrar;
@@ -39,6 +38,8 @@ mod test_ctl;
 mod test_discover;
 #[cfg(test)]
 mod test_edid;
+#[cfg(test)]
+mod test_engine;
 #[cfg(test)]
 mod test_pump;
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::shared::host::PciAddr;
 /// One report, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
-    DisplaySeen { now: u64, facts: DisplayFacts, edid: Vec<u8>, id: Option<AdapterId> },
+    DisplaySeen { now: u64, gpu: usize, facts: DisplayFacts, edid: Vec<u8>, id: Option<AdapterId> },
     ScanDone { now: u64, rescan_by: Option<u64> },
     Received { id: AdapterId, msg: Vec<u8> },
     TxDone { id: AdapterId, status: u32 },
@@ -65,7 +65,7 @@ impl FakePort {
 impl CecPort for FakePort {
     type Io<'a> = RefMut<'a, AdapterIo>;
 
-    fn display_seen(&mut self, now: u64, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
         let id = if self.waiting.contains(&(d.pci, d.display_id)) {
             None
         } else {
@@ -81,7 +81,7 @@ impl CecPort for FakePort {
                 }
             })
         };
-        self.reports.push(Report::DisplaySeen { now, facts: *d, edid: edid.to_vec(), id });
+        self.reports.push(Report::DisplaySeen { now, gpu, facts: *d, edid: edid.to_vec(), id });
         id
     }
 
