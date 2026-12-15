@@ -196,7 +196,6 @@ impl Registrar for ShimRegistrar {
             has_connector: conn.is_some(),
             drm_card_no: conn.map_or(0, |c| c.card_no),
             drm_connector_id: conn.map_or(0, |c| c.id),
-            has_pci: true,
             pci_domain: d.pci.domain,
             pci_bus: d.pci.bus,
             pci_devfn: d.pci.devfn,
@@ -221,12 +220,18 @@ impl Registrar for ShimRegistrar {
     }
 
     fn log(&self, level: Level, msg: core::fmt::Arguments<'_>) {
-        match level {
-            Level::Err => pr_err!("{}\n", msg),
-            Level::Warn => pr_warn!("{}\n", msg),
-            Level::Info => pr_info!("{}\n", msg),
-            Level::Debug => pr_debug!("{}\n", msg),
-        }
+        pr_log(level, msg);
+    }
+}
+
+/// One message of the shared code at `level` through `pr_*!` (the registrar and the kernel GPU
+/// access's `Host`).
+pub(crate) fn pr_log(level: Level, msg: core::fmt::Arguments<'_>) {
+    match level {
+        Level::Err => pr_err!("{}\n", msg),
+        Level::Warn => pr_warn!("{}\n", msg),
+        Level::Info => pr_info!("{}\n", msg),
+        Level::Debug => pr_debug!("{}\n", msg),
     }
 }
 

@@ -60,7 +60,7 @@ use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
 use crate::logic::registry::DisplayRegistry;
-use crate::registry::{Link, ShimRegistrar};
+use crate::registry::{pr_log, Link, ShimRegistrar};
 use crate::rm::{KernelRm, OpenError};
 use crate::shared::aux::AuxError;
 use crate::shared::engine::{
@@ -177,12 +177,7 @@ impl Clock for KernelHost {
 
 impl Host for KernelHost {
     fn log(&self, level: Level, msg: fmt::Arguments<'_>) {
-        match level {
-            Level::Err => pr_err!("{}\n", msg),
-            Level::Warn => pr_warn!("{}\n", msg),
-            Level::Info => pr_info!("{}\n", msg),
-            Level::Debug => pr_debug!("{}\n", msg),
-        }
+        pr_log(level, msg);
     }
 
     fn log_enabled(&self, level: Level) -> bool {
@@ -276,7 +271,7 @@ impl KernelGpuAccess {
 
     /// RM's `NV2080_NOTIFIERS_HOTPLUG` callback (atomic context, as
     /// [`KernelGpuAccess::on_dp_irq`]): rescan at once.
-    pub(crate) fn on_hotplug(&self, _gpu: usize) {
+    pub(crate) fn on_hotplug(&self) {
         self.signals.hotplug();
         self.kick();
     }

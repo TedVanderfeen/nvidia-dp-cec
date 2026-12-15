@@ -436,7 +436,7 @@ unsafe extern "C" fn event_callback(
             };
             access.on_dp_irq(ctx.gpu, display_id);
         }
-        EventKind::Hotplug => access.on_hotplug(ctx.gpu),
+        EventKind::Hotplug => access.on_hotplug(),
     }
 }
 

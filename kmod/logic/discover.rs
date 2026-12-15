@@ -29,8 +29,8 @@ use crate::shared::edid;
 /// `name`).
 pub(crate) const NAME_LEN: usize = 32;
 
-/// No physical address: `CEC_PHYS_ADDR_INVALID` (the shim asserts it as
-/// `NVDPCEC_PHYS_ADDR_INVALID`).
+/// No physical address: `CEC_PHYS_ADDR_INVALID`, which the shim passes
+/// through to `cec_s_phys_addr()`.
 pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
 
 /// How long an adapter's display must stay missing before the adapter is

@@ -47,7 +47,6 @@ static_assert(sizeof(struct nvdpcec_scan_done) == 8);
 static_assert(sizeof(struct nvdpcec_request) == 32);
 static_assert(sizeof(struct nvdpcec_event) == 32);
 static_assert(NVDPCEC_MAX_MSG == CEC_MAX_MSG_SIZE);
-static_assert(NVDPCEC_PHYS_ADDR_INVALID == CEC_PHYS_ADDR_INVALID);
 
 /* -------------------------------------------------------------- module */
 
@@ -164,10 +163,6 @@ struct nvdpcec_cec *nvdpcec_shim_cec_add(const struct nvdpcec_cec_desc *desc, vo
 	int ret;
 
 	/* cec_register_adapter() WARNs on a NULL parent */
-	if (!desc->has_pci) {
-		*err = -ENODEV;
-		return NULL;
-	}
 	pdev = pci_get_domain_bus_and_slot(desc->pci_domain, desc->pci_bus, desc->pci_devfn);
 	if (!pdev) {
 		*err = -ENODEV;

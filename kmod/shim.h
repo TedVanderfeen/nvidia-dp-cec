@@ -19,9 +19,6 @@
 
 #include "nvidia-dp-cec.h"
 
-/* No physical address (CEC_PHYS_ADDR_INVALID); module-internal, not uapi. */
-#define NVDPCEC_PHYS_ADDR_INVALID 0xffff
-
 /* -------------------------------------------------------------------------
  * Module parameter
  */
@@ -61,7 +58,7 @@ struct nvdpcec_cec_desc {
 	bool has_connector;    /* drm_* valid: CEC_CAP_CONNECTOR_INFO + DRM conn info */
 	u32 drm_card_no;
 	u32 drm_connector_id;
-	bool has_pci;          /* required: pci_* identify the GPU (sysfs parent) */
+	/* the GPU, the parent's parent in sysfs */
 	u32 pci_domain;
 	u32 pci_bus;
 	u32 pci_devfn;
@@ -71,8 +68,8 @@ struct nvdpcec_cec_desc {
  * Allocate and register a CEC adapter with caps CEC_CAP_DEFAULTS |
  * CEC_CAP_NEEDS_HPD plus what desc asks for (as drm_dp_cec_attach()). priv is
  * passed back to every nvdpcec_rs_adap_* call for this adapter. Returns NULL
- * and sets *err to a negative errno on failure: -ENODEV if has_pci is false
- * or the PCI device does not exist.
+ * and sets *err to a negative errno on failure: -ENODEV if the PCI device does
+ * not exist.
  *
  * The adapter's parent is an auxiliary device "nvidia_dp_cec.cec.N" under the
  * GPU, bound to this module's auxiliary driver. cec_register_adapter() takes
@@ -99,7 +96,7 @@ void nvdpcec_shim_cec_remove(struct nvdpcec_cec *cec);
  * call them while holding a lock that the nvdpcec_rs_adap_* callbacks take.
  */
 
-/* cec_s_phys_addr(adap, pa, false); NVDPCEC_PHYS_ADDR_INVALID unsets it. */
+/* cec_s_phys_addr(adap, pa, false); CEC_PHYS_ADDR_INVALID unsets it. */
 void nvdpcec_shim_cec_set_phys_addr(struct nvdpcec_cec *cec, u16 pa);
 
 /* cec_received_msg() for msg[0..len), len 1..NVDPCEC_MAX_MSG; others are dropped with a WARN. */

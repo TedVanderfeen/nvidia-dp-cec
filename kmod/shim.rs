@@ -27,7 +27,6 @@ pub(crate) struct CecDesc {
     pub(crate) has_connector: bool,
     pub(crate) drm_card_no: u32,
     pub(crate) drm_connector_id: u32,
-    pub(crate) has_pci: bool,
     pub(crate) pci_domain: u32,
     pub(crate) pci_bus: u32,
     pub(crate) pci_devfn: u32,
@@ -138,7 +137,9 @@ impl Cec {
         NonNull::new(raw).map(Cec).ok_or_else(|| Error::from_errno(err))
     }
 
-    /// `cec_s_phys_addr()`; `NVDPCEC_PHYS_ADDR_INVALID` unsets it.
+    /// `cec_s_phys_addr()`; [`PHYS_ADDR_INVALID`] unsets it.
+    ///
+    /// [`PHYS_ADDR_INVALID`]: crate::logic::discover::PHYS_ADDR_INVALID
     pub(crate) fn set_phys_addr(&self, pa: u16) {
         // SAFETY: `self.0` is registered until drop.
         unsafe { nvdpcec_shim_cec_set_phys_addr(self.0.as_ptr(), pa) };
