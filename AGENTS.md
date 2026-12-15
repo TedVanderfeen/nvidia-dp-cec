@@ -14,10 +14,6 @@ for context, and keep human-facing material there, not here.
 - Primary user: SteamOS on NVIDIA. Its CEC stack (cecd, steamos-manager,
   cec-audio-control) needs only a kernel `/dev/cecN` with DRM connector info
   (F9).
-- The CEC protocol (logical-address claiming, core messages, retries, timing)
-  belongs to the kernel CEC framework. Never reimplement it.
-- Record hardware-specific findings in
-  `docs/planning/implementation-tracker.md` under the test rig they came from.
 
 ## Architecture
 
@@ -25,10 +21,9 @@ One kernel module, `nvidia-dp-cec.ko`, in Rust plus a thin C shim (D18). It
 picks one of two backends at load time; the `backend` module parameter
 overrides the choice (`0` auto, `1` RM only, `2` helper only).
 
-- **RM backend:** open NVIDIA driver 565+ on an allowlisted branch
-  (565, 570, 575, 580, 590, 595, 610, 615, 620, 621). No userspace service.
-  - Resolves `nvidia_get_rm_ops()` with `symbol_get()` and performs the
-    version handshake (F17).
+- **RM backend:** used when the Minimums below are met. No userspace service.
+  - Gets the RM ops from `nvidia_get_rm_ops()` with the version handshake
+    (F17).
   - Builds the RM object tree: client → device (`NV01_DEVICE_0`) → display
     common (`NV04_DISPLAY_COMMON`, class `0x73`, parent is the *device*),
     plus the subdevice.
@@ -39,26 +34,24 @@ overrides the choice (`0` auto, `1` RM only, `2` helper only).
 - **Helper backend:** the closed driver, open drivers older than 565, and
   kCFI kernels. The module exposes `/dev/nvidia-dp-cec` (uapi v1,
   `include/uapi/`). The root helper in `src/` does the AUX I/O through the RM
-  ioctls on `/dev/nvidiactl`. Minimum driver 535 (D15).
+  ioctls on `/dev/nvidiactl`.
 
 Code split inside the module:
 - **Rust:** the RM client, adapter discovery, the tunneling pump, adapter
   state and the helper protocol. Keep the pump logic free of `kernel::` types
   so it builds and tests on the host.
-- **C shim:** only calls that take kernel C structs the prebuilt Rust bindings
-  lack: the CEC framework, DRM connector lookup and `drm_client` hotplug,
-  `symbol_get`/`symbol_put`, nvidia.ko's taint check, and the control
-  device's file operations. `kmod/shim.h` is the C ↔ Rust ABI.
+- **C shim:** the kernel C calls the prebuilt Rust bindings lack: the CEC
+  framework, DRM connector lookup, `symbol_get`/`symbol_put`, the taint
+  check, and the control device's file operations. `kmod/shim.h` is the
+  C ↔ Rust ABI.
 
-Project state: see the README's Status section and the tracker. M1–M2 (helper
-and the former C module) ran on the test rig; M5 (the Rust module) has not
-yet run on hardware; M4 (packaging) is not done.
+Project state: the README's Status section and the tracker.
 
 ## Minimums
 
 |Path|Driver|Kernel|
 |---|---|---|
-|RM backend|Open kernel modules 565+, allowlisted branch (D19)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20)|
+|RM backend|Open kernel modules, allowlisted branches 565, 570, 575, 580, 590, 595, 610, 615, 620, 621 (D19)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20)|
 |Helper backend|535+, open or closed (D15)|Same as the module|
 
 ## Layout
@@ -70,7 +63,7 @@ yet run on hardware; M4 (packaging) is not done.
 |`include/uapi/`|Versioned module ↔ helper interface, shared by `src/` and `kmod/`|
 |`include/nvrm/`|Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header|
 |`packaging/`|M4, not built yet: DKMS config, systemd unit, install script, SteamOS extras script|
-|`tools/`|`kernel-rustc.sh` (finds or fetches the kernel's exact rustc), `nvaux-probe.py` (read-only RM/AUX feasibility check), `bench/`|
+|`tools/`|`kernel-rustc.sh` (rule 7), `nvaux-probe.py` (read-only RM/AUX feasibility check), `bench/`|
 |`tests/`|Helper unit tests against a fake AUX/DPCD backend|
 |`docs/`|Human documentation; `docs/planning/` holds the implementation tracker|
 
@@ -121,8 +114,10 @@ yet run on hardware; M4 (packaging) is not done.
      `tools/kernel-rustc.sh` fetches that toolchain; never weaken the
      kernel's version check.
 8. **Keep responsibilities clean.**
-   - Neither backend makes CEC decisions: no address claiming, no replies,
-     no retries beyond what `TX_MESSAGE_INFO` encodes.
+   - The CEC protocol (logical-address claiming, core messages, retries,
+     timing) belongs to the kernel CEC framework. Neither backend makes CEC
+     decisions: no address claiming, no replies, no retries beyond what
+     `TX_MESSAGE_INFO` encodes.
    - The C shim holds no logic beyond marshalling to the kernel C APIs.
    - Any change to the module ↔ helper interface bumps the `include/uapi/`
      version.
@@ -143,8 +138,9 @@ yet run on hardware; M4 (packaging) is not done.
 ## Working practice
 
 - Record findings with evidence (command, driver version, output) in
-  `docs/planning/implementation-tracker.md` as you make them; update task
-  status there in the same change as the code.
+  `docs/planning/implementation-tracker.md` as you make them, under the test
+  rig they came from; update task status there in the same change as the
+  code.
 - When behaviour, requirements or status change in a way users see, update
   `README.md` and `docs/*.md` in the same change.
 - Reference sources:
@@ -162,7 +158,6 @@ yet run on hardware; M4 (packaging) is not done.
     no GPU needed; also run it with `CC=clang`. It also runs the host Rust
     tests of the module logic (`make test-rust`) when cargo is installed.
   - `python3 tools/nvaux-probe.py --help` must run anywhere.
-  - The helper's `probe` on real hardware is read-only.
   - `make -C kmod [KDIR=…] W=1` builds the module cleanly against the running
     kernel's headers (`LLVM=1` is added automatically on clang-built kernels)
     and against the test rig's SteamOS headers (GCC).
