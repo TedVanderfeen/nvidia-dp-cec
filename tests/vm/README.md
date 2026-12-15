@@ -63,7 +63,10 @@ filesystem read-only). Everything else lives in `$VMTEST_CACHE` (default `~/.cac
 | `logs/<kernel>.log` | the guest's full output |
 
 Each part is rebuilt when its pinned versions (or `debug.config`) change; delete the cache to
-start over. Building the debug kernel takes a few minutes on 16 cores.
+start over. The cache holds about 480 MB. On 16 cores, a run from an empty cache downloads about
+400 MB and builds the debug kernel in about 3 minutes; with the cache, the three plain kernels
+take about 1 minute each and the debug kernel about 10 (most of it the 20 cycles under
+`CONFIG_DEBUG_KOBJECT_RELEASE`).
 
 ## Environment
 

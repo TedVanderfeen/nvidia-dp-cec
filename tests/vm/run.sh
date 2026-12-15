@@ -140,9 +140,9 @@ distro() { # LABEL URL RELEASE DEBS...
 		bsdtar -xOf "$k/debs/$d" 'data.tar*' | bsdtar -xf - -C "$k/root"
 	done
 	[ -e "$k/root/lib" ] || ln -s usr/lib "$k/root/lib"
-	# header trees refer to themselves by their installed path
-	{ grep -rlF --include=Makefile "/usr/src/" "$k/root/usr/src" || true; } |
-		xargs -r sed -i "s|/usr/src/|$k/root/usr/src/|g"
+	# Debian's header tree includes its common half by its installed path
+	find "$k/root/usr/src" -mindepth 2 -maxdepth 2 -name Makefile |
+		xargs -r sed -i "s|^include /usr/src/|include $k/root/usr/src/|"
 	prune_mods "$k/root" "$rel"
 	rm -rf "$k/debs" "$k/root/usr/share"
 	echo "$*" >"$k/.stamp"
@@ -164,8 +164,9 @@ debug_kernel() {
 		for o in CEC_CORE=m AUXILIARY_BUS=y DEBUG_KOBJECT_RELEASE=y KASAN=y PROVE_LOCKING=y; do
 			grep -qx "CONFIG_$o" .config || die "debug.config: CONFIG_$o did not stick"
 		done
-		[ "$(make -s kernelrelease)" = "$DEBUG_REL" ] || die "release is not $DEBUG_REL"
 		make -s -j"$JOBS" bzImage modules
+		[ "$(cat include/config/kernel.release)" = "$DEBUG_REL" ] ||
+			die "release is not $DEBUG_REL"
 		rm -rf "$k"
 		mkdir -p "$k/root/boot"
 		make -s modules_install INSTALL_MOD_PATH="$k/root" INSTALL_MOD_STRIP=1
@@ -179,26 +180,28 @@ debug_kernel() {
 	echo "$want" >"$k/.stamp"
 }
 
-# LABEL -> "IMAGE KDIR" for the kernel, fetching or building it first
+# LABEL -> IMG (kernel image) and KDIR (its module build tree), fetching or building it first
 kernel() {
 	case $1 in
 	ubuntu-5.15)
 		distro "$1" "$UBUNTU" "$UBUNTU_REL" "${UBUNTU_DEBS[@]}"
-		echo "$C/k/$1/root/boot/vmlinuz-$UBUNTU_REL $C/k/$1/root/usr/src/linux-headers-$UBUNTU_REL"
+		IMG=$C/k/$1/root/boot/vmlinuz-$UBUNTU_REL
+		KDIR=$C/k/$1/root/usr/src/linux-headers-$UBUNTU_REL
 		;;
 	debian-6.12)
 		distro "$1" "$DEBIAN" "$DEBIAN_REL" "${DEBIAN_DEBS[@]}"
-		echo "$C/k/$1/root/boot/vmlinuz-$DEBIAN_REL $C/k/$1/root/usr/src/linux-headers-$DEBIAN_REL"
+		IMG=$C/k/$1/root/boot/vmlinuz-$DEBIAN_REL
+		KDIR=$C/k/$1/root/usr/src/linux-headers-$DEBIAN_REL
 		;;
 	host)
-		local rel
-		rel=$(uname -r)
-		[ -r "/usr/lib/modules/$rel/vmlinuz" ] || die "host: no readable /usr/lib/modules/$rel/vmlinuz"
-		echo "/usr/lib/modules/$rel/vmlinuz /usr/lib/modules/$rel/build"
+		IMG=/usr/lib/modules/$(uname -r)/vmlinuz
+		KDIR=/usr/lib/modules/$(uname -r)/build
+		[ -r "$IMG" ] || die "host: no readable $IMG"
 		;;
 	debug)
 		debug_kernel
-		echo "$C/kdebug/root/boot/vmlinuz-$DEBUG_REL $C/kdebug/build"
+		IMG=$C/kdebug/root/boot/vmlinuz-$DEBUG_REL
+		KDIR=$C/kdebug/build
 		;;
 	*) die "unknown kernel $1 (ubuntu-5.15 debian-6.12 host debug)" ;;
 	esac
@@ -257,19 +260,19 @@ matrix() {
 }
 
 main() {
-	local labels=("$@") lab img kdir ko
+	local labels=("$@") lab ko
 	[ ${#labels[@]} -gt 0 ] || labels=(ubuntu-5.15 debian-6.12 host debug)
 	[ -e /dev/kvm ] || die "/dev/kvm missing"
 	mkdir -p "$C/logs"
 	tools
 	export PATH="$C/bin:$C/venv/bin:$C/xbin:$PATH"
 	for lab in "${labels[@]}"; do
-		read -r img kdir < <(kernel "$lab") || die "$lab: no kernel"
-		log "$lab: module against $kdir"
-		ko=$(build_module "$lab" "$kdir") || die "$lab: module build failed"
-		log "$lab: booting $img"
+		kernel "$lab"
+		log "$lab: module against $KDIR"
+		ko=$(build_module "$lab" "$KDIR") || die "$lab: module build failed"
+		log "$lab: booting $IMG"
 		rm -f "$C/logs/$lab.log"
-		boot "$lab" "$img" "$ko"
+		boot "$lab" "$IMG" "$ko"
 	done
 	matrix "${labels[@]}"
 }
