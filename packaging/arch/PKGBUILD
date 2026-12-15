@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+# shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
+# Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+#
+# Arch Linux packages for nvidia-dp-cec, built from this checkout (tracker
+# D22): run makepkg in packaging/arch. It packages the committed HEAD;
+# uncommitted changes are not included.
+#
+#   nvidia-dp-cec-dkms    the module through DKMS (backend=rm), the
+#                         nvidia-dp-cec-check command and its pacman hook,
+#                         and the TV volume drop-in unit
+#   nvidia-dp-cec-helper  the helper backend: helper, unit, udev rule and
+#                         backend=helper in modprobe.d; only where
+#                         nvidia-dp-cec-check says so (closed driver, a
+#                         branch the module does not list, or kernel CFI)
+
+_repo() {
+	git -C "${startdir:-.}" rev-parse --show-toplevel
+}
+
+pkgbase=nvidia-dp-cec
+pkgname=(nvidia-dp-cec-dkms nvidia-dp-cec-helper)
+# r<commits>.<hash> of HEAD, as packaging/common.sh's pkg_version. Computed
+# here rather than in pkgver(), which would rewrite this tracked file.
+pkgver=$(printf 'r%s.%s' "$(git -C "$(_repo)" rev-list --count HEAD)" \
+	"$(git -C "$(_repo)" rev-parse --short HEAD)")
+pkgrel=1
+pkgdesc='HDMI-CEC for NVIDIA GPUs through DisplayPort to HDMI adapters'
+arch=(x86_64)
+url='https://github.com/TedVanderfeen/nvidia-dp-cec'
+license=('MIT')
+makedepends=(git)
+options=(!debug)
+
+prepare() {
+	rm -rf "$pkgbase"
+	mkdir "$pkgbase"
+	git -C "$(_repo)" archive --format=tar HEAD | tar -x -C "$pkgbase"
+}
+
+build() {
+	cd "$pkgbase"
+	# dynamic: Arch has the C library the helper links (tracker P1)
+	make
+}
+
+check() {
+	cd "$pkgbase"
+	make test
+}
+
+package_nvidia-dp-cec-dkms() {
+	pkgdesc+=' (kernel module, DKMS)'
+	# sources and scripts only; kernel-rustc.sh fetches x86_64 toolchains, a
+	# matching system rustc works on any architecture
+	arch=(any)
+	license=('GPL-2.0-only OR MIT' 'MIT')
+	# tools/kernel-rustc.sh fetches the kernel's exact rustc: curl, zstd,
+	# tar; it checks signatures with pacman's gpg keyring
+	depends=(dkms bash kmod curl zstd tar gnupg)
+	install=nvidia-dp-cec-dkms.install
+
+	cd "$pkgbase"
+	local src="$pkgdir/usr/src/$pkgbase-$pkgver"
+	install -d "$src/tools"
+	cp -r --no-preserve=ownership kmod include "$src/"
+	install -m 0644 tools/kernel-rustc.sh "$src/tools/"
+	sed "s/@PKGVER@/$pkgver/" packaging/arch/dkms.conf >"$src/dkms.conf"
+
+	install -Dm 0755 packaging/nvidia-dp-cec-check "$pkgdir/usr/bin/nvidia-dp-cec-check"
+	install -Dm 0644 packaging/backend.sh "$pkgdir/usr/lib/nvidia-dp-cec/backend.sh"
+	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-check.hook \
+		"$pkgdir/usr/share/libalpm/hooks/90-nvidia-dp-cec-check.hook"
+	echo nvidia_dp_cec | install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/nvidia-dp-cec.conf"
+
+	install -Dm 0644 packaging/arch/nvidia-dp-cec-volume@.service \
+		"$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-volume@.service"
+	install -Dm 0644 packaging/90-nvidia-dp-cec-volume.conf \
+		"$pkgdir/usr/share/nvidia-dp-cec/90-nvidia-dp-cec-volume.conf"
+
+	install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/nvidia-dp-cec-dkms/LICENSE"
+}
+
+package_nvidia-dp-cec-helper() {
+	pkgdesc+=' (helper backend)'
+	depends=(glibc "nvidia-dp-cec-dkms=$pkgver-$pkgrel")
+	install=nvidia-dp-cec-helper.install
+
+	cd "$pkgbase"
+	install -Dm 0755 build/nvidia-dp-cec-helper "$pkgdir/usr/bin/nvidia-dp-cec-helper"
+	# RestartSec=5: five failed starts take 25 s, past systemd's 10 s start
+	# limit, while /dev/nvidiactl is still missing at boot (tracker P3)
+	sed -e 's|@HELPER@|/usr/bin/nvidia-dp-cec-helper|' -e 's|^RestartSec=2$|RestartSec=5|' \
+		packaging/nvidia-dp-cec-helper.service >nvidia-dp-cec-helper.service
+	grep -qx 'RestartSec=5' nvidia-dp-cec-helper.service
+	install -Dm 0644 nvidia-dp-cec-helper.service \
+		"$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-helper.service"
+	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-helper.rules \
+		"$pkgdir/usr/lib/udev/rules.d/90-nvidia-dp-cec-helper.rules"
+	echo 'options nvidia_dp_cec backend=helper' |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modprobe.d/nvidia-dp-cec-helper.conf"
+
+	install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/nvidia-dp-cec-helper/LICENSE"
+}

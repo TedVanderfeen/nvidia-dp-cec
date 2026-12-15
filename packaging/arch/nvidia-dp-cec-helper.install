@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-helper scriptlet. The helper service starts from a udev rule
+# when the module's control device /dev/nvidia-dp-cec appears, which needs
+# the module loaded with backend=helper (this package's modprobe.d file).
+
+_reload_hint() {
+	[ -d /sys/module/nvidia_dp_cec ] || return 0
+	echo "==> nvidia_dp_cec is loaded with backend=$(cat /sys/module/nvidia_dp_cec/parameters/backend)."
+	echo "    Reboot, or stop cecd and cec-audio-control (they hold /dev/cecN open) and run:"
+	echo "      sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec"
+}
+
+post_install() {
+	echo "==> nvidia-dp-cec now uses backend=helper (/usr/lib/modprobe.d/nvidia-dp-cec-helper.conf)"
+	echo "    from the next module load; the helper service starts with it."
+	_reload_hint
+}
+
+post_upgrade() {
+	[ -d /run/systemd/system ] || return 0
+	systemctl try-restart nvidia-dp-cec-helper.service
+}
+
+pre_remove() {
+	[ -d /run/systemd/system ] || return 0
+	systemctl disable --now nvidia-dp-cec-helper.service 2>/dev/null || true
+}
+
+post_remove() {
+	echo "==> nvidia-dp-cec uses backend=rm from the next module load."
+	_reload_hint
+}

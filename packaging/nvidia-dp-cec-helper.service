@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # nvidia-dp-cec helper backend: DisplayPort AUX I/O for nvidia-dp-cec.ko.
-# Installed by packaging/install.sh or packaging/steamos/install.sh only when
-# the module is configured for the helper backend, with the helper's path.
+# Installed by packaging/steamos/install.sh or the nvidia-dp-cec-helper
+# package only for the helper backend, with the helper's path.
 #
 # The helper needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA

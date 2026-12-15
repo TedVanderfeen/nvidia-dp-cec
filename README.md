@@ -15,7 +15,7 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
   resume, standby on suspend, TV remote as input, TV/AVR volume). SteamOS's CEC
   stack (cecd, steamos-manager, cec-audio-control) works unchanged once
   `/dev/cecN` exists; TV volume also needs a WirePlumber drop-in for the
-  NVIDIA HDMI audio card, which the installer adds.
+  NVIDIA HDMI audio card, which the SteamOS installer adds.
 - **Everywhere:** `cec-ctl`, libcec and the applications built on it, such as
   Kodi.
 
@@ -62,9 +62,9 @@ framework, with its DRM connector and the TV's physical address from the
 EDID. The framework handles the CEC protocol; the module only moves messages
 between the framework and the adapter registers.
 
-The module reaches the registers in one of two ways, chosen once by the
-installer from the driver and the kernel (see Requirements); the module
-never switches at run time:
+The module reaches the registers in one of two ways, chosen once at install
+time from the driver and the kernel (see Requirements); the module never
+switches at run time:
 
 - **RM backend:** the module calls the NVIDIA driver's Resource Manager
   itself. Nothing runs in userspace.
@@ -80,7 +80,7 @@ Details, including how the module stays out of the NVIDIA driver's way:
 |---|---|
 |Helper (`src/`)|Done (below)|
 |Kernel module (Rust, both backends)|Runs on the test rig with both backends; checks still open (below)|
-|Packaging (install scripts with DKMS, SteamOS install)|Written and dry-run tested; not yet run on the test rig|
+|Packaging (SteamOS install script, Arch packages with DKMS)|SteamOS script dry-run tested, on-rig test in progress; Arch packages build and their DKMS build is tested, not yet installed on a machine|
 
 Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
 CH7218 adapter, TCL TV) with the Rust module, using the in-kernel RM backend
@@ -121,24 +121,30 @@ Progress, and every decision and finding with its evidence:
 
 ## Installing
 
-There are no distribution packages yet; the install scripts build the
-module for your kernel, pick the backend and set everything up. Each takes
-`--dry-run` to show its decision and changes first.
-
-SteamOS, as the `deck` user (it asks for sudo; run it again after each
-SteamOS update that brings a new kernel):
+SteamOS, as the `deck` user (it asks for sudo; `--dry-run` shows its
+decision and changes first; run it again after each SteamOS update that
+brings a new kernel):
 
 ```bash
 packaging/steamos/install.sh
 packaging/steamos/uninstall.sh      # remove
 ```
 
-Other distributions (DKMS when installed):
+Arch Linux and derivatives (CachyOS, …): two packages built from this
+checkout, the module through DKMS (rebuilt for every kernel) and, only where
+the closed driver, an unlisted driver branch or a kCFI kernel needs it, the
+helper. `nvidia-dp-cec-check`, run by a pacman hook, says which applies:
 
 ```bash
-sudo packaging/install.sh
-sudo packaging/uninstall.sh         # remove
+cd packaging/arch
+makepkg -s
+sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-dkms-)"
+sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-helper-)"   # only if the check says so
 ```
+
+Other distributions: not yet. Fedora's and Bazzite's kernel headers lack the
+Rust metadata the module builds against, and Debian's and Ubuntu's are
+unchecked.
 
 What goes where, updating, TV volume and Secure Boot (MOK signing):
 [`docs/install.md`](docs/install.md).

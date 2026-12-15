@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # shellcheck shell=bash disable=SC2034 # globals for the scripts that source this file
 #
-# Shared by packaging/install.sh, packaging/uninstall.sh and
-# packaging/steamos/{install,uninstall}.sh (sourced; bash). The caller sets
-# PROG and, when it runs as a normal user, SUDO=sudo.
+# Shared by packaging/steamos/{install,uninstall}.sh (sourced; bash). The
+# caller sets PROG and, when it runs as a normal user, SUDO=sudo.
 
 NAME=nvidia-dp-cec
 MODNAME=nvidia_dp_cec
@@ -15,6 +14,8 @@ WP_CONF=90-nvidia-dp-cec-volume.conf
 CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 PACKAGING=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRCDIR=$(dirname "$PACKAGING")
+# shellcheck source=packaging/backend.sh
+. "$PACKAGING/backend.sh"
 
 DRY_RUN=0
 SUDO=${SUDO-}
@@ -105,31 +106,6 @@ usage() {
 	awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
 }
 
-# remove_plain_modules: modules from plain installs, for every kernel
-remove_plain_modules() {
-	local f kv
-	for f in /lib/modules/*/updates/nvidia-dp-cec.ko*; do
-		[ -e "$f" ] || continue
-		kv=${f#/lib/modules/}
-		kv=${kv%%/*}
-		remove "$f"
-		priv depmod -a "$kv"
-	done
-}
-
-# remove_dkms [KEEP]: every DKMS version of the module and its source, except
-# the source directory KEEP
-remove_dkms() {
-	local d
-	for d in /usr/src/"$NAME"-*; do
-		[ -d "$d" ] && [ "$d" != "${1-}" ] || continue
-		if command -v dkms >/dev/null; then
-			priv dkms remove "$NAME/${d#/usr/src/"$NAME"-}" --all || true
-		fi
-		remove "$d"
-	done
-}
-
 # parse_common_option ARGS...: handles an option shared by the scripts and
 # sets NSHIFT to the number of arguments it used (0: not a common option)
 parse_common_option() {
@@ -189,73 +165,16 @@ check_kdir() {
 		die "the headers in $1 lack the kernel's Rust metadata (rust/*.rmeta)"
 }
 
-# copy_sources DEST [PATH...]: the source files the module (and with the
-# default paths, the helper) builds from, without build output
+# copy_sources DEST: the source files the module and the helper build from,
+# without build output
 copy_sources() {
 	local dest=$1
-	shift
-	[ $# -gt 0 ] || set -- kmod include tools/kernel-rustc.sh src Makefile
 	mkdir -p "$dest"
-	(cd "$SRCDIR" && find "$@" -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' \
+	(cd "$SRCDIR" && find kmod include tools/kernel-rustc.sh src Makefile -type f \
+		\( -name '*.rs' -o -name '*.c' -o -name '*.h' \
 		-o -name Kbuild -o -name Makefile -o -name '*.sh' \) \
 		! -name '.*' ! -name '*.mod.c' -print0 |
 		xargs -0 cp --parents -t "$dest")
-}
-
-# build_module SRC KDIR LOG: make -C SRC/kmod for KDIR, output in LOG
-build_module() {
-	say "building the module for $(basename "$(dirname "$2")") (log: $3)"
-	make -C "$1/kmod" KDIR="$2" -j"$(nproc)" >"$3" 2>&1 || {
-		tail -n 30 "$3" >&2
-		die "module build failed (full log: $3)"
-	}
-}
-
-in_list() {
-	case ",$2," in
-	*",$1,"*) return 0 ;;
-	esac
-	return 1
-}
-
-# decide_backend KO KVER KDIR: sets BACKEND and REASON (install-time decision,
-# tracker D21): the RM backend for the open driver on a branch the module
-# allowlists, on a kernel without kCFI; the helper backend otherwise.
-decide_backend() {
-	local ko=$1 kver=$2 kdir=$3 branches license version loaded major
-	if [ -n "$FORCE_BACKEND" ]; then
-		BACKEND=$FORCE_BACKEND
-		REASON="--backend $FORCE_BACKEND given"
-		return
-	fi
-	branches=$(modinfo -F nvidia_branches "$ko") || die "modinfo $ko failed"
-	[ -n "$branches" ] || die "$ko has no nvidia_branches field; is it an old build?"
-	license=$(modinfo -k "$kver" -F license nvidia 2>/dev/null) ||
-		die "no NVIDIA kernel module for kernel $kver (modinfo -k $kver nvidia).
-  Install the NVIDIA driver first, or choose with --backend rm|helper."
-	version=$(modinfo -k "$kver" -F version nvidia)
-	if [ "$kver" = "$(uname -r)" ] && [ -r /sys/module/nvidia/version ]; then
-		loaded=$(cat /sys/module/nvidia/version)
-		if [ -z "$version" ]; then
-			version=$loaded
-		elif [ "$loaded" != "$version" ]; then
-			say "warning: NVIDIA driver $loaded is loaded, $version is installed: deciding for $version (reboot after this)"
-		fi
-	fi
-	major=${version%%.*}
-	if [ "$license" != "Dual MIT/GPL" ]; then
-		BACKEND=helper
-		REASON="closed NVIDIA driver $version (license \"$license\"); the in-kernel RM backend needs the open kernel modules"
-	elif ! in_list "$major" "$branches"; then
-		BACKEND=helper
-		REASON="open NVIDIA driver $version: branch $major is not one the module supports in-kernel ($branches)"
-	elif grep -Eq '^CONFIG_CFI(_CLANG)?=y' "$kdir/.config"; then
-		BACKEND=helper
-		REASON="kernel $kver has kernel CFI (CONFIG_CFI), which the in-kernel RM calls cannot pass"
-	else
-		BACKEND="rm"
-		REASON="open NVIDIA driver $version, branch $major supported, no kernel CFI"
-	fi
 }
 
 secure_boot_enabled() {
@@ -427,18 +346,13 @@ start_volume() {
 	fi
 }
 
-# install_helper_unit HELPER [STEAMOS_DIR]: the hardened unit for the helper
-# backend. On SteamOS the helper lives under /home, which the unit otherwise
-# hides; only its directory is made visible, read-only.
+# install_helper_unit HELPER DIR: the hardened unit for the helper backend.
+# On SteamOS the helper lives under /home, which the unit otherwise hides;
+# only its directory DIR is made visible, read-only.
 install_helper_unit() {
-	local helper=$1 homedir=${2-}
-	if [ -n "$homedir" ]; then
-		sed -e "s|@HELPER@|$helper|g" \
-			-e "s|^ProtectHome=yes\$|ProtectHome=tmpfs\nBindReadOnlyPaths=$homedir|" \
-			"$PACKAGING/$HELPER_UNIT"
-	else
-		sed -e "s|@HELPER@|$helper|g" "$PACKAGING/$HELPER_UNIT"
-	fi | put "/etc/systemd/system/$HELPER_UNIT" 0644
+	sed -e "s|@HELPER@|$1|g" \
+		-e "s|^ProtectHome=yes\$|ProtectHome=tmpfs\nBindReadOnlyPaths=$2|" \
+		"$PACKAGING/$HELPER_UNIT" | put "/etc/systemd/system/$HELPER_UNIT" 0644
 }
 
 remove_helper_unit() {

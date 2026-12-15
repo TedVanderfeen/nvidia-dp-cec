@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-dkms: the WirePlumber drop-in for TV volume over HDMI-CEC
+# (tracker F48), for SteamOS's cec-audio-control. The instance names the
+# desktop user whose cec-audio-control socket WirePlumber uses:
+#
+#   sudo systemctl enable --now nvidia-dp-cec-volume@USER.service
+#
+# The drop-in hands the volume to the TV (default-sink-volume = 1.0), which
+# only works with CEC, so it exists only while the module is loaded: at boot
+# this writes it if nvidia-dp-cec.ko is loaded and removes it otherwise (a
+# kernel the module was not built for); stopping removes it. Removing the
+# package stops and disables every instance. Enable one instance only: the
+# drop-in names one user's socket, as in Valve's own profile.
+
+[Unit]
+Description=nvidia-dp-cec: TV volume over HDMI-CEC for %i (WirePlumber drop-in while the module is loaded)
+ConditionPathExists=/usr/lib/systemd/user/cec-audio-control.socket
+After=systemd-modules-load.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'if [ -d /sys/module/nvidia_dp_cec ]; then uid=$$(id -u "$$3") && sed "s/@UID@/$$uid/g" "$$1" | install -D -m 0644 /dev/stdin "$$2"; else rm -f "$$2"; fi' sh /usr/share/nvidia-dp-cec/90-nvidia-dp-cec-volume.conf /etc/wireplumber/wireplumber.conf.d/90-nvidia-dp-cec-volume.conf %i
+# A running WirePlumber reads drop-ins only at start (not running yet at boot)
+ExecStartPost=-/usr/bin/systemctl --user -M %i@ try-restart wireplumber.service
+ExecStop=/bin/rm -f /etc/wireplumber/wireplumber.conf.d/90-nvidia-dp-cec-volume.conf
+
+[Install]
+WantedBy=multi-user.target

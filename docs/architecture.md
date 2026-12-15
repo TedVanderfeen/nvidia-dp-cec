@@ -37,11 +37,13 @@ lookup and hotplug, `symbol_get`) and contains no logic of its own.
 
 ## Backends
 
-The installer picks the backend once, when it installs the module, and
-writes it to `/etc/modprobe.d/nvidia-dp-cec.conf` as
-`options nvidia_dp_cec backend=rm` or `backend=helper`. With the RM backend
-only the module is installed; with the helper backend the helper and its
-systemd unit are installed too. To decide, it checks:
+The backend is chosen once, at install time. With the RM backend only the
+module is installed; with the helper backend the helper and its systemd
+unit are installed too, together with `options nvidia_dp_cec backend=helper`
+in modprobe.d. The SteamOS installer decides by itself and passes the
+backend on the module's command line. On Arch the choice is whether to
+install the `nvidia-dp-cec-helper` package, and `nvidia-dp-cec-check` (run by
+a pacman hook) prints the decision. Either way it checks:
 
 - the driver: the open kernel modules (`modinfo -F license nvidia` is
   `Dual MIT/GPL`) on a branch listed by `modinfo -F nvidia_branches` on the
@@ -53,7 +55,7 @@ If both hold it picks the RM backend, otherwise the helper backend.
 The module never switches backends at run time. Without the parameter
 (e.g. a manual `insmod`) it uses the RM backend. With `backend=rm` on a
 system that can't use it, the load fails and the kernel log names the cause
-and says to re-run the installer: the closed driver's proprietary taint
+and says to re-run the installer (on Arch: run `nvidia-dp-cec-check`): the closed driver's proprietary taint
 (`EPERM`), nvidia.ko not loaded or too old (`ENOENT`), a driver branch the
 module has not been checked against or a kCFI kernel (`EOPNOTSUPP`). Any
 value other than `rm` or `helper` fails with `EINVAL`.

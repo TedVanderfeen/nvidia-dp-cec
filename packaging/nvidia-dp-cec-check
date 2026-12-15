@@ -1,0 +1,98 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Usage: nvidia-dp-cec-check [-k RELEASE]
+#
+# Prints which backend of nvidia-dp-cec.ko applies on this machine and why,
+# and whether the installed packages match (tracker D21, D22). It decides for
+# every installed kernel the module is built for (-k: only RELEASE), from the
+# module's nvidia_branches modinfo field, the NVIDIA driver's license and
+# version, and the kernel's CFI setting:
+#  - backend=rm, nvidia-dp-cec-dkms alone: the open NVIDIA kernel modules on
+#    a branch the module supports, on a kernel without kernel CFI;
+#  - backend=helper, also nvidia-dp-cec-helper: otherwise. If the kernels
+#    disagree, the helper backend, which works on all of them.
+# A pacman hook runs it after DKMS builds the module and after every change
+# of an nvidia* package.
+#
+# Exit status: 0 as configured, 1 a package change is needed, 2 nothing to
+# decide (module not built, no NVIDIA driver).
+set -euo pipefail
+
+PROG=nvidia-dp-cec-check
+MODULES=/usr/lib/modules
+FORCE_BACKEND=
+
+say() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+die() {
+	say "error: $*"
+	exit 2
+}
+
+# backend.sh next to this script in a checkout, else the installed one
+lib=$(dirname "$(readlink -f "$0")")/backend.sh
+[ -r "$lib" ] || lib=/usr/lib/nvidia-dp-cec/backend.sh
+# shellcheck source=packaging/backend.sh
+. "$lib"
+
+kvers=()
+case ${1-} in
+-k) kvers=("${2:?-k takes a kernel release}") ;;
+'')
+	for d in "$MODULES"/*/kernel; do
+		[ -d "$d" ] || continue
+		d=${d%/kernel}
+		kvers+=("${d##*/}")
+	done
+	;;
+*)
+	sed -n '4p' "$0" | sed 's/^# //' >&2
+	exit 2
+	;;
+esac
+
+rm=() helper=()
+for kver in "${kvers[@]}"; do
+	if ! ko=$(modinfo -k "$kver" -n nvidia_dp_cec 2>/dev/null); then
+		printf '%s: nvidia-dp-cec is not built for this kernel (dkms status nvidia-dp-cec)\n' "$kver"
+	elif ! modinfo -k "$kver" -F license nvidia >/dev/null 2>&1; then
+		printf '%s: no NVIDIA kernel module\n' "$kver"
+	elif [ ! -r "$MODULES/$kver/build/.config" ]; then
+		printf '%s: no kernel headers (%s)\n' "$kver" "$MODULES/$kver/build"
+	else
+		decide_backend "$ko" "$kver" "$MODULES/$kver/build"
+		printf '%s: backend=%s: %s\n' "$kver" "$BACKEND" "$REASON"
+		if [ "$BACKEND" = rm ]; then rm+=("$kver"); else helper+=("$kver"); fi
+	fi
+done
+[ ${#rm[@]} -gt 0 ] || [ ${#helper[@]} -gt 0 ] || die "no kernel to decide for"
+
+need="rm"
+if [ ${#helper[@]} -gt 0 ]; then
+	need=helper
+	[ ${#rm[@]} -eq 0 ] ||
+		echo "The kernels disagree; the helper backend works on all of them."
+fi
+# what modprobe applies: the last backend= of the options lines, default rm
+configured=$(modprobe -c 2>/dev/null | awk '$1 == "options" && $2 == "nvidia_dp_cec" {
+	for (i = 3; i <= NF; i++) if ($i ~ /^backend=/) b = substr($i, 9) } END { print b }')
+configured=${configured:-rm}
+
+status=0
+if [ "$need" = "$configured" ]; then
+	echo "Configured: backend=$configured, as needed."
+elif [ "$need" = helper ]; then
+	echo "Configured: backend=$configured. Install nvidia-dp-cec-helper (built with nvidia-dp-cec-dkms, docs/install.md)."
+	status=1
+else
+	echo "Configured: backend=$configured. The RM backend applies: remove nvidia-dp-cec-helper (pacman -R nvidia-dp-cec-helper), unless you chose the helper on purpose."
+	status=1
+fi
+loaded=$(cat /sys/module/nvidia_dp_cec/parameters/backend 2>/dev/null) || loaded=
+if [ -n "$loaded" ] && [ "$loaded" != "$configured" ]; then
+	echo "The loaded module runs backend=$loaded; reboot, or stop cecd and cec-audio-control and run: sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec"
+fi
+exit "$status"

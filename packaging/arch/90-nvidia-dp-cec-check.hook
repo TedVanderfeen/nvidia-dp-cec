@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-dkms: print which backend applies after a change to the
+# NVIDIA driver or to nvidia-dp-cec itself (tracker D22). Runs after Arch's
+# 70-dkms-install.hook, so the module for every kernel is built by then.
+# Silent when the transaction removed nvidia-dp-cec-dkms itself.
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = nvidia*
+Target = linux*-nvidia*
+
+[Action]
+Description = Checking the nvidia-dp-cec backend...
+When = PostTransaction
+Exec = /bin/sh -c '[ ! -x /usr/bin/nvidia-dp-cec-check ] || /usr/bin/nvidia-dp-cec-check || true'

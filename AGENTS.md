@@ -18,10 +18,13 @@ for context, and keep human-facing material there, not here.
 ## Architecture
 
 One kernel module, `nvidia-dp-cec.ko`, in Rust plus a thin C shim (D18), with
-two backends. The installer picks one once (D21), from the module's
-`nvidia_branches` modinfo field, the driver type and branch, and the kernel's
-kCFI setting, and writes `options nvidia_dp_cec backend=rm|helper` to
-modprobe.d. The module never switches at run time.
+two backends. One is chosen once at install time (D21, D22), from the
+module's `nvidia_branches` modinfo field, the driver type and branch, and
+the kernel's kCFI setting (`packaging/backend.sh`): the SteamOS script
+decides and passes `backend=` to `insmod`; on Arch, installing
+`nvidia-dp-cec-helper` sets `options nvidia_dp_cec backend=helper` and
+`nvidia-dp-cec-check` prints the decision. The module never switches at run
+time.
 
 - **`backend` parameter** (string, read-only): `rm` (default) or `helper`.
   Anything else, including the removed `0`/`1`/`2` and `auto`, fails the load
@@ -80,7 +83,7 @@ Project state: the README's Status section and the tracker.
 |`kmod/`|Kernel module (`Dual MIT/GPL`). Rust: `nvidia_dp_cec.rs` (crate root, backend choice, CEC callbacks), `rm_backend.rs`, `helper.rs`, `wq.rs` (workqueue), `shim.rs` (Rust side of `shim.h`), `logic/` (`core`-only logic, host-tested), `rm/` (in-kernel RM ABI and calls). C shim: `shim.c`, `shim.h`|
 |`include/uapi/`|Versioned module ↔ helper interface, shared by `src/` and `kmod/`|
 |`include/nvrm/`|Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header|
-|`packaging/`|M4 install scripts (`packaging/README.md`): `install.sh`/`uninstall.sh` (DKMS or plain install) with shared `common.sh`, `dkms.conf`, unit and drop-in templates (`nvidia-dp-cec-helper.service`, `nvidia-dp-cec-volume.service`, `90-nvidia-dp-cec-volume.conf`); `steamos/`: `install.sh`/`uninstall.sh`, podman `Containerfile`, `nvidia-dp-cec-load.service`|
+|`packaging/`|M4 (`packaging/README.md`, D22): `arch/`: split `PKGBUILD` (`nvidia-dp-cec-dkms`, `nvidia-dp-cec-helper`), `dkms.conf`, scriptlets, pacman hook, udev rule, volume template unit; `steamos/`: `install.sh`/`uninstall.sh` with `common.sh`, podman `Containerfile`, `nvidia-dp-cec-load.service`; shared: `backend.sh` (the D21 decision), `nvidia-dp-cec-check`, unit and drop-in templates (`nvidia-dp-cec-helper.service`, `nvidia-dp-cec-volume.service`, `90-nvidia-dp-cec-volume.conf`). Other distributions: none yet|
 |`tools/`|`kernel-rustc.sh` (rule 7), `nvaux-probe.py` (read-only RM/AUX feasibility check), `bench/`|
 |`tests/`|Helper unit tests against a fake AUX/DPCD backend; `tests/kmod-logic/`: host cargo tests of `kmod/logic` (`make test-rust`)|
 |`docs/`|Human documentation; `docs/planning/` holds the implementation tracker|

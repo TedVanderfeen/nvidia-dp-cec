@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-helper: start the helper whenever nvidia-dp-cec.ko (backend=helper)
+# creates its control device, at boot and after any later module load.
+SUBSYSTEM=="misc", KERNEL=="nvidia-dp-cec", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nvidia-dp-cec-helper.service"
