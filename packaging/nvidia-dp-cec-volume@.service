@@ -9,9 +9,10 @@
 # only works with CEC, so it exists only while the module is loaded: at boot
 # this writes it if nvidia-dp-cec.ko is loaded and removes it otherwise (a
 # kernel the module was not built for); stopping removes it. Removing the
-# package (Arch) or packaging/steamos/uninstall.sh stops and disables every
-# instance. Enable one instance only: the drop-in names one user's socket, as
-# in Valve's own profile. The PKGBUILD fills in the directory of volume.sh.
+# package (Arch) or packaging/steamos/install.sh --uninstall stops and
+# disables every instance. Enable one instance only: the drop-in names one
+# user's socket, as in Valve's own profile. The PKGBUILD (Arch) or
+# packaging/steamos/install.sh fills in the directory of volume.sh.
 
 [Unit]
 Description=nvidia-dp-cec: TV volume over HDMI-CEC for %i (WirePlumber drop-in while the module is loaded)

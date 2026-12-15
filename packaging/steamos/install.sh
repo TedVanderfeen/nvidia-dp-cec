@@ -1,67 +1,127 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# Install, update or rebuild nvidia-dp-cec on SteamOS (tracker D14, D25). Run
-# it as the desktop user (deck), not with sudo: it builds in a rootless
-# podman container and asks sudo only for the install steps. Run it again
-# after every SteamOS update that brings a new kernel (rebuild): until then
-# the module does not load (nvidia-dp-cec-load.service fails its
-# AssertPathExists) and TV volume stays with the PC.
+# Install, update, rebuild or remove nvidia-dp-cec on SteamOS (tracker D14,
+# D25). Run it as the desktop user (deck), not with sudo: it asks sudo for
+# the build and install steps. Run it again after every SteamOS update that
+# brings a new kernel: until then the module does not load
+# (nvidia-dp-cec-load.service fails its AssertPathExists).
 #
-#   packaging/steamos/install.sh [--dry-run] [--gpu-access kernel|userspace]
-#       [--user NAME] [--kver RELEASE --headers KDIR]
-#       [--sign-key KEY --sign-cert CERT] [--refresh-image]
+#   curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/steamos/install.sh
+#   bash install.sh [--dry-run] [--ref REF] [--user NAME]
+#       [--sign-key KEY --sign-cert CERT]
+#   bash install.sh [--dry-run] [--ref REF] --uninstall
 #
-# - SteamOS has no kernel headers or toolchain: it downloads Valve's
-#   linux-neptune-*-headers package matching `uname -r` (package name and
-#   version from the local pacman database, repository and mirror from
-#   /etc/pacman.conf) and extracts it under ~/.cache/nvidia-dp-cec/steamos.
-#   --headers uses an extracted header tree instead, --kver builds for
-#   another kernel release.
-# - It builds packaging/PKGBUILD (NVDPCEC_LAYOUT=steamos, the committed HEAD
-#   of this checkout) with makepkg in an Arch Linux container
-#   (packaging/steamos/Containerfile): the module for that kernel, signed
-#   with --sign-key/--sign-cert, and the static helper. The image is built
-#   once and reused; --refresh-image pulls a newer Arch Linux base and
-#   rebuilds it (when a build fails months after the first one).
-# - SteamOS replaces /usr on update and keeps only allowlisted /etc files;
-#   systemd units in /etc/systemd/system are kept by default. The package's
-#   /home/.nvidia-dp-cec (root-owned: module per kernel release, helper,
-#   install logic) and its units are copied there; the module of one
-#   previous kernel is kept. nvidia-dp-cec-load.service insmods the module
-#   for the running kernel with the GPU access path chosen here (tracker
-#   D21, or --gpu-access), from /home/.nvidia-dp-cec/gpu_access.env.
-# - TV volume (tracker F48), when cec-audio-control is installed:
-#   nvidia-dp-cec-volume@USER.service (the desktop user, or --user) writes
-#   the WirePlumber drop-in to /run/wireplumber at boot, only once the
-#   module is loaded.
-# - Updating in place: stops cecd and cec-audio-control (they keep
-#   /dev/cecN open, tracker F21) and the helper, swaps the module, loads it
-#   and starts them again.
-# --dry-run builds (downloads included), prints the GPU access path, the
-# staged files and every change it would make, and installs nothing.
+# - Source: run from a source tree (a git checkout), it builds that tree as
+#   it is. On its own, as downloaded above, it downloads the source of REF
+#   (--ref: a tag, branch or commit; default main) from
+#   https://github.com/TedVanderfeen/nvidia-dp-cec/archive/REF.tar.gz and
+#   runs that tree's install.sh. The download is deleted afterwards.
+# - Secure Boot: before anything else, it stops when the kernel refuses
+#   unsigned modules and --sign-key/--sign-cert is not an enrolled Machine
+#   Owner Key (docs/install.md).
+# - Build: packaging/steamos/build.sh, as root, in a throwaway chroot with
+#   Valve's gcc, rust and the running kernel's headers: the module for the
+#   running kernel (signed with --sign-key/--sign-cert) and the static
+#   helper.
+# - Install: SteamOS replaces /usr on update and keeps only allowlisted /etc
+#   files; systemd units in /etc/systemd/system are kept. So everything else
+#   goes to /home/.nvidia-dp-cec (root-owned): the module per kernel release
+#   (the module of one previous kernel is kept, for the boot menu's previous
+#   SteamOS), the helper, the install logic (lib/), the TV volume drop-in
+#   template and the installed version. The units: nvidia-dp-cec-load.service
+#   (insmods the module at boot) and nvidia-dp-cec-helper.service, both
+#   enabled, and, when cec-audio-control is installed,
+#   nvidia-dp-cec-volume@USER.service for the desktop user (or --user): TV
+#   volume over CEC (tracker F48), a WirePlumber drop-in that exists only
+#   while the module is loaded.
+# - Updating in place (lib/swap.sh reload-if-changed): a changed module is
+#   swapped, with cecd, cec-audio-control and the helper stopped around it
+#   (they keep /dev/cecN open, tracker F21); when only the helper changed,
+#   only the helper restarts, and /dev/cecN stays.
+# - It also removes what an install of the design with kernel GPU access
+#   left behind: gpu_access.env, a module of that design for another kernel,
+#   the build cache ~/.cache/nvidia-dp-cec and the podman image
+#   localhost/nvidia-dp-cec-build.
+# --uninstall stops and removes all of it: the module, the units, the TV
+# volume drop-in and /home/.nvidia-dp-cec; cecd starts again.
+# --dry-run builds nothing and changes nothing: it prints the build plan,
+# the files and every change it would make (it does download the source).
 set -euo pipefail
 
 PROG=steamos/install.sh
+REPO=TedVanderfeen/nvidia-dp-cec
+# The source a downloaded install.sh builds without --ref. A release commit
+# sets its tag here.
+DEFAULT_REF=main
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
+
+# in_tree DIR: DIR is packaging/steamos of a source tree this installer builds
+in_tree() {
+	[ -f "$1/build.sh" ] && [ -f "$1/../lib/common.sh" ] && [ -f "$1/../../kmod/nvidia-dp-cec.c" ]
+}
+
+# fetch_and_run ARGS...: download the source of --ref and run its installer
+# with the other arguments
+fetch_and_run() {
+	local ref=$DEFAULT_REF args=() tmp url commit='' status=0
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--ref)
+			ref=${2:?--ref takes a tag, branch or commit}
+			shift
+			;;
+		--ref=*) ref=${1#--ref=} ;;
+		-h | --help)
+			awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+			exit 0
+			;;
+		*) args+=("$1") ;;
+		esac
+		shift
+	done
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvidia-dp-cec.XXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+	trap 'exit 130' INT TERM HUP
+	url=https://github.com/$REPO/archive/$ref.tar.gz
+	printf '%s: downloading %s\n' "$PROG" "$url" >&2
+	if ! curl -fL --retry 3 --proto '=https' -sS -o "$tmp/src.tar.gz" "$url"; then
+		printf '%s: error: could not download %s. Check the ref (a tag, branch or commit of %s). While the repository is private, an anonymous download fails: run packaging/steamos/install.sh from a git checkout instead.\n' \
+			"$PROG" "$url" "https://github.com/$REPO" >&2
+		exit 1
+	fi
+	mkdir "$tmp/src"
+	tar -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1
+	# GitHub's tarballs carry their commit (git archive's pax header)
+	if command -v git >/dev/null; then
+		commit=$(gzip -dc "$tmp/src.tar.gz" | git get-tar-commit-id 2>/dev/null) || commit=''
+	fi
+	rm -f "$tmp/src.tar.gz"
+	if ! in_tree "$tmp/src/packaging/steamos"; then
+		printf '%s: error: %s has no installer that builds from source (packaging/steamos/build.sh); it is older than this install.sh\n' "$PROG" "$ref" >&2
+		exit 1
+	fi
+	NVDPCEC_VERSION="$ref${commit:+ (${commit:0:12})}" bash "$tmp/src/packaging/steamos/install.sh" "${args[@]}" || status=$?
+	exit "$status"
+}
+
+in_tree "$HERE" || fetch_and_run "$@"
+
+# --- from here on: run from a source tree -------------------------------------
 [ "$(id -u)" = 0 ] || SUDO=sudo
-PACKAGING=$(cd "$(dirname "$0")/.." && pwd)
+PACKAGING=$(cd "$HERE/.." && pwd)
 SRCDIR=$(dirname "$PACKAGING")
 # shellcheck source=packaging/lib/common.sh
 . "$PACKAGING/lib/common.sh"
-# shellcheck source=packaging/lib/gpu_access.sh
-. "$PACKAGING/lib/gpu_access.sh"
+# shellcheck source=packaging/lib/secure_boot.sh
+. "$PACKAGING/lib/secure_boot.sh"
 
 DIR=$STEAMOS_DIR
-CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/nvidia-dp-cec/steamos
-ENGINE=${CONTAINER_ENGINE:-podman}
-IMAGE=localhost/nvidia-dp-cec-build
-PACMAN_DB=/usr/lib/holo/pacmandb/local
-PACMAN_CONF=/etc/pacman.conf
-MIRRORLIST=/etc/pacman.d/mirrorlist
+UNITS=/etc/systemd/system
+OLD_IMAGE=localhost/nvidia-dp-cec-build
 KVER=$(uname -r)
-KDIR=
-BUILD_OPTS=()
-FORCE_GPU_ACCESS=
+UNINSTALL=0
 SIGN_KEY=
 SIGN_CERT=
 DESKTOP_USER=
@@ -70,12 +130,7 @@ while [ $# -gt 0 ]; do
 	n=2
 	case $1 in
 	--dry-run) DRY_RUN=1 n=1 ;;
-	--gpu-access)
-		case ${2-} in
-		kernel | userspace) FORCE_GPU_ACCESS=$2 ;;
-		*) die "--gpu-access takes kernel or userspace" ;;
-		esac
-		;;
+	--uninstall) UNINSTALL=1 n=1 ;;
 	--user)
 		[ -n "${2-}" ] || die "--user takes a user name"
 		DESKTOP_USER=$2
@@ -88,9 +143,7 @@ while [ $# -gt 0 ]; do
 		[ -r "${2-}" ] || die "--sign-cert: cannot read '${2-}'"
 		SIGN_CERT=$(realpath "$2")
 		;;
-	--kver) KVER=${2:?--kver takes a kernel release} ;;
-	--headers) KDIR=$(realpath "${2:?--headers takes a directory}") ;;
-	--refresh-image) BUILD_OPTS=(--pull=newer --no-cache) n=1 ;;
+	--ref | --ref=*) die "--ref is for a downloaded install.sh; this one builds the source tree it is in ($SRCDIR)" ;;
 	-h | --help) usage && exit 0 ;;
 	*) usage >&2 && exit 2 ;;
 	esac
@@ -99,226 +152,261 @@ done
 if [ "${SIGN_KEY:+1}" != "${SIGN_CERT:+1}" ]; then
 	die "--sign-key and --sign-cert go together"
 fi
-[ "$(id -u)" != 0 ] || [ "$DRY_RUN" = 1 ] || die "run as the desktop user, without sudo (the build runs in a rootless container)"
 if ! grep -qx 'ID=steamos' /etc/os-release 2>/dev/null; then
-	[ -n "$KDIR" ] || die "this is not SteamOS (other systems: docs/install.md), or pass --headers"
-	[ "$DRY_RUN" = 1 ] || die "this is not SteamOS: only --dry-run is possible here"
+	[ "$DRY_RUN" = 1 ] || die "this is not SteamOS (other systems: docs/install.md)"
+	say "warning: this is not SteamOS: a dry run of what it would do there"
 fi
-command -v "$ENGINE" >/dev/null || die "$ENGINE not found (SteamOS ships podman)"
 
-mkdir -p "$CACHE/headers" "$CACHE/toolchains"
-WORK=$(mktemp -d "$CACHE/work.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
-
-# fetch_headers: download and extract Valve's headers package for KVER, set KDIR
-fetch_headers() {
-	local d entry="" name ver repo mirror url pkg dest
-	for d in "$PACMAN_DB"/linux-neptune-*; do
-		case $d in *-headers-*) continue ;; esac
-		if [ -f "$d/files" ] && grep -qx "usr/lib/modules/$KVER/" "$d/files"; then
-			entry=$d
-			break
-		fi
-	done
-	[ -n "$entry" ] || die "no package in $PACMAN_DB owns /usr/lib/modules/$KVER"
-	name=$(sed -n '/^%NAME%$/{n;p;q}' "$entry/desc")
-	ver=$(sed -n '/^%VERSION%$/{n;p;q}' "$entry/desc")
-	repo=$(sed -n 's/^\[\(jupiter-[^]]*\)\]$/\1/p' "$PACMAN_CONF" | head -n 1) || true
-	mirror=$(sed -n 's/^Server *= *//p' "$MIRRORLIST" | head -n 1) || true
-	[ -n "$name" ] && [ -n "$ver" ] && [ -n "$repo" ] && [ -n "$mirror" ] ||
-		die "could not work out the headers package (kernel package '$name' '$ver', repository '$repo', mirror '$mirror')"
-	pkg=$name-headers-$ver-x86_64.pkg.tar.zst
-	url=${mirror//\$repo/$repo}
-	url=${url//\$arch/x86_64}/$pkg
-	dest=$CACHE/headers/$KVER
-	KDIR=$dest/usr/lib/modules/$KVER/build
-	if [ -r "$KDIR/.config" ]; then
-		say "kernel headers: $KDIR (cached)"
-		return
-	fi
-	say "downloading $url"
-	curl -fL --retry 3 --proto '=https' -sS -o "$WORK/$pkg" "$url" ||
-		die "download failed: $url"
-	rm -rf "$dest.tmp"
-	mkdir -p "$dest.tmp"
-	tar --zstd -xf "$WORK/$pkg" -C "$dest.tmp" "usr/lib/modules/$KVER/build" ||
-		die "$pkg has no usr/lib/modules/$KVER/build"
-	mv "$dest.tmp" "$dest"
-	rm -f "$WORK/$pkg"
-}
-
-# config_value KDIR OPTION: value of a CONFIG_ option in KDIR/.config, unquoted
-config_value() {
-	sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$1/.config"
-}
-
-# check_kdir KDIR: a header tree the module can build against
-check_kdir() {
-	[ -r "$1/.config" ] || die "no kernel headers at $1 (.config missing)"
-	[ "$(config_value "$1" CONFIG_RUST)" = y ] ||
-		die "the kernel in $1 has no Rust support (CONFIG_RUST); the module needs it (Linux 6.17+ with CONFIG_RUST=y)"
-	compgen -G "$1/rust/*.rmeta" >/dev/null ||
-		die "the headers in $1 lack the kernel's Rust metadata (rust/*.rmeta)"
-	if [ -n "$SIGN_KEY" ] && [ -z "$(config_value "$1" CONFIG_MODULE_SIG_HASH)" ]; then
-		die "the kernel in $1 has no module signing (CONFIG_MODULE_SIG_HASH)"
+# source_version: the installed version: the downloaded ref, else the
+# checkout's r<commits>.<hash> (as the PKGBUILD's), -dirty with local changes
+source_version() {
+	local git=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$SRCDIR" git -C "$SRCDIR") v
+	if [ -n "${NVDPCEC_VERSION-}" ]; then
+		echo "$NVDPCEC_VERSION"
+	elif [ "$("${git[@]}" rev-parse --show-toplevel 2>/dev/null)" = "$SRCDIR" ]; then
+		v=r$("${git[@]}" rev-list --count HEAD).$("${git[@]}" rev-parse --short HEAD)
+		"${git[@]}" diff --quiet HEAD -- || v=$v-dirty
+		echo "$v"
+	else
+		echo unknown
 	fi
 }
 
 # resolve_desktop_user: DESKTOP_USER (--user), else the user running this
-# script; empty if none
+# script (under sudo: the one who ran sudo); empty if none
 resolve_desktop_user() {
-	if [ -z "$DESKTOP_USER" ] && [ "$(id -u)" != 0 ]; then
-		DESKTOP_USER=$(id -un)
+	if [ -z "$DESKTOP_USER" ]; then
+		if [ "$(id -u)" != 0 ]; then
+			DESKTOP_USER=$(id -un)
+		else
+			DESKTOP_USER=${SUDO_USER-}
+		fi
 	fi
 	if [ -n "$DESKTOP_USER" ]; then
 		id -u "$DESKTOP_USER" >/dev/null 2>&1 || die "no such user: $DESKTOP_USER"
 	fi
 }
 
-# lib_run SCRIPT ARGS...: the staged lib/SCRIPT as root, or with --dry-run
-# as this user, printing what it would do
+# lib_run SCRIPT ARGS...: $LIB/SCRIPT as root, or with --dry-run as this
+# user, printing what it would do
 lib_run() {
 	local script=$LIB/$1
 	shift
 	if [ "$DRY_RUN" = 1 ]; then
-		say "would run as root: the staged lib/${script##*/} $*"
-		NVDPCEC_GPU_ACCESS_ENV=$WORK/gpu_access.env "$script" --dry-run "$@"
+		say "would run as root: lib/${script##*/} $*"
+		NVDPCEC_KO=$STAGE$DIR/modules/$KVER/nvidia-dp-cec.ko "$script" --dry-run "$@"
 	else
 		priv "$script" "$@"
 	fi
+}
+
+# check_signing: stop when the module would not load (Secure Boot,
+# module.sig_enforce, lockdown; docs/install.md)
+check_signing() {
+	if signing_abort "$SIGN_KEY" "$SIGN_CERT" "$KVER" ""; then
+		die "$ABORT_MESSAGE${KEY_NOTE:+
+  $KEY_NOTE}"
+	fi
+	if unsigned_modules_allowed "$KVER" ""; then
+		if [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
+			say "the module is unsigned and loads with a kernel taint (E): Secure Boot is on, but $UNSIGNED_REASON"
+		fi
+	else
+		# signing_abort stopped unless SIGN_KEY is enrolled
+		say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
+	fi
+}
+
+# build: packaging/steamos/build.sh as root into $WORK/out; a dry run prints
+# its plan
+build() {
+	local sign=()
+	[ -z "$SIGN_KEY" ] || sign=(--sign-key "$SIGN_KEY" --sign-cert "$SIGN_CERT")
+	if [ "$DRY_RUN" = 1 ]; then
+		if grep -qx 'ID=steamos' /etc/os-release 2>/dev/null; then
+			bash "$HERE/build.sh" --dry-run "${sign[@]}" "$SRCDIR" "$WORK/out"
+		fi
+		say "dry run: nothing built; the module and the helper below are what the build would make"
+		return 0
+	fi
+	say "building $NAME $VERSION for $KVER: a few minutes"
+	# this user's directory: the root-owned results in it go with $WORK
+	mkdir "$WORK/out"
+	priv bash "$HERE/build.sh" "${sign[@]}" "$SRCDIR" "$WORK/out"
+}
+
+# stage: the installed trees under $STAGE, as this user, with the SteamOS
+# layout filled in. The one owner of the SteamOS file layout.
+stage() {
+	local d=$STAGE$DIR u=$STAGE$UNITS out=$WORK/out f mode deps='@DEPENDS@' softdeps='@SOFTDEPS@'
+	install -d "$d/bin" "$d/lib" "$d/share" "$d/modules/$KVER" "$u"
+	if [ "$DRY_RUN" = 0 ]; then
+		install -m 0644 "$out/nvidia-dp-cec.ko" "$d/modules/$KVER/nvidia-dp-cec.ko"
+		install -m 0755 "$out/nvidia-dp-cec-helper" "$d/bin/nvidia-dp-cec-helper"
+		# the module's dependencies and pre: softdeps, which insmod does not
+		# load: the load unit modprobes them first
+		deps=$(modinfo -F depends "$out/nvidia-dp-cec.ko" | tr , ' ')
+		softdeps=$(modinfo -F softdep "$out/nvidia-dp-cec.ko" | awk '{ for (i = 1; i <= NF; i++) {
+			if ($i == "pre:") p = 1; else if ($i == "post:") p = 0; else if (p) s = s (s ? " " : "") $i } } END { print s }')
+	fi
+	for f in common swap volume; do
+		mode=0644
+		[ ! -x "$PACKAGING/lib/$f.sh" ] || mode=0755
+		sed -e "s|@LAYOUT@|steamos|g" -e "s|@LIBDIR@|$DIR/lib|g" -e "s|@SHAREDIR@|$DIR/share|g" \
+			"$PACKAGING/lib/$f.sh" >"$d/lib/$f.sh"
+		chmod "$mode" "$d/lib/$f.sh"
+	done
+	install -m 0644 "$PACKAGING/90-nvidia-dp-cec-volume.conf" "$d/share/"
+	printf '%s\n' "$VERSION" >"$d/version"
+	sed -e "s|@DEPENDS@|$deps|g" -e "s|@SOFTDEPS@|$softdeps|g" \
+		-e '/^ExecStartPre=-\{0,1\}\/usr\/bin\/modprobe -a *$/d' \
+		"$PACKAGING/steamos/nvidia-dp-cec-load.service" >"$u/$LOAD_UNIT"
+	sed "s|@LIBDIR@|$DIR/lib|g" "$PACKAGING/nvidia-dp-cec-volume@.service" >"$u/nvidia-dp-cec-volume@.service"
+	# the helper lives under /home, which the unit otherwise hides: only this
+	# tree is made visible, read-only
+	sed -e "s|@HELPER@|$DIR/bin/nvidia-dp-cec-helper|g" \
+		-e "s|^ProtectHome=yes\$|ProtectHome=tmpfs\nBindReadOnlyPaths=$DIR|" \
+		"$PACKAGING/nvidia-dp-cec-helper.service" >"$u/$HELPER_UNIT"
+	chmod 0644 "$u"/*.service
+	if [ "$DRY_RUN" = 1 ]; then
+		say "files it would install (as root):"
+		(cd "$STAGE" && find home etc -type f | sort | sed 's|^|    /|') >&2
+		say "    $DIR/modules/$KVER/nvidia-dp-cec.ko and $DIR/bin/nvidia-dp-cec-helper (built)"
+	fi
+}
+
+# old_module KO: KO is a build of the Rust module of the design with kernel
+# GPU access (it has the gpu_access parameter), which this helper cannot
+# drive
+old_module() {
+	modinfo -F parm "$1" 2>/dev/null | grep -q '^gpu_access:'
+}
+
+# remove_old_layout: what an install of the design with kernel GPU access
+# left that this one does not overwrite: its build cache and podman image,
+# and in /home/.nvidia-dp-cec gpu_access.env and modules for other kernels
+remove_old_layout() {
+	local home d
+	remove "$DIR/gpu_access.env"
+	for d in "$DIR"/modules/*/; do
+		if [ "${d%/}" != "$DIR/modules/$KVER" ] && old_module "$d/nvidia-dp-cec.ko"; then
+			say "removing a module of the old design (kernel GPU access): ${d%/}"
+			remove "${d%/}"
+		fi
+	done
+	if [ -n "$DESKTOP_USER" ]; then
+		home=$(getent passwd "$DESKTOP_USER" | cut -d: -f6)
+		[ -z "$home" ] || remove "$home/.cache/nvidia-dp-cec"
+	fi
+	if [ "$(id -u)" != 0 ] && command -v podman >/dev/null && podman image exists "$OLD_IMAGE" 2>/dev/null; then
+		say "removing the old build container image $OLD_IMAGE"
+		run podman rmi "$OLD_IMAGE" >/dev/null || say "warning: could not remove $OLD_IMAGE (podman rmi $OLD_IMAGE)"
+	fi
+}
+
+# prune_modules: keep the module of one other kernel, the newest: the
+# previous SteamOS version, which the boot menu can still start
+prune_modules() {
+	local d
+	[ -d "$DIR/modules" ] || return 0
+	find "$DIR/modules" -mindepth 1 -maxdepth 1 -type d ! -name "$KVER" -printf '%T@ %p\n' |
+		sort -rn | tail -n +2 | cut -d' ' -f2- |
+		while read -r d; do
+			remove "$d"
+		done
 }
 
 print_checks() {
 	cat >&2 <<EOF
 
 Check:
-  journalctl -k -g nvidia_dp_cec       # the module's GPU access path and adapters
-  cec-ctl -d0                          # /dev/cec0: name, DRM connector, physical address
+  systemctl status $LOAD_UNIT $HELPER_UNIT
+  journalctl -b -u $HELPER_UNIT    # the helper: displays found, adapters registered
+  journalctl -k -g $MODNAME              # the module: helper attached, /dev/cecN registered
+  cec-ctl -d0                                 # /dev/cec0: name, DRM connector, physical address
 EOF
-	if [ "$GPU_ACCESS" = userspace ]; then
-		printf '  journalctl -u %s       # helper: adapters found\n' "$HELPER_UNIT" >&2
-	fi
 }
 
-# --- Secure Boot --------------------------------------------------------------
-[ -n "$KDIR" ] || fetch_headers
-check_kdir "$KDIR"
-
-# Module signatures (docs/install.md, Secure Boot), before anything else
-if signing_abort "$SIGN_KEY" "$SIGN_CERT" "$KVER" "$KDIR"; then
-	die "$ABORT_MESSAGE${KEY_NOTE:+
-  $KEY_NOTE}"
-fi
-if unsigned_modules_allowed "$KVER" "$KDIR"; then
-	if [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
-		say "the module is unsigned and loads with a kernel taint (E): Secure Boot is on, but $UNSIGNED_REASON"
+install_all() {
+	local f volume_unit=''
+	check_signing
+	need_root
+	build
+	stage
+	LIB=$STAGE$DIR/lib
+	need_root
+	# 1. the files: bin, lib and share replace the old ones whole, so no file
+	#    of an older layout stays; the running helper keeps its deleted binary
+	#    until swap.sh restarts it
+	priv install -d -m 0755 -o root -g root "$DIR"
+	remove "$DIR/bin" "$DIR/lib" "$DIR/share"
+	priv cp -R --no-preserve=ownership "$STAGE$DIR/." "$DIR/"
+	priv install -m 0644 -o root -g root "$STAGE$UNITS"/*.service "$UNITS/"
+	remove_old_layout
+	prune_modules
+	# 2. the units: load and helper always
+	priv systemctl daemon-reload
+	priv systemctl enable "$LOAD_UNIT" "$HELPER_UNIT"
+	# 3. TV volume (tracker F48): one instance, for the desktop user
+	if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
+		say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"
+		lib_run volume.sh disable-all
+	elif [ -z "$DESKTOP_USER" ]; then
+		say "warning: cec-audio-control is installed but the desktop user is unknown: pass --user NAME for TV volume"
+		lib_run volume.sh disable-all
+	else
+		volume_unit=nvidia-dp-cec-volume@$DESKTOP_USER.service
+		say "TV volume: WirePlumber drop-in for $DESKTOP_USER, while the module is loaded: $(wp_conf_dir)/$WP_CONF"
+		for f in "$UNITS"/*.wants/nvidia-dp-cec-volume@*.service; do
+			[ -L "$f" ] && [ "${f##*/}" != "$volume_unit" ] || continue
+			priv systemctl disable --now "${f##*/}"
+		done
+		priv systemctl enable "$volume_unit"
 	fi
-else
-	# signing_abort stopped unless SIGN_KEY is enrolled
-	say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
-fi
-
-# --- build: packaging/PKGBUILD in the container -------------------------------
-say "building in a container ($ENGINE, image $IMAGE)"
-"$ENGINE" build -q "${BUILD_OPTS[@]}" -t "$IMAGE" -f "$PACKAGING/steamos/Containerfile" "$PACKAGING/steamos" >/dev/null
-mkdir -p "$WORK/build" "$WORK/out"
-sign=()
-if [ -n "$SIGN_KEY" ]; then
-	sign=(-v "$SIGN_KEY:/keys/key:ro" -v "$SIGN_CERT:/keys/cert:ro"
-		-e NVDPCEC_SIGN_KEY=/keys/key -e NVDPCEC_SIGN_CERT=/keys/cert)
-fi
-# The checkout read-only with its .git (makepkg packages the committed HEAD;
-# git's safe.directory lets it read a tree another uid may own). HOME and
-# XDG_CACHE_HOME must be writable: cargo's home, and kernel-rustc.sh's
-# toolchain cache, kept between runs.
-# shellcheck disable=SC2016 # expanded in the container
-"$ENGINE" run --rm --userns=keep-id \
-	-v "$SRCDIR:/src:ro" -v "$KDIR:/kdir:ro" \
-	-v "$CACHE/toolchains:/cache/nvidia-dp-cec/toolchains" \
-	-v "$WORK/build:/work" -v "$WORK/out:/out" \
-	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
-	-e NVDPCEC_KVER="$KVER" "${sign[@]}" "$IMAGE" sh -euc '
-		cd /src/packaging
-		HOME=/work XDG_CACHE_HOME=/cache NVDPCEC_LAYOUT=steamos NVDPCEC_KDIR=/kdir \
-			BUILDDIR=/work SRCDEST=/work PKGDEST=/out makepkg -f --nodeps --noconfirm' \
-	>"$WORK/build.log" 2>&1 || {
-	tail -n 30 "$WORK/build.log" >&2
-	die "build failed (log: makepkg in $ENGINE, see above)"
+	# 4. a loaded module: swap it if it changed, else restart a replaced
+	#    helper; otherwise load it. Then start what is not running yet (a
+	#    no-op for what is).
+	if [ -d /sys/module/$MODNAME ]; then
+		[ "$DRY_RUN" = 0 ] || say "dry run: the module is not built, so this shows what a changed module gets"
+		lib_run swap.sh reload-if-changed
+	else
+		lib_run swap.sh reload
+	fi
+	priv systemctl start "$HELPER_UNIT" ${volume_unit:+"$volume_unit"}
+	finish "installed $NAME $VERSION for $KVER"
+	[ "$DRY_RUN" = 1 ] || print_checks
 }
-pkgs=("$WORK"/out/nvidia-dp-cec-steamos-*.pkg.tar.zst)
-[ ${#pkgs[@]} = 1 ] && [ -f "${pkgs[0]}" ] || die "the build made no single nvidia-dp-cec-steamos package: ${pkgs[*]}"
-PKG=${pkgs[0]}
-say "built ${PKG##*/}"
-for d in "$CACHE"/headers/*; do
-	[ "$d" = "$CACHE/headers/$KVER" ] || rm -rf "$d"
-done
 
-# --- stage (as this user) -----------------------------------------------------
-# Unpacked here, never onto /: install copies the two subtrees as root
-STAGE=$WORK/stage
-mkdir "$STAGE"
-bsdtar -xf "$PKG" -C "$STAGE"
-LIB=$STAGE$DIR/lib
-KO=$STAGE$DIR/modules/$KVER/nvidia-dp-cec.ko
-[ -f "$KO" ] || die "${PKG##*/} has no module for $KVER"
-VERSION=$(sed -n 's/^pkgver = //p' "$STAGE/.PKGINFO")
-[ -z "$SIGN_KEY" ] || say "module signed by: $(modinfo -F signer "$KO")"
-# the staged copy of the decision, the one the package installs
-# shellcheck source=packaging/lib/gpu_access.sh
-. "$LIB/gpu_access.sh"
-decide_gpu_access "$KO" "$KVER" "$KDIR"
-say "GPU access: $GPU_ACCESS ($REASON)"
-resolve_desktop_user
-if [ "$DRY_RUN" = 1 ]; then
-	say "staged files (copied to / as root):"
-	(cd "$STAGE" && find home etc -type f | sort | sed 's|^|    /|') >&2
-	printf 'GPU_ACCESS=%s\n' "$GPU_ACCESS" >"$WORK/gpu_access.env"
-fi
-
-# --- install (oo-design §14.3 step 5) -----------------------------------------
-need_root
-# 1. stop the helper, cecd and cec-audio-control, unload the module
-lib_run swap.sh unload
-# 2. the staged trees, root-owned with the package's modes
-priv install -d -m 0755 -o root -g root "$DIR"
-priv cp -R --no-preserve=ownership "$STAGE$DIR/." "$DIR/"
-priv install -m 0644 -o root -g root "$STAGE"/etc/systemd/system/nvidia-dp-cec-*.service /etc/systemd/system/
-# 3. the GPU access path the load unit passes to insmod
-printf 'GPU_ACCESS=%s\n' "$GPU_ACCESS" | put "$GPU_ACCESS_ENV" 0644
-# 4. keep the module of one other kernel: the previous SteamOS version, which
-#    the boot menu can still start
-if [ -d "$DIR/modules" ]; then
-	find "$DIR/modules" -mindepth 1 -maxdepth 1 -type d ! -name "$KVER" -printf '%T@ %p\n' |
-		sort -rn | tail -n +2 | cut -d' ' -f2- >"$WORK/prune"
-	while read -r d; do
-		remove "$d"
-	done <"$WORK/prune"
-fi
-# 5.-7. the units: load always, the helper for userspace GPU access only
-priv systemctl daemon-reload
-priv systemctl enable "$LOAD_UNIT"
-if [ "$GPU_ACCESS" = userspace ]; then
-	priv systemctl enable "$HELPER_UNIT"
-else
-	priv systemctl disable "$HELPER_UNIT"
-fi
-# 8. TV volume (tracker F48): one instance, for the desktop user
-VOLUME_UNIT=nvidia-dp-cec-volume@$DESKTOP_USER.service
-if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
-	say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"
+uninstall_all() {
+	local f units=()
+	LIB=$PACKAGING/lib
+	need_root
+	# this tree's lib: unload, disable-all and start-cecd need no installed
+	# layout
+	lib_run swap.sh unload
 	lib_run volume.sh disable-all
-elif [ -z "$DESKTOP_USER" ]; then
-	say "warning: cec-audio-control is installed but the desktop user is unknown: pass --user NAME for TV volume"
-	lib_run volume.sh disable-all
-else
-	say "TV volume: WirePlumber drop-in for $DESKTOP_USER, while the module is loaded: $(wp_conf_dir)/$WP_CONF"
-	for f in /etc/systemd/system/*.wants/nvidia-dp-cec-volume@*.service; do
-		[ -L "$f" ] && [ "${f##*/}" != "$VOLUME_UNIT" ] || continue
-		priv systemctl disable --now "${f##*/}"
+	for f in "$UNITS"/nvidia-dp-cec-*.service; do
+		[ -e "$f" ] && units+=("${f##*/}")
 	done
-	priv systemctl enable "$VOLUME_UNIT"
+	if [ ${#units[@]} -gt 0 ]; then
+		priv systemctl disable --now "${units[@]}"
+		remove "${units[@]/#/$UNITS/}"
+	fi
+	remove_old_layout
+	remove "$DIR"
+	priv systemctl daemon-reload
+	lib_run swap.sh start-cecd
+	finish "removed $NAME"
+}
+
+VERSION=$(source_version)
+resolve_desktop_user
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/nvidia-dp-cec-install.XXXXXX")
+STAGE=$WORK/stage
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM HUP
+if [ "$UNINSTALL" = 1 ]; then
+	uninstall_all
+else
+	install_all
 fi
-# 10. load the module, start the helper, the volume instance and cecd
-lib_run swap.sh reload
-finish "installed $NAME $VERSION for $KVER, gpu_access=$GPU_ACCESS"
-print_checks

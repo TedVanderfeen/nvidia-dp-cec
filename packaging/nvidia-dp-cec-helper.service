@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: MIT
-# nvidia-dp-cec helper: userspace GPU access (DisplayPort AUX I/O through the
-# NVIDIA driver) for nvidia-dp-cec.ko loaded with gpu_access=userspace. The
-# PKGBUILD fills in the helper's path; on SteamOS it also makes only
-# /home/.nvidia-dp-cec visible (read-only) under ProtectHome. Shipped by the
-# nvidia-dp-cec-helper package (Arch) or enabled by
-# packaging/steamos/install.sh only for userspace GPU access.
+# nvidia-dp-cec helper: finds the NVIDIA GPUs' DisplayPort displays behind a
+# CEC-capable DP-to-HDMI adapter, registers each with nvidia-dp-cec.ko (which
+# creates its /dev/cecN) and carries the CEC traffic over DisplayPort AUX
+# through the NVIDIA driver. Every install runs it: the module does no GPU
+# access of its own. When the helper stops or crashes, the module keeps the
+# adapters for 10 s, so a restart (RestartSec=5) re-attaches the same
+# /dev/cecN. Arch: the nvidia-dp-cec package's udev rule starts it when the
+# module's /dev/nvidia-dp-cec appears. SteamOS: packaging/steamos/install.sh
+# enables it and fills in the helper's path, making only /home/.nvidia-dp-cec
+# visible (read-only) under ProtectHome. Arch: to change the unregister delay
+# for a display that went away (default 5 s), use a drop-in that resets
+# ExecStart= and runs the helper with "run --unregister-delay SECONDS".
 #
 # The helper needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA

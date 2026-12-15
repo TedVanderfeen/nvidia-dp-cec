@@ -2,8 +2,8 @@
 # shellcheck shell=bash disable=SC2034 # globals for the scripts that source this file
 #
 # Shared by the install logic of both systems (sourced; bash): lib/swap.sh,
-# lib/volume.sh and packaging/steamos/{install,uninstall}.sh. The caller sets
-# PROG and, when it runs as a normal user, SUDO=sudo.
+# lib/volume.sh and packaging/steamos/install.sh. The caller sets PROG and,
+# when it runs as a normal user, SUDO=sudo.
 
 NAME=nvidia-dp-cec
 MODNAME=nvidia_dp_cec
@@ -19,10 +19,9 @@ CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 LAYOUT='@LAYOUT@'
 LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
-# SteamOS: the persistent tree and the GPU access path its load unit reads
-# (install.sh's dry run points swap.sh at the one it would write)
+# SteamOS: the persistent tree (module per kernel release, helper, this
+# library)
 STEAMOS_DIR=/home/.nvidia-dp-cec
-GPU_ACCESS_ENV=${NVDPCEC_GPU_ACCESS_ENV:-$STEAMOS_DIR/gpu_access.env}
 
 DRY_RUN=0
 SUDO=${SUDO-}

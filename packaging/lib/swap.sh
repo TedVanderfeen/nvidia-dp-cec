@@ -4,21 +4,22 @@
 # Usage: swap.sh [--dry-run] unload|reload|reload-if-changed|start-cecd
 #
 # Swaps nvidia-dp-cec.ko in place, the one owner of every module and helper
-# restart (oo-design §14). Runs as root; --dry-run prints what it would do.
+# restart. Runs as root; --dry-run prints what it would do.
 #  unload             stop the helper, cecd and cec-audio-control (they keep
 #                     /dev/cecN open, tracker F21), unload the module
 #  reload             load the module (Arch: modprobe, SteamOS: the load
-#                     unit), start the helper for userspace GPU access and the
-#                     enabled TV volume instances, then cecd where unload
-#                     stopped it
-#  reload-if-changed  unload and reload if the module is loaded and either
-#                     the installed build differs from the loaded one
-#                     (srcversion) or the configured GPU access path differs
-#                     from the loaded one; else restart a helper whose binary
-#                     was replaced. Run by 95-nvidia-dp-cec-swap.hook (Arch).
-#                     Does nothing without systemd or a loaded module.
+#                     unit), start the helper and the enabled TV volume
+#                     instances, then cecd where unload stopped it
+#  reload-if-changed  unload and reload if the loaded module is not the
+#                     installed build (srcversion). Else, if only the
+#                     helper's binary was replaced, restart the helper and
+#                     nothing else: the restart falls within the module's
+#                     10 s orphan grace, so /dev/cecN stays and cecd keeps
+#                     it open. Run by 95-nvidia-dp-cec-swap.hook (Arch) and
+#                     packaging/steamos/install.sh. Does nothing without
+#                     systemd or a loaded module.
 #  start-cecd         start cecd where unload stopped it, without loading
-#                     (packaging/steamos/uninstall.sh)
+#                     (packaging/steamos/install.sh --uninstall)
 set -euo pipefail
 
 PROG=nvidia-dp-cec-swap
@@ -29,19 +30,6 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # Where unload records whose cecd it stopped, for the reload that follows
 # (a separate run on SteamOS: install.sh copies the new files in between)
 STATE=/run/nvidia-dp-cec-cecd-stopped
-
-# configured_gpu_access: the GPU access path the next load uses
-configured_gpu_access() {
-	local v=''
-	if [ "$LAYOUT" = steamos ]; then
-		v=$(sed -n 's/^GPU_ACCESS=//p' "$GPU_ACCESS_ENV" 2>/dev/null | tail -n 1)
-		echo "${v:-kernel}"
-	else
-		# shellcheck source=packaging/lib/gpu_access.sh
-		. "$LIB/gpu_access.sh"
-		modprobe_gpu_access
-	fi
-}
 
 # unload: stop the helper and the CEC users, then rmmod, retrying while cecd
 # (D-Bus activated) might come back in between
@@ -103,6 +91,17 @@ load_cec_users() {
 	run rm -f "$STATE"
 }
 
+# installed_srcversion: srcversion of the module the next load uses. On
+# SteamOS, NVDPCEC_KO overrides the file (install.sh's dry run: the module it
+# would install).
+installed_srcversion() {
+	if [ "$LAYOUT" = steamos ]; then
+		modinfo -F srcversion "${NVDPCEC_KO:-$STEAMOS_DIR/modules/$(uname -r)/nvidia-dp-cec.ko}" 2>/dev/null
+	else
+		modinfo -k "$(uname -r)" -F srcversion $MODNAME 2>/dev/null
+	fi
+}
+
 # helper_replaced: the running helper's binary is no longer the installed one
 helper_replaced() {
 	local pid
@@ -122,10 +121,9 @@ volume_instances() {
 	done | sort -u
 }
 
-# reload: load the module with the configured GPU access path and start what
-# unload stopped
+# reload: load the module and start what unload stopped
 reload() {
-	local ga unit u failed=0
+	local unit u failed=0
 	need_layout
 	load_cec_users
 	if [ "$DRY_RUN" = 1 ] && [ ${#CEC_STOPPED_USERS[@]} -eq 0 ]; then
@@ -136,9 +134,8 @@ reload() {
 			fi
 		done
 	fi
-	ga=$(configured_gpu_access)
 	if [ "$LAYOUT" = steamos ]; then
-		# insmod of /home/.nvidia-dp-cec/modules/$(uname -r) with gpu_access.env
+		# insmod of /home/.nvidia-dp-cec/modules/$(uname -r)
 		run systemctl restart "$LOAD_UNIT" || failed=1
 	else
 		run modprobe $MODNAME || failed=1
@@ -147,47 +144,29 @@ reload() {
 		start_cec_users
 		die "loading the module failed: see journalctl -k -g $MODNAME"
 	fi
-	[ "$DRY_RUN" = 1 ] || say "loaded $MODNAME, gpu_access=$(cat /sys/module/$MODNAME/parameters/gpu_access 2>/dev/null || echo "$ga")"
-	if [ "$ga" = userspace ]; then
-		# Arch's udev rule also starts it when /dev/nvidia-dp-cec appears
-		run udevadm settle || true
-		run systemctl start "$HELPER_UNIT" || say "warning: could not start $HELPER_UNIT: see journalctl -u $HELPER_UNIT"
-	fi
+	[ "$DRY_RUN" = 1 ] || say "loaded $MODNAME"
+	# Arch's udev rule also starts it when /dev/nvidia-dp-cec appears
+	run udevadm settle || true
+	run systemctl start "$HELPER_UNIT" || say "warning: could not start $HELPER_UNIT: see journalctl -u $HELPER_UNIT"
 	# (re)writes the drop-in from the installed template now that the module
 	# is loaded, and restarts WirePlumber; a plain start is a no-op if active
 	for unit in $(volume_instances); do
 		run systemctl restart "$unit" || say "warning: could not restart $unit"
 	done
-	[ "$DRY_RUN" = 0 ] || say "would also start each nvidia-dp-cec-volume@ instance this install enables"
 	start_cec_users
 }
 
 reload_if_changed() {
-	local loaded_src new_src loaded_ga ga why=''
-	if [ ! -d /run/systemd/system ]; then
-		return 0
-	fi
-	if [ ! -d /sys/module/$MODNAME ]; then
+	local loaded new
+	if [ ! -d /run/systemd/system ] || [ ! -d /sys/module/$MODNAME ]; then
 		return 0
 	fi
 	need_layout
-	loaded_src=$(cat /sys/module/$MODNAME/srcversion 2>/dev/null) || loaded_src=''
-	if [ "$LAYOUT" = steamos ]; then
-		new_src=$(modinfo -F srcversion "$STEAMOS_DIR/modules/$(uname -r)/nvidia-dp-cec.ko" 2>/dev/null) || new_src=''
-	else
-		new_src=$(modinfo -k "$(uname -r)" -F srcversion $MODNAME 2>/dev/null) || new_src=''
-	fi
-	loaded_ga=$(cat /sys/module/$MODNAME/parameters/gpu_access 2>/dev/null) || loaded_ga=''
-	ga=$(configured_gpu_access)
+	loaded=$(cat /sys/module/$MODNAME/srcversion 2>/dev/null) || loaded=''
+	new=$(installed_srcversion) || new=''
 	# no srcversion on either side: cannot tell, so swap
-	if [ -z "$loaded_src" ] || [ -z "$new_src" ] || [ "$loaded_src" != "$new_src" ]; then
-		why="the installed module (srcversion ${new_src:-unknown}) is not the loaded one (${loaded_src:-unknown})"
-	fi
-	if [ "$loaded_ga" != "$ga" ]; then
-		why="${why:+$why; }the module runs gpu_access=${loaded_ga:-unknown}, gpu_access=$ga is configured"
-	fi
-	if [ -n "$why" ]; then
-		say "swapping $MODNAME: $why"
+	if [ -z "$loaded" ] || [ -z "$new" ] || [ "$loaded" != "$new" ]; then
+		say "swapping $MODNAME: the installed module (srcversion ${new:-unknown}) is not the loaded one (${loaded:-unknown})"
 		unload
 		reload
 	elif helper_replaced; then

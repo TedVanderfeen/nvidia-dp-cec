@@ -1,68 +1,9 @@
 # SPDX-License-Identifier: MIT
-# shellcheck shell=bash disable=SC2034 # GPU_ACCESS, REASON, SIG_*: for the caller
+# shellcheck shell=bash disable=SC2034 # ABORT_MESSAGE, KEY_NOTE, DKMS_*: for the caller
 #
-# The GPU access decision (tracker D21, D26) and the module signature checks,
-# shared by nvidia-dp-cec-check (Arch), the PKGBUILD's build() and
-# packaging/steamos/install.sh. Sourced; the caller defines say and die and
-# sets FORCE_GPU_ACCESS (empty: decide).
-
-in_list() {
-	case ",$2," in
-	*",$1,"*) return 0 ;;
-	esac
-	return 1
-}
-
-# decide_gpu_access KO KVER KDIR: sets GPU_ACCESS and REASON (install-time
-# decision, tracker D21): kernel GPU access (the module calls the NVIDIA
-# driver itself) for the open driver on a branch the module allowlists, on a
-# kernel without kCFI; userspace GPU access (the helper does) otherwise.
-decide_gpu_access() {
-	local ko=$1 kver=$2 kdir=$3 branches license version loaded major
-	if [ -n "${FORCE_GPU_ACCESS-}" ]; then
-		GPU_ACCESS=$FORCE_GPU_ACCESS
-		REASON="--gpu-access $FORCE_GPU_ACCESS given"
-		return
-	fi
-	branches=$(modinfo -F nvidia_branches "$ko") || die "modinfo $ko failed"
-	[ -n "$branches" ] || die "$ko has no nvidia_branches field; is it an old build?"
-	license=$(modinfo -k "$kver" -F license nvidia 2>/dev/null) ||
-		die "no NVIDIA kernel module for kernel $kver (modinfo -k $kver nvidia).
-  Install the NVIDIA driver first, or choose with --gpu-access kernel|userspace."
-	version=$(modinfo -k "$kver" -F version nvidia)
-	if [ "$kver" = "$(uname -r)" ] && [ -r /sys/module/nvidia/version ]; then
-		loaded=$(cat /sys/module/nvidia/version)
-		if [ -z "$version" ]; then
-			version=$loaded
-		elif [ "$loaded" != "$version" ]; then
-			say "warning: NVIDIA driver $loaded is loaded, $version is installed: deciding for $version (reboot after this)"
-		fi
-	fi
-	major=${version%%.*}
-	if [ "$license" != "Dual MIT/GPL" ]; then
-		GPU_ACCESS=userspace
-		REASON="closed NVIDIA driver $version (license \"$license\"); kernel GPU access needs the open kernel modules"
-	elif ! in_list "$major" "$branches"; then
-		GPU_ACCESS=userspace
-		REASON="open NVIDIA driver $version: branch $major is not one the module supports for kernel GPU access ($branches)"
-	elif grep -Eq '^CONFIG_CFI(_CLANG)?=y' "$kdir/.config"; then
-		GPU_ACCESS=userspace
-		REASON="kernel $kver has kernel CFI (CONFIG_CFI), which the module's calls into the NVIDIA driver cannot pass"
-	else
-		GPU_ACCESS=kernel
-		REASON="open NVIDIA driver $version, branch $major supported, no kernel CFI"
-	fi
-}
-
-# modprobe_gpu_access: the gpu_access= modprobe applies at the next load (Arch):
-# that of the last options line for nvidia_dp_cec, so /etc/modprobe.d
-# overrides count; kernel without one
-modprobe_gpu_access() {
-	local v
-	v=$(modprobe --showconfig 2>/dev/null | awk '$1 == "options" && $2 == "nvidia_dp_cec" {
-		for (i = 3; i <= NF; i++) if ($i ~ /^gpu_access=/) v = substr($i, 12) } END { print v }')
-	echo "${v:-kernel}"
-}
+# The module signature checks (Secure Boot, module.sig_enforce, lockdown),
+# shared by the PKGBUILD's build() and packaging/steamos/install.sh, which
+# stop the install when the module would not load. Sourced.
 
 # Kernel and firmware state the signature checks read (tests point these at
 # stubs)
