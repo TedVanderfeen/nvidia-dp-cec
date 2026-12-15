@@ -4,28 +4,30 @@
 # (/usr/lib/rauc/atomic-update-keep.conf, which keeps
 # /etc/systemd/system/*.service and *.wants/**), so the module lives under
 # /home, one build per kernel release (%v), and this unit insmods it.
-# modprobe.d does not apply to insmod: the backend is on the command line.
-# packaging/steamos/install.sh fills in the directory, the module's
-# dependencies (modinfo -F depends), its softdeps (modinfo -F softdep, pre:)
-# and the backend.
+# modprobe.d does not apply to insmod: the GPU access path is on the command
+# line, from gpu_access.env (GPU_ACCESS=kernel|userspace), which
+# packaging/steamos/install.sh writes. The PKGBUILD fills in the module's
+# dependencies (modinfo -F depends) and its softdeps (modinfo -F softdep,
+# pre:).
 
 [Unit]
 Description=nvidia-dp-cec: load the HDMI-CEC module built for this kernel
 After=systemd-modules-load.service
 Before=display-manager.service
-RequiresMountsFor=@DIR@
+RequiresMountsFor=/home/.nvidia-dp-cec
 # Fails visibly after an OS update with a new kernel, until
 # packaging/steamos/install.sh is run again
-AssertPathExists=@DIR@/modules/%v/nvidia-dp-cec.ko
+AssertPathExists=/home/.nvidia-dp-cec/modules/%v/nvidia-dp-cec.ko
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+EnvironmentFile=/home/.nvidia-dp-cec/gpu_access.env
 # insmod loads neither dependencies nor softdeps; modprobe ignores a missing
 # softdep, so its failure is ignored here too
 ExecStartPre=/usr/bin/modprobe -a @DEPENDS@
 ExecStartPre=-/usr/bin/modprobe -a @SOFTDEPS@
-ExecStart=/usr/bin/insmod @DIR@/modules/%v/nvidia-dp-cec.ko backend=@BACKEND@
+ExecStart=/usr/bin/insmod /home/.nvidia-dp-cec/modules/%v/nvidia-dp-cec.ko gpu_access=${GPU_ACCESS}
 ExecStop=-/usr/bin/rmmod nvidia_dp_cec
 
 [Install]

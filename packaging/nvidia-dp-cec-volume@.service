@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# The WirePlumber drop-in for TV volume over HDMI-CEC (tracker F48), for
+# SteamOS's cec-audio-control. The instance names the desktop user whose
+# cec-audio-control socket WirePlumber uses:
+#
+#   sudo systemctl enable --now nvidia-dp-cec-volume@USER.service
+#
+# The drop-in hands the volume to the TV (default-sink-volume = 1.0), which
+# only works with CEC, so it exists only while the module is loaded: at boot
+# this writes it if nvidia-dp-cec.ko is loaded and removes it otherwise (a
+# kernel the module was not built for); stopping removes it. Removing the
+# package (Arch) or packaging/steamos/uninstall.sh stops and disables every
+# instance. Enable one instance only: the drop-in names one user's socket, as
+# in Valve's own profile. The PKGBUILD fills in the directory of volume.sh.
+
+[Unit]
+Description=nvidia-dp-cec: TV volume over HDMI-CEC for %i (WirePlumber drop-in while the module is loaded)
+ConditionPathExists=/usr/lib/systemd/user/cec-audio-control.socket
+RequiresMountsFor=@LIBDIR@
+# After the module is loaded (modules-load.d, or the SteamOS load unit), and
+# after SteamOS regenerates /run/wireplumber (wireplumber-sysconf.service)
+After=systemd-modules-load.service nvidia-dp-cec-load.service wireplumber-sysconf.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@LIBDIR@/volume.sh start %i
+ExecStop=@LIBDIR@/volume.sh stop
+
+[Install]
+WantedBy=multi-user.target

@@ -3,15 +3,17 @@
 #
 # Usage: nvidia-dp-cec-check [-k RELEASE]
 #
-# Prints which backend of nvidia-dp-cec.ko applies on this machine and why,
-# and whether the installed packages match (tracker D21, D22). It decides for
-# every installed kernel the module is built for (-k: only RELEASE), from the
-# module's nvidia_branches modinfo field, the NVIDIA driver's license and
-# version, and the kernel's CFI setting:
-#  - backend=rm, nvidia-dp-cec-dkms alone: the open NVIDIA kernel modules on
-#    a branch the module supports, on a kernel without kernel CFI;
-#  - backend=helper, also nvidia-dp-cec-helper: otherwise. If the kernels
-#    disagree, the helper backend, which works on all of them.
+# Prints which GPU access path of nvidia-dp-cec.ko applies on this machine
+# and why, and whether the installed packages match (tracker D21, D22, D26).
+# It decides for every installed kernel the module is built for (-k: only
+# RELEASE), from the module's nvidia_branches modinfo field, the NVIDIA
+# driver's license and version, and the kernel's CFI setting:
+#  - gpu_access=kernel, nvidia-dp-cec-dkms alone: the module calls the NVIDIA
+#    driver itself; the open NVIDIA kernel modules on a branch the module
+#    supports, on a kernel without kernel CFI;
+#  - gpu_access=userspace, also nvidia-dp-cec-helper: the helper calls the
+#    NVIDIA driver; otherwise. If the kernels disagree, userspace GPU access,
+#    which works on all of them.
 # It also says whether each kernel accepts unsigned modules and whether the
 # module is signed. With Secure Boot on, a kernel that refuses unsigned
 # modules and no enrolled DKMS signing key (docs/install.md, Secure Boot), it
@@ -26,7 +28,7 @@ set -euo pipefail
 
 PROG=nvidia-dp-cec-check
 MODULES=/usr/lib/modules
-FORCE_BACKEND=
+FORCE_GPU_ACCESS=
 
 say() {
 	printf '%s: %s\n' "$PROG" "$*" >&2
@@ -37,10 +39,10 @@ die() {
 	exit 2
 }
 
-# backend.sh next to this script in a checkout, else the installed one
-lib=$(dirname "$(readlink -f "$0")")/backend.sh
-[ -r "$lib" ] || lib=/usr/lib/nvidia-dp-cec/backend.sh
-# shellcheck source=packaging/backend.sh
+# lib/gpu_access.sh next to this script in a checkout, else the installed one
+lib=$(dirname "$(readlink -f "$0")")/lib/gpu_access.sh
+[ -r "$lib" ] || lib=@LIBDIR@/gpu_access.sh
+# shellcheck source=packaging/lib/gpu_access.sh
 . "$lib"
 
 kvers=()
@@ -59,7 +61,7 @@ case ${1-} in
 	;;
 esac
 
-rm=() helper=()
+kernel=() userspace=()
 for kver in "${kvers[@]}"; do
 	if ! ko=$(modinfo -k "$kver" -n nvidia_dp_cec 2>/dev/null); then
 		printf '%s: nvidia-dp-cec is not built for this kernel (dkms status nvidia-dp-cec)\n' "$kver"
@@ -68,9 +70,9 @@ for kver in "${kvers[@]}"; do
 	elif [ ! -r "$MODULES/$kver/build/.config" ]; then
 		printf '%s: no kernel headers (%s)\n' "$kver" "$MODULES/$kver/build"
 	else
-		decide_backend "$ko" "$kver" "$MODULES/$kver/build"
-		printf '%s: backend=%s: %s\n' "$kver" "$BACKEND" "$REASON"
-		if [ "$BACKEND" = rm ]; then rm+=("$kver"); else helper+=("$kver"); fi
+		decide_gpu_access "$ko" "$kver" "$MODULES/$kver/build"
+		printf '%s: gpu_access=%s: %s\n' "$kver" "$GPU_ACCESS" "$REASON"
+		if [ "$GPU_ACCESS" = kernel ]; then kernel+=("$kver"); else userspace+=("$kver"); fi
 		signer=$(modinfo -F signer "$ko" 2>/dev/null) || signer=
 		if unsigned_modules_allowed "$kver" "$MODULES/$kver/build"; then
 			printf '  unsigned modules load (%s), tainting the kernel (E)\n' "$UNSIGNED_REASON"
@@ -98,35 +100,32 @@ abort_secure_boot() {
 	[ -z "$KEY_NOTE" ] || echo "$KEY_NOTE"
 	exit 3
 }
-[ ${#rm[@]} -gt 0 ] || [ ${#helper[@]} -gt 0 ] || {
+[ ${#kernel[@]} -gt 0 ] || [ ${#userspace[@]} -gt 0 ] || {
 	[ "$sb_abort" = 0 ] || abort_secure_boot
 	die "no kernel to decide for"
 }
 
-need="rm"
-if [ ${#helper[@]} -gt 0 ]; then
-	need=helper
-	[ ${#rm[@]} -eq 0 ] ||
-		echo "The kernels disagree; the helper backend works on all of them."
+need=kernel
+if [ ${#userspace[@]} -gt 0 ]; then
+	need=userspace
+	[ ${#kernel[@]} -eq 0 ] ||
+		echo "The kernels disagree; userspace GPU access works on all of them."
 fi
-# what modprobe applies: the last backend= of the options lines, default rm
-configured=$(modprobe -c 2>/dev/null | awk '$1 == "options" && $2 == "nvidia_dp_cec" {
-	for (i = 3; i <= NF; i++) if ($i ~ /^backend=/) b = substr($i, 9) } END { print b }')
-configured=${configured:-rm}
+configured=$(modprobe_gpu_access)
 
 status=0
 if [ "$need" = "$configured" ]; then
-	echo "Configured: backend=$configured, as needed."
-elif [ "$need" = helper ]; then
-	echo "Configured: backend=$configured. Install nvidia-dp-cec-helper (built with nvidia-dp-cec-dkms, docs/install.md)."
+	echo "Configured: gpu_access=$configured, as needed."
+elif [ "$need" = userspace ]; then
+	echo "Configured: gpu_access=$configured. Install nvidia-dp-cec-helper (built with nvidia-dp-cec-dkms, docs/install.md)."
 	status=1
 else
-	echo "Configured: backend=$configured. The RM backend applies: remove nvidia-dp-cec-helper (pacman -R nvidia-dp-cec-helper), unless you chose the helper on purpose."
+	echo "Configured: gpu_access=$configured. Kernel GPU access applies: remove nvidia-dp-cec-helper (pacman -R nvidia-dp-cec-helper), unless you chose userspace GPU access on purpose."
 	status=1
 fi
-loaded=$(cat /sys/module/nvidia_dp_cec/parameters/backend 2>/dev/null) || loaded=
+loaded=$(cat /sys/module/nvidia_dp_cec/parameters/gpu_access 2>/dev/null) || loaded=
 if [ -n "$loaded" ] && [ "$loaded" != "$configured" ]; then
-	echo "The loaded module runs backend=$loaded; reboot, or stop cecd and cec-audio-control and run: sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec"
+	echo "The loaded module runs gpu_access=$loaded. Installing or removing nvidia-dp-cec-helper swaps it at the end of that pacman transaction; otherwise reboot, or run (it stops and restarts cecd): sudo @LIBDIR@/swap.sh reload-if-changed"
 fi
 [ "$sb_abort" = 0 ] || abort_secure_boot
 exit "$status"

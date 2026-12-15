@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # nvidia-dp-cec-dkms scriptlet. The module itself is built and removed by
-# Arch's dkms hooks; the backend check runs from 90-nvidia-dp-cec-check.hook
-# once DKMS has built it.
+# Arch's dkms hooks; the GPU access check runs from
+# 90-nvidia-dp-cec-check.hook once DKMS has built it, and
+# 95-nvidia-dp-cec-swap.hook swaps a loaded module after an upgrade.
 
 _volume_hint() {
 	[ -e /usr/lib/systemd/user/cec-audio-control.socket ] || return 0
@@ -16,31 +17,10 @@ post_install() {
 	_volume_hint
 }
 
-post_upgrade() {
-	[ -d /sys/module/nvidia_dp_cec ] || return 0
-	echo "==> The new nvidia-dp-cec module loads at the next boot. To load it now, stop cecd"
-	echo "    and cec-audio-control (they hold /dev/cecN open), then:"
-	echo "      sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec"
-}
-
 # The drop-in must not outlive the module: stop (removes it) and disable every
 # volume instance, then let WirePlumber drop it.
 pre_remove() {
-	local units u f
-	[ -d /run/systemd/system ] || return 0
-	units=$(systemctl list-units --all --plain --no-legend 'nvidia-dp-cec-volume@*.service' | awk '{ print $1 }')
-	for f in /etc/systemd/system/*.wants/nvidia-dp-cec-volume@*.service; do
-		[ -L "$f" ] && units="$units ${f##*/}"
-	done
-	# shellcheck disable=SC2086 # unit names have no spaces
-	units=$(printf '%s\n' $units | sort -u)
-	[ -n "$units" ] || return 0
-	# shellcheck disable=SC2086
-	systemctl disable --now $units
-	for u in $units; do
-		u=${u#nvidia-dp-cec-volume@}
-		systemctl --user -M "${u%.service}@" try-restart wireplumber.service 2>/dev/null || true
-	done
+	/usr/lib/nvidia-dp-cec/volume.sh disable-all
 }
 
 post_remove() {

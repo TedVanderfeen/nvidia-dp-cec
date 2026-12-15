@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: MIT
+# shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
+# Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+#
+# The one build and install recipe of nvidia-dp-cec (oo-design §14, D25),
+# built from this checkout: run makepkg in packaging/. It packages the
+# committed HEAD; uncommitted changes are not included. NVDPCEC_LAYOUT picks
+# the system:
+#
+# arch (default; tracker D22)
+#   nvidia-dp-cec-dkms    the module through DKMS (gpu_access=kernel), the
+#                         nvidia-dp-cec-check command and its pacman hook,
+#                         the in-place swap hook, the install logic
+#                         (/usr/lib/nvidia-dp-cec) and the TV volume unit
+#   nvidia-dp-cec-helper  userspace GPU access: the helper, its unit, the
+#                         udev rule and gpu_access=userspace in modprobe.d;
+#                         only where nvidia-dp-cec-check says so (closed
+#                         driver, a branch the module does not list, or
+#                         kernel CFI)
+#
+# steamos (packaging/steamos/install.sh runs it in its build container)
+#   nvidia-dp-cec-steamos the module built and signed for one kernel, the
+#                         static helper, the install logic and the units,
+#                         at their absolute SteamOS paths under
+#                         /home/.nvidia-dp-cec and /etc/systemd/system.
+#                         Needs NVDPCEC_KDIR (the kernel's build tree) and
+#                         NVDPCEC_KVER; signs with NVDPCEC_SIGN_KEY and
+#                         NVDPCEC_SIGN_CERT when given.
+
+_layout=${NVDPCEC_LAYOUT:-arch}
+
+_repo() {
+	git -C "${startdir:-.}" rev-parse --show-toplevel
+}
+
+pkgbase=nvidia-dp-cec
+# r<commits>.<hash> of HEAD. Computed here rather than in pkgver(), which
+# would rewrite this tracked file.
+pkgver=$(printf 'r%s.%s' "$(git -C "$(_repo)" rev-list --count HEAD)" \
+	"$(git -C "$(_repo)" rev-parse --short HEAD)")
+pkgrel=1
+pkgdesc='HDMI-CEC for NVIDIA GPUs through DisplayPort to HDMI adapters'
+arch=(x86_64)
+url='https://github.com/TedVanderfeen/nvidia-dp-cec'
+license=('MIT')
+case $_layout in
+arch)
+	pkgname=(nvidia-dp-cec-dkms nvidia-dp-cec-helper)
+	makedepends=(git rust)
+	options=(!debug)
+	;;
+steamos)
+	pkgname=(nvidia-dp-cec-steamos)
+	makedepends=(git rust rust-musl)
+	# strip would drop the module's signature
+	options=(!debug !strip)
+	;;
+*)
+	printf 'NVDPCEC_LAYOUT must be arch or steamos, not %s\n' "$_layout" >&2
+	exit 1
+	;;
+esac
+
+prepare() {
+	rm -rf "$pkgbase"
+	mkdir "$pkgbase"
+	git -C "$(_repo)" archive --format=tar HEAD | tar -x -C "$pkgbase"
+}
+
+# _config_value KDIR OPTION: value of a CONFIG_ option in KDIR/.config, unquoted
+_config_value() {
+	sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$1/.config"
+}
+
+build() {
+	cd "$pkgbase"
+	case $_layout in
+	arch) _build_arch ;;
+	steamos) _build_steamos ;;
+	esac
+}
+
+_build_arch() {
+	# Secure Boot: stop here, on the machine the packages are for, when a
+	# kernel DKMS will build for refuses unsigned modules and DKMS has no
+	# enrolled signing key (docs/install.md). pacman cannot abort the install
+	# from the package's own scriptlets or hooks.
+	local k targets=()
+	for k in /usr/lib/modules/*/build/.config; do
+		grep -qs '^CONFIG_RUST=y' "$k" || continue
+		k=${k%/build/.config}
+		targets+=("${k##*/}" "$k/build")
+	done
+	# shellcheck source=packaging/lib/gpu_access.sh
+	. packaging/lib/gpu_access.sh
+	dkms_signing_key
+	if [ ${#targets[@]} -gt 0 ] && secure_boot_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
+		error "$SECURE_BOOT_ABORT"
+		[ -z "$KEY_NOTE" ] || plain "$KEY_NOTE"
+		return 1
+	fi
+	# the Rust helper, dynamic: Arch has glibc and libgcc (tracker P1)
+	make
+}
+
+# The Secure Boot check runs on the deck (install.sh): the container cannot
+# see its firmware state.
+_build_steamos() {
+	local ko=kmod/nvidia-dp-cec.ko hash vermagic
+	: "${NVDPCEC_KDIR:?NVDPCEC_KDIR: the kernel build tree to build against}"
+	: "${NVDPCEC_KVER:?NVDPCEC_KVER: the kernel release to build for}"
+	if [ "${NVDPCEC_SIGN_KEY:+1}" != "${NVDPCEC_SIGN_CERT:+1}" ]; then
+		error "NVDPCEC_SIGN_KEY and NVDPCEC_SIGN_CERT go together"
+		return 1
+	fi
+	# the kernel's exact rustc build, through tools/kernel-rustc.sh (F18)
+	make -C kmod KDIR="$NVDPCEC_KDIR" -j"$(nproc)"
+	if [ -n "${NVDPCEC_SIGN_KEY-}" ]; then
+		hash=$(_config_value "$NVDPCEC_KDIR" CONFIG_MODULE_SIG_HASH)
+		if [ -z "$hash" ]; then
+			error "the kernel in $NVDPCEC_KDIR has no module signing (CONFIG_MODULE_SIG_HASH)"
+			return 1
+		fi
+		"$NVDPCEC_KDIR/scripts/sign-file" "$hash" "$NVDPCEC_SIGN_KEY" "$NVDPCEC_SIGN_CERT" "$ko"
+	fi
+	vermagic=$(modinfo -F vermagic "$ko")
+	if [ "${vermagic%% *}" != "$NVDPCEC_KVER" ]; then
+		error "built for '${vermagic%% *}', expected $NVDPCEC_KVER"
+		return 1
+	fi
+	# static (musl): SteamOS has no toolchain, and /home outlives its /usr
+	make static
+}
+
+check() {
+	cd "$pkgbase"
+	make test
+}
+
+# _lib DEST LIBDIR SHAREDIR: the install logic (packaging/lib), filled in
+_lib() {
+	local f mode
+	for f in common gpu_access swap volume; do
+		mode=0644
+		[ ! -x "packaging/lib/$f.sh" ] || mode=0755
+		sed -e "s|@LAYOUT@|$_layout|g" -e "s|@LIBDIR@|$2|g" -e "s|@SHAREDIR@|$3|g" \
+			"packaging/lib/$f.sh" | install -Dm "$mode" /dev/stdin "$1/$f.sh"
+	done
+}
+
+package_nvidia-dp-cec-dkms() {
+	pkgdesc+=' (kernel module, DKMS)'
+	# sources and scripts only; kernel-rustc.sh fetches x86_64 toolchains, a
+	# matching system rustc works on any architecture
+	arch=(any)
+	license=('GPL-2.0-only OR MIT' 'MIT')
+	# tools/kernel-rustc.sh fetches the kernel's exact rustc: curl, zstd,
+	# tar; it checks signatures with pacman's gpg keyring
+	depends=(dkms bash kmod curl zstd tar gnupg)
+	install=arch/nvidia-dp-cec-dkms.install
+
+	cd "$pkgbase"
+	local src="$pkgdir/usr/src/$pkgbase-$pkgver" lib=/usr/lib/nvidia-dp-cec
+	install -d "$src/tools"
+	cp -r --no-preserve=ownership kmod shared include "$src/"
+	install -m 0644 tools/kernel-rustc.sh "$src/tools/"
+	sed "s/@PKGVER@/$pkgver/" packaging/arch/dkms.conf >"$src/dkms.conf"
+
+	_lib "$pkgdir$lib" "$lib" /usr/share/nvidia-dp-cec
+	sed "s|@LIBDIR@|$lib|g" packaging/nvidia-dp-cec-check |
+		install -Dm 0755 /dev/stdin "$pkgdir/usr/bin/nvidia-dp-cec-check"
+	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-check.hook \
+		"$pkgdir/usr/share/libalpm/hooks/90-nvidia-dp-cec-check.hook"
+	sed "s|@LIBDIR@|$lib|g" packaging/arch/95-nvidia-dp-cec-swap.hook |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/share/libalpm/hooks/95-nvidia-dp-cec-swap.hook"
+	echo nvidia_dp_cec | install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/nvidia-dp-cec.conf"
+
+	sed "s|@LIBDIR@|$lib|g" packaging/nvidia-dp-cec-volume@.service |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-volume@.service"
+	install -Dm 0644 packaging/90-nvidia-dp-cec-volume.conf \
+		"$pkgdir/usr/share/nvidia-dp-cec/90-nvidia-dp-cec-volume.conf"
+
+	install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/nvidia-dp-cec-dkms/LICENSE"
+}
+
+package_nvidia-dp-cec-helper() {
+	pkgdesc+=' (userspace GPU access)'
+	# libgcc_s.so.1 (the unwinder Rust's std links) is in libgcc since Arch
+	# split gcc-libs, which now pulls in every GCC runtime library
+	depends=(glibc libgcc "nvidia-dp-cec-dkms=$pkgver-$pkgrel")
+	install=arch/nvidia-dp-cec-helper.install
+
+	cd "$pkgbase"
+	install -Dm 0755 build/nvidia-dp-cec-helper "$pkgdir/usr/bin/nvidia-dp-cec-helper"
+	sed "s|@HELPER@|/usr/bin/nvidia-dp-cec-helper|g" packaging/nvidia-dp-cec-helper.service |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-helper.service"
+	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-helper.rules \
+		"$pkgdir/usr/lib/udev/rules.d/90-nvidia-dp-cec-helper.rules"
+	echo 'options nvidia_dp_cec gpu_access=userspace' |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modprobe.d/nvidia-dp-cec-helper.conf"
+
+	install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/nvidia-dp-cec-helper/LICENSE"
+}
+
+# The absolute SteamOS paths: unpacking this package is the whole install
+# (install.sh copies home/.nvidia-dp-cec and etc/systemd/system from it)
+package_nvidia-dp-cec-steamos() {
+	pkgdesc+=' (SteamOS, kernel '"$NVDPCEC_KVER"')'
+	cd "$pkgbase"
+	local dir=/home/.nvidia-dp-cec units="$pkgdir/etc/systemd/system" ko=kmod/nvidia-dp-cec.ko mdeps msoftdeps
+	install -Dm 0644 "$ko" "$pkgdir$dir/modules/$NVDPCEC_KVER/nvidia-dp-cec.ko"
+	install -Dm 0755 build/nvidia-dp-cec-helper "$pkgdir$dir/bin/nvidia-dp-cec-helper"
+	_lib "$pkgdir$dir/lib" "$dir/lib" "$dir/share"
+	install -Dm 0644 packaging/90-nvidia-dp-cec-volume.conf "$pkgdir$dir/share/90-nvidia-dp-cec-volume.conf"
+
+	# the module's dependencies and pre: softdeps, which insmod does not load:
+	# the load unit modprobes them first
+	mdeps=$(modinfo -F depends "$ko" | tr , ' ')
+	msoftdeps=$(modinfo -F softdep "$ko" | awk '{ for (i = 1; i <= NF; i++) {
+		if ($i == "pre:") p = 1; else if ($i == "post:") p = 0; else if (p) s = s (s ? " " : "") $i } } END { print s }')
+	sed -e "s|@DEPENDS@|$mdeps|g" -e "s|@SOFTDEPS@|$msoftdeps|g" \
+		-e '/^ExecStartPre=-\{0,1\}\/usr\/bin\/modprobe -a *$/d' \
+		packaging/steamos/nvidia-dp-cec-load.service |
+		install -Dm 0644 /dev/stdin "$units/nvidia-dp-cec-load.service"
+	sed "s|@LIBDIR@|$dir/lib|g" packaging/nvidia-dp-cec-volume@.service |
+		install -Dm 0644 /dev/stdin "$units/nvidia-dp-cec-volume@.service"
+	# the helper lives under /home, which the unit otherwise hides: only this
+	# tree is made visible, read-only
+	sed -e "s|@HELPER@|$dir/bin/nvidia-dp-cec-helper|g" \
+		-e "s|^ProtectHome=yes\$|ProtectHome=tmpfs\nBindReadOnlyPaths=$dir|" \
+		packaging/nvidia-dp-cec-helper.service |
+		install -Dm 0644 /dev/stdin "$units/nvidia-dp-cec-helper.service"
+}

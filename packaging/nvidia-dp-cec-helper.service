@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
-# nvidia-dp-cec helper backend: DisplayPort AUX I/O for nvidia-dp-cec.ko.
-# Installed by packaging/steamos/install.sh or the nvidia-dp-cec-helper
-# package only for the helper backend, with the helper's path.
+# nvidia-dp-cec helper: userspace GPU access (DisplayPort AUX I/O through the
+# NVIDIA driver) for nvidia-dp-cec.ko loaded with gpu_access=userspace. The
+# PKGBUILD fills in the helper's path; on SteamOS it also makes only
+# /home/.nvidia-dp-cec visible (read-only) under ProtectHome. Shipped by the
+# nvidia-dp-cec-helper package (Arch) or enabled by
+# packaging/steamos/install.sh only for userspace GPU access.
 #
 # The helper needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA

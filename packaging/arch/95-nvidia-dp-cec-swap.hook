@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-dkms: swap a loaded nvidia-dp-cec.ko in place when the
+# transaction changed it, so the new build or GPU access path runs without a
+# reboot (oo-design §14). Runs after Arch's 70-dkms-install.hook (the new
+# module is built and installed by then) and 90-nvidia-dp-cec-check.hook.
+# swap.sh reload-if-changed swaps only a loaded module whose build
+# (srcversion) or gpu_access differs from the installed and configured one,
+# and stops cecd, cec-audio-control and the helper around it; otherwise it
+# restarts a helper whose binary was replaced. It owns every module and
+# helper restart: the scriptlets' post_upgrade runs before DKMS and this
+# hook. Silent when the transaction removed nvidia-dp-cec-dkms itself.
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = nvidia-dp-cec-dkms
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = nvidia-dp-cec-helper
+
+[Action]
+Description = Swapping a loaded nvidia-dp-cec module if it changed...
+When = PostTransaction
+Exec = /bin/sh -c '[ ! -x @LIBDIR@/swap.sh ] || @LIBDIR@/swap.sh reload-if-changed'
