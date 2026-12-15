@@ -405,6 +405,22 @@ fn clear_unregisters_everything() {
 }
 
 #[test]
+fn adapters_lists_the_registered_adapters_only() {
+    // The userspace GPU access fails every pending transmit through it when the helper closes.
+    let mut r = registry();
+    let e = edid(0x1000);
+    r.registrar().set_connector(PCI, &e, Err(Lookup::Ambiguous));
+    r.registrar().no_device.push(PCI2);
+    assert_eq!(r.display_seen(0, None, &facts(PCI, 0x100), &e), Some(id(1)));
+    assert_eq!(r.display_seen(0, None, &facts(PCI, 0x200), &e), Some(id(2)));
+    assert_eq!(r.display_seen(0, None, &facts(PCI2, 0x100), &e), None);
+    let ids: Vec<u32> = r.adapters().map(|a| a.id.get()).collect();
+    assert_eq!(ids, [1, 2]);
+    r.clear(false);
+    assert_eq!(r.adapters().count(), 0);
+}
+
+#[test]
 fn traffic_reaches_the_registered_adapter_only() {
     let (mut r, _, _) = registered();
     r.received(id(1), &[0x04, 0x36]);

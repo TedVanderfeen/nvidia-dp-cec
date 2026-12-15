@@ -25,11 +25,14 @@
 use core::fmt::{self, Write};
 
 use crate::shared::edid;
-use crate::shared::uapi::NVDPCEC_PHYS_ADDR_INVALID;
 
 /// Size of a CEC adapter name buffer, NUL included (`struct cec_adapter`
-/// `name`, `nvdpcec_adapter_add.name`).
+/// `name`).
 pub(crate) const NAME_LEN: usize = 32;
+
+/// No physical address: `CEC_PHYS_ADDR_INVALID` (the shim asserts it as
+/// `NVDPCEC_PHYS_ADDR_INVALID`).
+pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
 
 /// How long an adapter's display must stay missing before the adapter is
 /// unregistered: `drm_dp_cec_unregister_delay`'s default (1 s), which
@@ -39,7 +42,7 @@ pub(crate) const UNREGISTER_DELAY_MS: u64 = 1000;
 /// The CEC physical address in `edid`, or invalid if there is no EDID or no
 /// HDMI Vendor-Specific Data Block (`rescan()` in `src/service.c`).
 pub(crate) fn phys_addr(edid: &[u8]) -> u16 {
-    edid::phys_addr(edid).unwrap_or(NVDPCEC_PHYS_ADDR_INVALID)
+    edid::phys_addr(edid).unwrap_or(PHYS_ADDR_INVALID)
 }
 
 /// Writes into a fixed buffer, silently truncating; one byte stays free for

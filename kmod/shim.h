@@ -19,6 +19,9 @@
 
 #include "nvidia-dp-cec.h"
 
+/* No physical address (CEC_PHYS_ADDR_INVALID); module-internal, not uapi. */
+#define NVDPCEC_PHYS_ADDR_INVALID 0xffff
+
 /* -------------------------------------------------------------------------
  * Module parameter
  */
@@ -177,7 +180,7 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 void nvdpcec_shim_debug_dp_irq(u32 gpu, u32 display_id);
 
 /* -------------------------------------------------------------------------
- * Control device /dev/nvidia-dp-cec (helper backend, include/uapi v1)
+ * Control device /dev/nvidia-dp-cec (userspace GPU access, include/uapi v2)
  *
  * The shim owns the miscdevice, the wait queue, copy_{to,from}_user and
  * blocking; Rust owns the queue and all state. File semantics match the C
@@ -191,14 +194,19 @@ void nvdpcec_shim_debug_dp_irq(u32 gpu, u32 display_id);
  * - write() of 0 bytes returns 0, even before HELLO (was -EPROTO);
  * - write() hands records to nvdpcec_rs_ctl_event() one at a time and
  *   returns the bytes done so far, or the first record's errno;
- * - ioctl: the kernel copy holds at most 128 bytes (sizeof(struct
- *   nvdpcec_adapter_add)); a cmd with a larger _IOC_SIZE gets -ENOTTY, even
+ * - ioctl: the kernel copy holds at most 48 bytes (sizeof(struct
+ *   nvdpcec_display)); a cmd with a larger _IOC_SIZE gets -ENOTTY, even
  *   before HELLO (was -EPROTO); a copy-in fault gets -EFAULT.
  */
 
 int nvdpcec_shim_ctl_register(void);   /* misc_register(), mode 0600 */
 void nvdpcec_shim_ctl_unregister(void);
 void nvdpcec_shim_ctl_wake(void);      /* requests were queued: wake readers/pollers */
+/*
+ * copy_from_user(dst, u64_to_user_ptr(uptr), len) during an ioctl (the
+ * EDID of NVDPCEC_IOC_DISPLAY); 0 or -EFAULT. Process context, may sleep.
+ */
+int nvdpcec_shim_copy_from_user(void *dst, u64 uptr, u32 len);
 
 int nvdpcec_rs_ctl_open(void);         /* 0, or -EBUSY if already open */
 void nvdpcec_rs_ctl_release(void);

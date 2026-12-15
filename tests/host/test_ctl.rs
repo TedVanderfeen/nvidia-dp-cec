@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! The helper backend's control-device protocol, against the behaviour of the
-//! C module at commit 66794f5 (kmod/nvidia-dp-cec.c).
+//! The userspace GPU access's control-device protocol (uapi v2); the queue and
+//! event rules against the behaviour of the C module at commit 66794f5
+//! (kmod/nvidia-dp-cec.c).
 
 use crate::logic::ctl::*;
+use crate::shared::host::PciAddr;
 use crate::shared::uapi::*;
 
 fn req(id: u32) -> NvdpcecRequest {
@@ -77,47 +79,70 @@ fn replay_restores_enable_then_monitor_then_mask_with_broadcast() {
     ]);
 }
 
-fn add_record(key: &[u8], name: &[u8]) -> NvdpcecAdapterAdd {
-    let mut a = NvdpcecAdapterAdd {
-        key: [0; 64],
-        name: [0; 32],
-        caps: 0,
-        flags: 0,
-        drm_card_no: 0,
-        drm_connector_id: 0,
+#[test]
+fn release_of_an_old_id_is_read_before_any_request_for_its_successor() {
+    // A re-registration queues RELEASE{old} before the new adapter exists, so the
+    // helper forgets (and idles) the old id before ENABLE{new} reaches it.
+    let mut q = RequestQueue::new();
+    q.open();
+    q.push(&release(4, true)).unwrap();
+    q.push(&request(NVDPCEC_REQ_ENABLE, 5, 1)).unwrap();
+    let mut out = [NvdpcecRequest::default(); 8];
+    assert_eq!(q.pop(&mut out), 2);
+    assert_eq!(
+        out[..2].iter().map(|r| (r.type_, r.id, r.value)).collect::<Vec<_>>(),
+        [(NVDPCEC_REQ_RELEASE, 4, 1), (NVDPCEC_REQ_ENABLE, 5, 1)]
+    );
+    assert_eq!(release(4, false).value, 0);
+}
+
+fn display_record() -> NvdpcecDisplay {
+    NvdpcecDisplay {
         pci_domain: 0,
-        pci_bus: 0,
+        pci_bus: 1,
         pci_devfn: 0,
-        id: 0,
-    };
-    a.key[..key.len()].copy_from_slice(key);
-    a.name[..name.len()].copy_from_slice(name);
-    a
+        display_id: 0x200,
+        cec_cap: 0x07,
+        dpcd_rev: 0x14,
+        hdmi_branch: 1,
+        reserved0: 0,
+        ident: *b"\x00\x1c\xf8LSPCON\x01\x02\x03",
+        edid_ptr: 0,
+        edid_len: 256,
+        id: 99,
+    }
 }
 
 #[test]
-fn add_key_is_terminated_in_place_and_must_not_be_empty() {
-    let mut a = add_record(b"0000:01:00.0/dp-0x00000200", b"");
-    assert_eq!(add_key(&mut a), Some(&b"0000:01:00.0/dp-0x00000200"[..]));
-    assert!(key_eq(&a.key, b"0000:01:00.0/dp-0x00000200"));
-    assert!(!key_eq(&a.key, b"0000:01:00.0/dp-0x00000800"));
-
-    let mut full = add_record(&[b'k'; 64], b"");
-    assert_eq!(add_key(&mut full).map(<[u8]>::len), Some(63));
-    assert_eq!(full.key[63], 0);
-
-    let mut empty = add_record(b"", b"x");
-    assert_eq!(add_key(&mut empty), None);
+fn display_records_become_the_facts_the_registry_takes() {
+    let f = display(&display_record()).unwrap();
+    assert_eq!(f.pci, PciAddr { domain: 0, bus: 1, devfn: 0 });
+    assert_eq!((f.display_id, f.cec_cap, f.dpcd_rev, f.hdmi_branch), (0x200, 0x07, 0x14, true));
+    assert_eq!(&f.ident, b"\x00\x1c\xf8LSPCON\x01\x02\x03");
+    let sink = display(&NvdpcecDisplay { hdmi_branch: 0, edid_len: 0, ..display_record() }).unwrap();
+    assert!(!sink.hdmi_branch);
+    let max = NvdpcecDisplay { edid_len: NVDPCEC_EDID_MAX as u32, ..display_record() };
+    assert!(display(&max).is_some());
 }
 
 #[test]
-fn add_name_defaults_to_the_device_name_and_stays_terminated() {
-    let name = add_name(&add_record(b"k", b"NVIDIA DP-1"));
-    assert_eq!(&name[..12], b"NVIDIA DP-1\0");
-    let dflt = add_name(&add_record(b"k", b""));
-    assert_eq!(&dflt[..14], b"nvidia-dp-cec\0");
-    let long = add_name(&add_record(b"k", &[b'n'; 32]));
-    assert_eq!(long[31], 0);
+fn invalid_display_records_are_refused() {
+    let bad = [
+        NvdpcecDisplay { display_id: 0, ..display_record() },
+        NvdpcecDisplay { display_id: 0x300, ..display_record() },
+        NvdpcecDisplay { cec_cap: 0x06, ..display_record() },
+        NvdpcecDisplay { edid_len: NVDPCEC_EDID_MAX as u32 + 1, ..display_record() },
+        NvdpcecDisplay { reserved0: 1, ..display_record() },
+    ];
+    for d in &bad {
+        assert_eq!(display(d), None, "{d:?}");
+    }
+}
+
+#[test]
+fn scan_done_records_need_reserved_zero() {
+    assert!(scan_done(&NvdpcecScanDone { rescan_ms: 7, reserved: 0 }));
+    assert!(!scan_done(&NvdpcecScanDone { rescan_ms: 0, reserved: 1 }));
 }
 
 #[test]

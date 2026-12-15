@@ -9,8 +9,9 @@
 //!   nvidia.ko's in-kernel RM interface ([`rm`]; open driver 565+ on an allowlisted branch, no
 //!   kernel CFI; D19), with the shared engine ([`shared::engine`]) and the module's display
 //!   registry ([`logic::registry`]);
-//! - `userspace` → [`helper`]: the module exposes `/dev/nvidia-dp-cec` and the userspace helper
-//!   does the AUX I/O (closed driver, other branches, kCFI kernels). RM is never touched.
+//! - `userspace` → [`userspace_gpu`]: the module exposes `/dev/nvidia-dp-cec` (uapi v2) and the
+//!   userspace helper does the RM access, scan and AUX I/O (closed driver, other branches, kCFI
+//!   kernels), reporting raw display facts into the same display registry. RM is never touched.
 //!
 //! There is no fallback: with `kernel`, a driver or kernel that kernel GPU access can't use fails
 //! the load with an error that names the cause. RM without an attached GPU is not such a case:
@@ -29,7 +30,6 @@ use kernel::sync::Arc;
 
 use logic::gpu_access::GpuAccess;
 
-mod helper;
 mod kernel_gpu;
 mod logic;
 mod registry;
@@ -37,6 +37,7 @@ mod rm;
 #[path = "../shared/mod.rs"]
 mod shared;
 mod shim;
+mod userspace_gpu;
 mod wq;
 
 module! {
@@ -49,7 +50,7 @@ module! {
 
 enum Backend {
     Kernel(Arc<kernel_gpu::KernelGpuAccess>),
-    Helper(Pin<KBox<helper::Helper>>, shim::CtlDevice),
+    Userspace(Pin<KBox<userspace_gpu::UserspaceGpuAccess>>, shim::CtlDevice),
 }
 
 struct NvidiaDpCec {
@@ -137,8 +138,8 @@ impl kernel::Module for NvidiaDpCec {
                 }
             },
             GpuAccess::Userspace => {
-                let (h, dev) = helper::Helper::start()?;
-                Backend::Helper(h, dev)
+                let (u, dev) = userspace_gpu::UserspaceGpuAccess::start()?;
+                Backend::Userspace(u, dev)
             }
         };
         Ok(NvidiaDpCec {
@@ -152,7 +153,7 @@ impl Drop for NvidiaDpCec {
     fn drop(&mut self) {
         match self.backend.take() {
             Some(Backend::Kernel(k)) => k.stop(),
-            Some(Backend::Helper(h, dev)) => h.stop(dev),
+            Some(Backend::Userspace(u, dev)) => u.stop(dev),
             None => {}
         }
     }

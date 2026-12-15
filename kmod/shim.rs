@@ -2,7 +2,7 @@
 
 //! Rust side of the C shim (`shim.h`): every `nvdpcec_shim_*` declaration, and thin safe
 //! wrappers. The `nvdpcec_rs_*` functions the shim calls are defined in [`crate::registry`] (CEC
-//! adapter callbacks) and in [`crate::helper`] (control device).
+//! adapter callbacks) and in [`crate::userspace_gpu`] (control device).
 
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
@@ -71,6 +71,7 @@ unsafe extern "C" {
     fn nvdpcec_shim_ctl_register() -> c_int;
     fn nvdpcec_shim_ctl_unregister();
     fn nvdpcec_shim_ctl_wake();
+    fn nvdpcec_shim_copy_from_user(dst: *mut c_void, uptr: u64, len: u32) -> c_int;
     fn nvdpcec_shim_debug_dp_irq(gpu: u32, display_id: u32);
 }
 
@@ -195,7 +196,8 @@ pub(crate) fn drm_find_connector(pci: PciAddr, edid: &[u8]) -> Result<Connector>
     Ok(c)
 }
 
-/// The control device `/dev/nvidia-dp-cec` (helper backend). Dropping it unregisters the device.
+/// The control device `/dev/nvidia-dp-cec` (userspace GPU access). Dropping it unregisters the
+/// device.
 pub(crate) struct CtlDevice(());
 
 impl CtlDevice {
@@ -220,6 +222,18 @@ impl Drop for CtlDevice {
 pub(crate) fn ctl_wake() {
     // SAFETY: no arguments; the wait queue is static.
     unsafe { nvdpcec_shim_ctl_wake() };
+}
+
+/// Fills `dst` from the user address `uptr` (`copy_from_user`); `EFAULT` on a fault. Only in an
+/// ioctl, from the calling process.
+pub(crate) fn copy_from_user(dst: &mut [u8], uptr: u64) -> Result {
+    let len = u32::try_from(dst.len()).map_err(|_| EINVAL)?;
+    // SAFETY: `dst` is valid for writes of `len` bytes; the shim checks the user range.
+    let ret = unsafe { nvdpcec_shim_copy_from_user(dst.as_mut_ptr().cast(), uptr, len) };
+    if ret < 0 {
+        return Err(Error::from_errno(ret));
+    }
+    Ok(())
 }
 
 /// Dynamic-debug message for one DP IRQ callback (`shim.h`); safe in RM's event callback.

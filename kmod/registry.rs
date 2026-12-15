@@ -4,9 +4,9 @@
 //! §4.7): the CEC callback data of every adapter, the one `nvdpcec_rs_adap_*` dispatch, and
 //! [`ShimRegistrar`], the kernel [`Registrar`] for [`crate::logic::registry::DisplayRegistry`].
 //!
-//! - **[`KAdapter`]:** the `priv` of every `nvdpcec_rs_adap_*` call, for both backends. Its
-//!   [`Link`] says which backend's adapter it is; the callbacks match on it (a static dispatch:
-//!   no function pointers, no global backend switch).
+//! - **[`KAdapter`]:** the `priv` of every `nvdpcec_rs_adap_*` call, for both GPU access paths.
+//!   Its [`Link`] says which path's adapter it is ([`KernelLink`] or [`UserspaceLink`]); the
+//!   callbacks match on it (a static dispatch: no function pointers, no global switch).
 //! - **[`ShimAdapter`]:** a registered `/dev/cecN` ([`Cec`]) together with its boxed
 //!   [`KAdapter`], unregistered before the box is freed. It is the only place that registers a
 //!   `priv` with the shim.
@@ -18,24 +18,18 @@
 //!   `nvdpcec_shim_cec_add` with the caps from DPCD `0x3000`, the phys addr, RX and TX results,
 //!   and `pr_*` logging.
 //!
-//! Interim (step 5 finishes it): the kernel GPU access registers through [`ShimRegistrar`]
-//! ([`Link::Kernel`] carries its [`KernelLink`]); the helper backend still keeps its own
-//! registration table and only registers its callback data as a [`KAdapter`] through
-//! [`ShimAdapter::add`] ([`Link::Userspace`] carries [`HAdapter`]; step 5: `UserspaceLink`).
-//!
 //! # Locking
 //!
 //! The CEC framework calls the callbacks with its adapter lock held; they take only the link's
-//! own lock (RM: the adapter's `io`) or the helper's queue spinlock. [`Cec`] calls and
-//! [`ShimAdapter::unregister`] take the adapter lock, so they run with at most the backend's
-//! state mutex held.
+//! own lock (kernel: the adapter's `io`) or the userspace GPU access's queue spinlock. [`Cec`]
+//! calls and [`ShimAdapter::unregister`] take the adapter lock, so they run with at most the
+//! path's state mutex held.
 
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use kernel::ffi::c_int;
 use kernel::prelude::*;
 
-use crate::helper::HAdapter;
 use crate::kernel_gpu::{KernelGpuAccess, KernelLink};
 use crate::logic::discover::{Connector, Lookup, NAME_LEN};
 use crate::logic::registry::Registrar;
@@ -44,6 +38,7 @@ use crate::shared::engine::{AdapterId, DisplayFacts, Request};
 use crate::shared::host::{Level, PciAddr};
 use crate::shared::uapi::NVDPCEC_MAX_MSG;
 use crate::shim::{self, Cec, CecDesc};
+use crate::userspace_gpu::{UserspaceGpuAccess, UserspaceLink};
 
 /// What a registered adapter's CEC callbacks drive. A concrete enum: the shim's
 /// `nvdpcec_rs_adap_*(priv, …)` entry points are fixed C functions, so `priv` points to one
@@ -52,9 +47,9 @@ pub(crate) enum Link {
     /// Kernel GPU access: the adapter's tunneling state behind its `io` mutex, AUX done
     /// synchronously as `drm_dp_cec.c`. Boxed because the mutex is pinned.
     Kernel(Pin<KBox<KernelLink>>),
-    /// Helper backend: what the framework last asked for; requests are queued for the helper.
-    /// Step 5: `UserspaceLink`.
-    Userspace(HAdapter),
+    /// Userspace GPU access: what the framework last asked for; requests are queued for the
+    /// helper, release queues `NVDPCEC_REQ_RELEASE`.
+    Userspace(UserspaceLink),
 }
 
 impl Link {
@@ -71,9 +66,7 @@ impl Link {
     fn release(&self, idle: bool) {
         match self {
             Link::Kernel(l) => l.release(idle),
-            // uapi v1 has no release request: the helper removes its adapters itself
-            // (REMOVE_ADAPTER), or it is gone. Step 5 queues `NVDPCEC_REQ_RELEASE` here.
-            Link::Userspace(_) => {}
+            Link::Userspace(l) => l.release(idle),
         }
     }
 }
@@ -144,11 +137,8 @@ pub(crate) fn lookup(err: Error) -> Lookup {
 enum LinkKind {
     /// Kernel GPU access, for [`KernelLink::new`].
     Kernel(NonNull<KernelGpuAccess>),
-    /// Helper backend; today's [`HAdapter`] reaches it through the backend's global. Step 5:
-    /// `NonNull<UserspaceGpuAccess>`.
-    // Step 5 registers through `ShimRegistrar` and removes this `allow`.
-    #[allow(dead_code)]
-    Userspace,
+    /// Userspace GPU access, for [`UserspaceLink::new`].
+    Userspace(NonNull<UserspaceGpuAccess>),
 }
 
 /// The kernel [`Registrar`], one type for both backends (design §4.7).
@@ -156,8 +146,9 @@ pub(crate) struct ShimRegistrar {
     kind: LinkKind,
 }
 
-// SAFETY: the access behind `LinkKind::Kernel` owns the registry this registrar lives in, so it
-// outlives the registrar, and it is only used as `&KernelGpuAccess`, which is `Sync`.
+// SAFETY: the access behind `LinkKind` owns the registry this registrar lives in, so it outlives
+// the registrar, and it is only used as `&KernelGpuAccess` or `&UserspaceGpuAccess`, which are
+// `Sync`.
 unsafe impl Send for ShimRegistrar {}
 
 impl ShimRegistrar {
@@ -166,11 +157,9 @@ impl ShimRegistrar {
         ShimRegistrar { kind: LinkKind::Kernel(access) }
     }
 
-    /// For the helper backend's registry.
-    // Step 5 registers through it and removes this `allow`.
-    #[allow(dead_code)]
-    pub(crate) fn userspace() -> Self {
-        ShimRegistrar { kind: LinkKind::Userspace }
+    /// For the userspace GPU access's registry; `access` outlives it.
+    pub(crate) fn userspace(access: NonNull<UserspaceGpuAccess>) -> Self {
+        ShimRegistrar { kind: LinkKind::Userspace(access) }
     }
 }
 
@@ -195,7 +184,7 @@ impl Registrar for ShimRegistrar {
                 let gpu = gpu.ok_or(EINVAL.to_errno())?;
                 Link::Kernel(KernelLink::new(access, gpu, d.display_id).map_err(|e| e.to_errno())?)
             }
-            LinkKind::Userspace => Link::Userspace(HAdapter::new(id.get())),
+            LinkKind::Userspace(access) => Link::Userspace(UserspaceLink::new(access, id)),
         };
         let adapter =
             KBox::new(KAdapter::new(link, *name), GFP_KERNEL).map_err(|_| ENOMEM.to_errno())?;

@@ -4,10 +4,10 @@
 //! `docs/reports/oo-design-76859d7.md` §4.7): [`DisplayRegistry`] decides, the kernel effects sit
 //! behind [`Registrar`].
 //!
-//! The RM backend reports displays through the engine's `CecPort`, the helper backend through
-//! uapi v2's `IOC_DISPLAY`/`IOC_SCAN_DONE`; both end in one registry over a [`Registrar`]. Per
-//! scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable display, then
-//! [`DisplayRegistry::scan_done`] once:
+//! The kernel GPU access reports displays through the engine's `CecPort`, the userspace GPU
+//! access through uapi v2's `IOC_DISPLAY`/`IOC_SCAN_DONE`; both end in one registry over a
+//! [`Registrar`]. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable
+//! display, then [`DisplayRegistry::scan_done`] once:
 //!
 //! - **Connector wait (F33):** a new display's adapter is registered once its DRM connector is
 //!   known, or after [`CONNECTOR_WAIT_MS`] without connector info, and not at all while the GPU
@@ -23,9 +23,9 @@
 //!   "Ids and queue order").
 //! - **Unregister delay:** a display missing from the scans for
 //!   [`discover::UNREGISTER_DELAY_MS`] is unregistered, without `idle` ([`Slot::missing`]).
-//! - **Orphans (helper backend, D13):** [`DisplayRegistry::orphan_all`] when the helper closes the
-//!   device, [`DisplayRegistry::reattach`] when a restarted one reports a display again,
-//!   [`DisplayRegistry::remove_orphans`] when the grace period ends.
+//! - **Orphans (userspace GPU access, D13):** [`DisplayRegistry::orphan_all`] when the helper
+//!   closes the device, [`DisplayRegistry::reattach`] when a restarted one reports a display
+//!   again, [`DisplayRegistry::remove_orphans`] when the grace period ends.
 //!
 //! Log messages go through [`Registrar::log`] without a trailing newline.
 
@@ -33,13 +33,12 @@ use core::ptr::addr_of_mut;
 
 use super::discover::{
     self, name_str, Action, Connector, Lookup, Registration, Slot, CONNECTOR_RESCAN_MS,
-    CONNECTOR_WAIT_MS, NAME_LEN,
+    CONNECTOR_WAIT_MS, NAME_LEN, PHYS_ADDR_INVALID,
 };
 use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::edid;
 use crate::shared::engine::{AdapterId, DisplayFacts};
 use crate::shared::host::{Level, PciAddr, PhysAddr};
-use crate::shared::uapi::NVDPCEC_PHYS_ADDR_INVALID;
 
 /// The kernel effects of registration. Kernel: ShimRegistrar (kmod/registry.rs). Tests:
 /// FakeRegistrar.
@@ -78,8 +77,6 @@ pub(crate) const MAX_ADAPTERS: usize = 32;
 /// uapi v2 `nvdpcec_scan_done.rescan_ms` for [`DisplayRegistry::scan_done`]'s answer `by` at
 /// `now`: 0 for no request, else the time left, at least 1 ms. Only relative times cross the
 /// uapi, since the module's and the helper's clocks differ (design §4.4.1 "Time base").
-// Step 5 (userspace GPU access) uses it and removes this `allow`.
-#[allow(dead_code)]
 pub(crate) fn rescan_ms(now: u64, by: Option<u64>) -> u32 {
     by.map_or(0, |t| u32::try_from(t.saturating_sub(now)).unwrap_or(u32::MAX).max(1))
 }
@@ -144,7 +141,7 @@ fn registered<A>(slots: &[Option<RegSlot<A>>], id: AdapterId) -> Option<&Registe
 }
 
 fn log_phys_addr<R: Registrar>(reg: &R, name: &[u8], pa: u16, edid: &[u8]) {
-    if pa == NVDPCEC_PHYS_ADDR_INVALID {
+    if pa == PHYS_ADDR_INVALID {
         reg.log(
             Level::Info,
             format_args!("{}: display disconnected or no physical address", name_str(name)),
@@ -219,7 +216,7 @@ impl<R: Registrar> DisplayRegistry<R> {
                 self.slots[i] = Some(RegSlot {
                     facts: *d,
                     reg: None,
-                    pa: NVDPCEC_PHYS_ADDR_INVALID,
+                    pa: PHYS_ADDR_INVALID,
                     slot: Slot::default(),
                     seen: false,
                     orphaned: false,
@@ -290,7 +287,7 @@ impl<R: Registrar> DisplayRegistry<R> {
                     );
                     reg.unregister(r.adapter, true);
                 }
-                s.pa = NVDPCEC_PHYS_ADDR_INVALID;
+                s.pa = PHYS_ADDR_INVALID;
                 self.register(i, gpu, found);
             }
         }
@@ -410,10 +407,10 @@ impl<R: Registrar> DisplayRegistry<R> {
                 continue;
             }
             if let Some(r) = &s.reg {
-                if s.pa != NVDPCEC_PHYS_ADDR_INVALID {
-                    reg.set_phys_addr(&r.adapter, NVDPCEC_PHYS_ADDR_INVALID);
-                    s.pa = NVDPCEC_PHYS_ADDR_INVALID;
-                    log_phys_addr(reg, &r.name, NVDPCEC_PHYS_ADDR_INVALID, &[]);
+                if s.pa != PHYS_ADDR_INVALID {
+                    reg.set_phys_addr(&r.adapter, PHYS_ADDR_INVALID);
+                    s.pa = PHYS_ADDR_INVALID;
+                    log_phys_addr(reg, &r.name, PHYS_ADDR_INVALID, &[]);
                 }
             }
             let registration = s.registration();
@@ -436,6 +433,11 @@ impl<R: Registrar> DisplayRegistry<R> {
         registered(&self.slots, id).map(|r| &r.adapter)
     }
 
+    /// Every registered adapter.
+    pub(crate) fn adapters(&self) -> impl Iterator<Item = &R::Adapter> + '_ {
+        self.slots.iter().flatten().filter_map(|s| s.reg.as_ref()).map(|r| &r.adapter)
+    }
+
     /// A received CEC message for adapter `id`'s framework side; ignored for an unknown id.
     pub(crate) fn received(&mut self, id: AdapterId, msg: &[u8]) {
         if let Some(r) = registered(&self.slots, id) {
@@ -450,11 +452,9 @@ impl<R: Registrar> DisplayRegistry<R> {
         }
     }
 
-    /// Helper backend: the helper closed the device. Every display becomes an orphan until a
-    /// restarted helper reports it again ([`Self::reattach`]) or the grace period ends
+    /// Userspace GPU access: the helper closed the device. Every display becomes an orphan until
+    /// a restarted helper reports it again ([`Self::reattach`]) or the grace period ends
     /// ([`Self::remove_orphans`]).
-    // Step 5 (userspace GPU access) uses it and removes this `allow`.
-    #[allow(dead_code)]
     pub(crate) fn orphan_all(&mut self) {
         for s in self.slots.iter_mut().flatten() {
             s.orphaned = true;
@@ -463,22 +463,18 @@ impl<R: Registrar> DisplayRegistry<R> {
         self.connector_wait = false;
     }
 
-    /// Helper backend: a restarted helper reports the display (`pci`, `display_id`); call before
-    /// [`Self::display_seen`]. Returns the id of the orphaned adapter it takes back, unchanged,
-    /// for which the caller replays what the framework last asked (`ctl::replay`); None if the
-    /// display was no orphan or has no adapter.
-    // Step 5 (userspace GPU access) uses it and removes this `allow`.
-    #[allow(dead_code)]
+    /// Userspace GPU access: a restarted helper reports the display (`pci`, `display_id`); call
+    /// before [`Self::display_seen`]. Returns the id of the orphaned adapter it takes back,
+    /// unchanged, for which the caller replays what the framework last asked (`ctl::replay`);
+    /// None if the display was no orphan or has no adapter.
     pub(crate) fn reattach(&mut self, pci: PciAddr, display_id: u32) -> Option<AdapterId> {
         let s = self.slots.iter_mut().flatten().find(|s| s.orphaned && s.is(pci, display_id))?;
         s.orphaned = false;
         s.reg.as_ref().map(|r| r.id)
     }
 
-    /// Helper backend: the grace period ended. Forgets the displays still orphaned and
+    /// Userspace GPU access: the grace period ended. Forgets the displays still orphaned and
     /// unregisters their adapters, without `idle` (no helper to do it).
-    // Step 5 (userspace GPU access) uses it and removes this `allow`.
-    #[allow(dead_code)]
     pub(crate) fn remove_orphans(&mut self) {
         let Self { reg, slots, .. } = self;
         for entry in slots.iter_mut() {

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! The helper backend's control-device protocol (`include/uapi`, v1), ported
-//! from the C module at commit 66794f5 (`kmod/nvidia-dp-cec.c`): the request
-//! queue the helper reads, the records the CEC callbacks queue, the replay for
-//! a restarted helper, and how ADD_ADAPTER and event records are interpreted.
-//! Locking, CEC adapters and the device itself are the kernel side's.
+//! The userspace GPU access's control-device protocol (`include/uapi`, v2;
+//! the request queue and event rules are ported from the C module at commit
+//! 66794f5, `kmod/nvidia-dp-cec.c`): the request queue the helper reads, the
+//! records the CEC callbacks and unregistrations queue, the replay for a
+//! restarted helper, and the validation of IOC_DISPLAY, IOC_SCAN_DONE and
+//! event records. Locking, registration and the device itself are the kernel
+//! side's.
 
+use crate::shared::dpcd::DP_CEC_TUNNELING_CAPABLE;
+use crate::shared::engine::DisplayFacts;
+use crate::shared::host::PciAddr;
 use crate::shared::tunnel::CEC_LOG_ADDR_BROADCAST;
 use crate::shared::uapi::*;
 
@@ -106,8 +111,8 @@ pub(crate) fn transmit(id: u32, attempts: u8, msg: &[u8]) -> Option<NvdpcecReque
 }
 
 /// What the framework last asked of an adapter, replayed to a restarted
-/// helper that re-adds it (enable before logical addresses, as the framework
-/// orders them; the mask keeps the broadcast bit, F11).
+/// helper that reports its display again (enable before logical addresses, as
+/// the framework orders them; the mask keeps the broadcast bit, F11).
 pub(crate) fn replay(id: u32, enabled: bool, monitor_all: bool, mask: u16) -> [NvdpcecRequest; 3] {
     [
         request(NVDPCEC_REQ_ENABLE, id, u32::from(enabled)),
@@ -116,29 +121,35 @@ pub(crate) fn replay(id: u32, enabled: bool, monitor_all: bool, mask: u16) -> [N
     ]
 }
 
-/// The key of an ADD_ADAPTER record: NUL-terminates `key` in place and
-/// returns it without the NUL, or `None` if it is empty (`-EINVAL`).
-pub(crate) fn add_key(add: &mut NvdpcecAdapterAdd) -> Option<&[u8]> {
-    let last = add.key.len() - 1;
-    add.key[last] = 0;
-    let end = add.key.iter().position(|&b| b == 0).unwrap_or(last);
-    (end > 0).then(|| &add.key[..end])
+/// RELEASE of adapter `id`, which was unregistered; `idle`: its display is
+/// still there, the helper leaves the hardware idle.
+pub(crate) fn release(id: u32, idle: bool) -> NvdpcecRequest {
+    request(NVDPCEC_REQ_RELEASE, id, u32::from(idle))
 }
 
-/// Whether a stored key (NUL-terminated) equals `key` (without NUL).
-pub(crate) fn key_eq(stored: &[u8], key: &[u8]) -> bool {
-    let end = stored.iter().position(|&b| b == 0).unwrap_or(stored.len());
-    &stored[..end] == key
+/// The facts of an IOC_DISPLAY record, or `None` (`-EINVAL`) unless its
+/// display id has exactly one bit set, it is tunneling-capable, its EDID is at
+/// most [`NVDPCEC_EDID_MAX`] bytes and its reserved byte is 0. The EDID itself
+/// (`edid_ptr`, `edid_len`) is the caller's to copy.
+pub(crate) fn display(d: &NvdpcecDisplay) -> Option<DisplayFacts> {
+    let valid = d.display_id.is_power_of_two()
+        && d.cec_cap & DP_CEC_TUNNELING_CAPABLE != 0
+        && d.edid_len as usize <= NVDPCEC_EDID_MAX
+        && d.reserved0 == 0;
+    valid.then_some(DisplayFacts {
+        pci: PciAddr { domain: d.pci_domain, bus: d.pci_bus, devfn: d.pci_devfn },
+        display_id: d.display_id,
+        cec_cap: d.cec_cap,
+        dpcd_rev: d.dpcd_rev,
+        hdmi_branch: d.hdmi_branch != 0,
+        ident: d.ident,
+    })
 }
 
-/// The CEC adapter name of an ADD_ADAPTER record, NUL-terminated:
-/// the helper's name, or [`NVDPCEC_DEVICE_NAME`] if it gave none.
-pub(crate) fn add_name(add: &NvdpcecAdapterAdd) -> [u8; 32] {
-    let mut name = [0u8; 32];
-    let end = add.name.iter().position(|&b| b == 0).unwrap_or(add.name.len()).min(name.len() - 1);
-    let src = if end == 0 { NVDPCEC_DEVICE_NAME.as_bytes() } else { &add.name[..end] };
-    name[..src.len()].copy_from_slice(src);
-    name
+/// Whether an IOC_SCAN_DONE record is valid (its reserved field is 0;
+/// `-EINVAL` otherwise).
+pub(crate) fn scan_done(s: &NvdpcecScanDone) -> bool {
+    s.reserved == 0
 }
 
 /// An event record (helper → framework), interpreted.

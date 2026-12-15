@@ -17,6 +17,7 @@
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/kconfig.h>
+#include <linux/kernel.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -39,9 +40,12 @@
 
 #include "shim.h"
 
+static_assert(sizeof(struct nvdpcec_hello) == 4);
+static_assert(sizeof(struct nvdpcec_display) == 48);
+static_assert(__alignof__(struct nvdpcec_display) == 8);
+static_assert(sizeof(struct nvdpcec_scan_done) == 8);
 static_assert(sizeof(struct nvdpcec_request) == 32);
 static_assert(sizeof(struct nvdpcec_event) == 32);
-static_assert(sizeof(struct nvdpcec_adapter_add) == 128);
 static_assert(NVDPCEC_MAX_MSG == CEC_MAX_MSG_SIZE);
 static_assert(NVDPCEC_PHYS_ADDR_INVALID == CEC_PHYS_ADDR_INVALID);
 
@@ -398,12 +402,11 @@ void nvdpcec_shim_debug_dp_irq(u32 gpu, u32 display_id)
 
 static DECLARE_WAIT_QUEUE_HEAD(nvdpcec_ctl_wait);
 
-/* kernel copy of an ioctl argument: large enough for every uapi v1 ioctl */
+/* kernel copy of an ioctl argument: large enough and aligned for every uapi v2 ioctl */
 union nvdpcec_ioctl_arg {
 	struct nvdpcec_hello hello;
-	struct nvdpcec_adapter_add add;
-	struct nvdpcec_adapter_ref ref;
-	struct nvdpcec_phys_addr phys_addr;
+	struct nvdpcec_display display;
+	struct nvdpcec_scan_done scan_done;
 };
 
 static int nvdpcec_ctl_open(struct inode *inode, struct file *file)
@@ -514,4 +517,9 @@ void nvdpcec_shim_ctl_unregister(void)
 void nvdpcec_shim_ctl_wake(void)
 {
 	wake_up_interruptible(&nvdpcec_ctl_wait);
+}
+
+int nvdpcec_shim_copy_from_user(void *dst, u64 uptr, u32 len)
+{
+	return copy_from_user(dst, u64_to_user_ptr(uptr), len) ? -EFAULT : 0;
 }
