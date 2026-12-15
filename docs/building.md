@@ -44,7 +44,9 @@ headers.
 
 The kernel headers must come from a 6.17 or newer kernel built with
 `CONFIG_RUST=y` and include its Rust metadata: `$KDIR/rust/` must contain
-`.rmeta` files. SteamOS's and CachyOS's header packages do.
+`.rmeta` files. SteamOS's and CachyOS's header packages do, and so do
+Ubuntu's (26.04) with `linux-lib-rust-<release>` installed: its
+`linux-headers-<release>/rust` links to that package's files.
 
 ### The Rust toolchain
 
@@ -53,18 +55,40 @@ the kernel, down to the distribution's version suffix; a different rustc
 release, or the same release from rustup, fails. The kmod Makefile runs
 `tools/kernel-rustc.sh KDIR` to find the right one:
 
-- the system `rustc`, when it reports exactly the kernel's
-  `CONFIG_RUSTC_VERSION_TEXT`;
-- for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS),
-  the matching rust package, plus the `llvm-libs` it was built against when
-  the system LLVM differs, downloaded from archive.archlinux.org and
-  extracted into `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`.
-  Nothing is installed system-wide. This needs `curl`, `zstd` and `tar`.
-  The downloads are checked against pacman's keyring when `gpg` and
-  `/etc/pacman.d/gnupg` exist (a missing key only warns), and each run
-  deletes the toolchains that no kernel in `/usr/lib/modules` uses, except
-  the two used last. DKMS builds with `XDG_CACHE_HOME=/var/cache`, so
-  root's toolchains live in `/var/cache/nvidia-dp-cec/toolchains/`.
+- the system `rustc`, or a versioned `rustc-X.Y` of the kernel's release
+  (Ubuntu's `rustc-1.93` package installs `/usr/bin/rustc-1.93`), when it
+  reports exactly the kernel's `CONFIG_RUSTC_VERSION_TEXT`;
+- otherwise it fetches the kernel's toolchain and extracts it into
+  `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`, with the LLVM
+  library of the kernel's `CONFIG_RUSTC_LLVM_VERSION` when the system has a
+  different one. Nothing is installed system-wide.
+  - Kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS):
+    the matching `rust` and `llvm-libs` packages, from pacman's package
+    cache when they are there, else from archive.archlinux.org. Needs
+    `curl`, `zstd` and `tar`; the signatures are checked against pacman's
+    keyring (`/etc/pacman.d/gnupg`).
+  - Kernels built with Fedora's rust package (Fedora, Bazzite): `rust` and
+    `llvm-libs` from Fedora's Koji (kojipkgs.fedoraproject.org). Needs
+    `curl` and `bsdtar` (or `cpio` and `zstd`); the RPM signatures are
+    checked against the Fedora release's key in `/etc/pki/rpm-gpg` with
+    `gpgv`. Bazzite's headers also lack the Rust metadata, so this alone
+    does not make the module build there (see [install.md](install.md)).
+  - Other kernels, where apt offers `rustc-X.Y` of the kernel's release
+    (Ubuntu): `rustc-X.Y`, `libstd-rust-X.Y` and `libllvmN`, with
+    `apt-get download`, which checks them against apt's signed package
+    lists, and `dpkg-deb`. No root needed.
+
+  Without `gpg` or the keyring (for example when building for SteamOS on
+  another distribution) the signature check only warns, as it does for a
+  signing key that is missing from the keyring or that it does not trust:
+  archived packages can be signed by keys that have since been retired. A
+  key that has expired since it signed passes with a note. A bad signature,
+  a revoked key, or a key that had already expired when it signed stops the
+  build.
+
+  Each run deletes the toolchains that no kernel in `/usr/lib/modules` uses,
+  except the two used last. DKMS builds with `XDG_CACHE_HOME=/var/cache`,
+  so root's toolchains live in `/var/cache/nvidia-dp-cec/toolchains/`.
 
 On other kernels it stops with an error; install the matching rustc and pass
 it with `RUSTC=/path/to/rustc`.
