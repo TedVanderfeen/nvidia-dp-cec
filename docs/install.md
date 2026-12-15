@@ -2,7 +2,8 @@
 
 Requirements (kernel, driver, adapter, toolchain) are in the
 [README](../README.md#requirements). How the parts fit together, and building
-by hand: [`development.md`](development.md).
+by hand: [`development.md`](development.md). Both installs build from the
+checkout's committed `HEAD`; uncommitted changes are left out.
 
 ## Check your adapter
 
@@ -27,19 +28,20 @@ GPU 0000:01:00.0 [10de:2d05]
 `CEC tunneling: yes` means the adapter works. Without a Rust toolchain,
 `sudo python3 tools/nvaux-probe.py` shows the raw registers instead.
 
-## The backend
+## GPU access
 
-Each machine uses one of the module's two backends, chosen once at install
-time from the driver and the kernel (the rule is in the README's
-requirements); the module never switches by itself. The helper backend adds
-the helper and its systemd service.
+Each machine uses one of the module's two ways to reach the GPU, chosen once
+at install time from the driver and the kernel (the rule is in the README's
+requirements); the module never switches by itself. Kernel GPU access is the
+module alone (`gpu_access=kernel`); userspace GPU access adds the helper and
+its systemd service (`gpu_access=userspace`).
 
 - **Arch:** `nvidia-dp-cec-check` prints the decision for every installed
   kernel and whether the installed packages match:
 
   ```
-  7.3.7-2-cachyos: backend=rm: open NVIDIA driver 620.85.02, branch 620 supported, no kernel CFI
-  Configured: backend=rm, as needed.
+  7.3.7-2-cachyos: gpu_access=kernel: open NVIDIA driver 620.85.02, branch 620 supported, no kernel CFI
+  Configured: gpu_access=kernel, as needed.
   ```
 
   A pacman hook runs it after DKMS builds the module and after every change
@@ -47,8 +49,8 @@ the helper and its systemd service.
   driver, or to another branch, tells you whether to install or remove
   `nvidia-dp-cec-helper`.
 - **SteamOS:** the install script decides each time it runs and prints the
-  same reason; `--backend rm` or `--backend helper` overrides it. Run it
-  again after a driver change.
+  same reason; `--gpu-access kernel` or `--gpu-access userspace` overrides
+  it. Run it again after a driver change.
 
 ## SteamOS
 
@@ -62,8 +64,8 @@ packaging/steamos/install.sh
 Run it as `deck`; it asks for sudo for the install steps (set a password
 with `passwd` first if you have none). It needs network access and about
 1 GB in `~/.cache` and `~/.local/share/containers`. `--dry-run` builds,
-then prints the package's files, the backend and every change, and changes
-nothing.
+then prints the package's files, the GPU access path and every change, and
+changes nothing.
 
 SteamOS has no kernel headers or toolchain, replaces its root filesystem on
 every update, and keeps only an allowlist of `/etc`. The script:
@@ -74,15 +76,18 @@ every update, and keeps only an allowlist of `/etc`. The script:
   the same recipe as the Arch packages (`--refresh-image` rebuilds the
   container from a newer Arch Linux image, for when a build fails months
   after the first one);
-- installs them under `/home/.nvidia-dp-cec` (which survives updates),
-  keeping the module of one older kernel for the boot menu's previous
-  SteamOS version, and its units in `/etc/systemd/system`:
-  `nvidia-dp-cec-load.service` loads the module at boot with the chosen
-  backend, `nvidia-dp-cec-helper.service` runs the helper (helper backend
+- installs them under `/home/.nvidia-dp-cec` (which survives updates):
+  `bin/` (the helper), `lib/` (the install scripts), `modules/<kernel>/`
+  (the module, keeping one older kernel's for the boot menu's previous
+  SteamOS version), `share/` (the volume drop-in) and `gpu_access.env` (the
+  chosen path); its units go to `/etc/systemd/system`:
+  `nvidia-dp-cec-load.service` loads the module at boot with that path,
+  `nvidia-dp-cec-helper.service` runs the helper (userspace GPU access
   only), and `nvidia-dp-cec-volume@deck.service` handles
   [TV volume](#tv-volume);
-- if an older version is running, stops cecd, cec-audio-control and the
-  helper, swaps the module, and starts them again.
+- stops cecd, cec-audio-control and the helper, swaps the module, and starts
+  them again; it also removes what an install from before the package-based
+  installer left behind.
 
 To update, pull the new version and run `packaging/steamos/install.sh`
 again.
@@ -91,21 +96,20 @@ again.
 `packaging/steamos/install.sh` again.** Until then the module does not load
 (`systemctl status nvidia-dp-cec-load` shows a failed assertion), CEC is off
 and the volume stays with the PC. The script downloads the new headers,
-rebuilds, and picks the backend again in case the update changed the NVIDIA
-driver. Doing this automatically during the SteamOS update is a future item.
+rebuilds, and picks the GPU access path again in case the update changed the
+NVIDIA driver. Doing this automatically during the SteamOS update is a future item.
 
 ## Arch Linux
 
 Needs `base-devel`, `git`, `dkms` and the headers package of every kernel
 you boot (`linux-headers`, `linux-lts-headers`, `linux-cachyos-headers`, …).
 `makepkg -s` installs the rest of the build dependencies (`rust`). It builds
-two packages from the checkout's committed `HEAD` (uncommitted changes are
-left out):
+two packages:
 
 |Package|Install|Contents|
 |---|---|---|
 |`nvidia-dp-cec-dkms`|Always|The module's source for DKMS, which builds it for every installed kernel with `CONFIG_RUST=y` and again on every kernel update; loading at boot (`modules-load.d`); `nvidia-dp-cec-check` and its pacman hook; the swap hook; the TV volume unit|
-|`nvidia-dp-cec-helper`|Only where `nvidia-dp-cec-check` says so|The helper, its hardened service and a udev rule that starts it, and `backend=helper` for the module. It requires the `nvidia-dp-cec-dkms` built with it|
+|`nvidia-dp-cec-helper`|Only where `nvidia-dp-cec-check` says so|The helper, its hardened service and a udev rule that starts it, and `gpu_access=userspace` for the module. It requires the `nvidia-dp-cec-dkms` built with it|
 
 ```bash
 git clone https://github.com/TedVanderfeen/nvidia-dp-cec
@@ -125,8 +129,10 @@ Toolchains no installed kernel needs are deleted.
 
 To update, `git pull`, then `makepkg -s` and `pacman -U` the same packages
 as before. When the module is loaded and has changed (a new version, or the
-helper package installed or removed), a pacman hook swaps it in place,
-stopping cecd and cec-audio-control while it does and starting them again.
+helper package installed or removed), a pacman hook
+(`95-nvidia-dp-cec-swap.hook`) swaps it in place, stopping cecd,
+cec-audio-control and the helper while it does and starting them again. By
+hand: `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`.
 
 ## TV volume
 
@@ -254,33 +260,45 @@ The NVIDIA driver's own modules need the same treatment on such kernels.
   removes the built modules, the volume instances are disabled (removing the
   drop-in), and `/var/cache/nvidia-dp-cec` is deleted. The loaded module
   stays until reboot or `sudo modprobe -r nvidia_dp_cec`. Removing only
-  `nvidia-dp-cec-helper` switches to the RM backend.
+  `nvidia-dp-cec-helper` switches to kernel GPU access, and the swap hook
+  reloads a loaded module.
 
 ## Troubleshooting
 
 Where to look:
 
 ```bash
-journalctl -k -g nvidia_dp_cec                 # the module: backend, GPUs, adapters, refusals
+journalctl -k -g nvidia_dp_cec                 # the module: GPU access path, GPUs, adapters, refusals
 cec-ctl -d0                                    # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
-journalctl -u nvidia-dp-cec-helper             # the helper (helper backend)
+journalctl -u nvidia-dp-cec-helper             # the helper (userspace GPU access)
 systemctl status nvidia-dp-cec-load            # SteamOS: loading at boot
 systemctl status 'nvidia-dp-cec-volume@*'      # TV volume drop-in
-nvidia-dp-cec-check                            # Arch: backend decision, packages as needed?
+nvidia-dp-cec-check                            # Arch: GPU access decision, packages as needed?
 dkms status nvidia-dp-cec                      # Arch: built for which kernels
 ```
+
+In the kernel log, the module's first line names the path:
+`using kernel GPU access (NVIDIA driver 620.85.02)` or
+`using userspace GPU access: /dev/nvidia-dp-cec waits for nvidia-dp-cec-helper (uapi v2)`.
+Registration lines begin with the adapter's name (`NVIDIA DP-1:`); lines
+about an adapter's tunneling state and polling begin with its GPU and
+display, `GPU 0000:01:00.0 display 0x200:` (for example
+`… adapter lost its CEC state, re-armed`), and so does a failed
+registration, with the errno as a number
+(`… registering the CEC adapter failed (-12)`).
 
 Common failures:
 
 |Symptom|Cause and fix|
 |---|---|
 |SteamOS: `nvidia-dp-cec-load` failed its assertion|A new kernel from a SteamOS update: run `packaging/steamos/install.sh` again|
-|The module refuses to load: `EPERM` (proprietary taint), `ENOENT` (NVIDIA driver not loaded or too old), `EOPNOTSUPP` (driver branch not supported, or a kCFI kernel)|The RM backend can't be used on this driver or kernel; the log line names the cause. SteamOS: run the install script again. Arch: run `nvidia-dp-cec-check` and install `nvidia-dp-cec-helper` if it says so|
+|The module refuses to load: `EPERM` (proprietary taint), `ENOENT` (NVIDIA driver not loaded or too old), `EOPNOTSUPP` (driver branch not supported, or a kCFI kernel)|Kernel GPU access can't run on this driver or kernel; the log line `gpu_access=kernel: kernel GPU access can't run: …` names the cause. SteamOS: run the install script again. Arch: run `nvidia-dp-cec-check` and install `nvidia-dp-cec-helper` if it says so|
+|The module refuses to load with `EINVAL`: `invalid gpu_access="…"`|A wrong `gpu_access` value in `/etc/modprobe.d` or on the command line: only `kernel` and `userspace` exist|
 |The module refuses to load for its signature|See [Secure Boot](#secure-boot)|
 |No `/dev/cecN`, and the log says it waits for a GPU|At boot the module can load before nvidia-drm has opened the GPU; it checks again every 5 s and sets the GPU up when it appears|
-|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or, on the helper backend, the helper isn't running (`journalctl -u nvidia-dp-cec-helper`)|
-|The helper exits with status 2 and restarts every 5 s|No usable NVIDIA GPU yet, or the module isn't loaded with `backend=helper`|
-|The module refuses the helper's interface version|Module and helper come from different builds: install both again from the same checkout|
+|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or, with userspace GPU access, the helper isn't running (`journalctl -u nvidia-dp-cec-helper`)|
+|The helper exits with status 2 and restarts every 5 s|`no usable NVIDIA GPU with a display`: none attached yet. `/dev/nvidia-dp-cec: No such file or directory (os error 2) (is nvidia-dp-cec.ko loaded?)`: the module isn't loaded with `gpu_access=userspace`|
+|The helper logs `module rejected interface version 2`|Module and helper come from different builds: install both again from the same checkout|
 |`/dev/cecN` without DRM connector info|A newly connected display gets 10 s for nvidia-drm to show its EDID; after that it registers without the connector and registers again once the connector appears|
 |`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open: stop them first (the install scripts and the swap hook do this). Unload `nvidia_dp_cec` before the NVIDIA driver|
 |No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|

@@ -26,9 +26,9 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
 |Component|Requirement|
 |---|---|
 |Kernel|Linux 6.17 or newer with `CONFIG_RUST=y`, and kernel headers that include the Rust metadata (`rust/*.rmeta`). SteamOS's and CachyOS's kernels qualify|
-|NVIDIA driver|The open kernel modules on a supported branch (565, 570, 575, 580, 590, 595, 610, 615, 620, 621) on a kernel without kernel control-flow integrity (kCFI): the module alone (RM backend). Anything else from 535 on (the closed driver, another branch, or a kCFI kernel): the module plus a small root helper (helper backend). The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
+|NVIDIA driver|The open kernel modules on a supported branch (565, 570, 575, 580, 590, 595, 610, 615, 620, 621) on a kernel without kernel control-flow integrity (kCFI): the module alone (kernel GPU access). Anything else from 535 on (the closed driver, another branch, or a kCFI kernel): the module plus a small root helper (userspace GPU access). The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Proven: Chrontel CH7218|
-|Build|For the module, the exact rustc build that built your kernel, fetched automatically for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS). For the helper, stable Rust with cargo. On SteamOS the installer builds both in a container|
+|Build|For the module, the exact rustc build that built your kernel, fetched automatically for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS). For the helper, stable Rust 1.82 or newer with cargo. On SteamOS the installer builds both in a container|
 
 ## How it works
 
@@ -38,8 +38,8 @@ module registers each adapter with the kernel CEC framework, with its DRM
 connector and the TV's physical address, and moves messages between the
 framework and those registers; the framework does the CEC protocol. The
 module reaches the registers in one of two ways, chosen once at install time:
-it calls the NVIDIA driver's Resource Manager itself (RM backend), or a root
-helper does the register access for it (helper backend).
+it calls the NVIDIA driver's Resource Manager itself (kernel GPU access), or
+a root helper does the register access for it (userspace GPU access).
 
 Details: [`docs/development.md`](docs/development.md#architecture).
 
