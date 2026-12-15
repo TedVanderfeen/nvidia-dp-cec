@@ -1,3 +1,3 @@
 # Packaging
 
-systemd units, install script, release builds and DKMS packaging. Tasks: `docs/planning/implementation-tracker.md`, section "Packaging".
+DKMS config, systemd unit, install script and the SteamOS extras script. Tasks: `docs/planning/implementation-tracker.md`, section "M4".

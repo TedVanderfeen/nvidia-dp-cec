@@ -6,12 +6,14 @@ support CEC-Tunneling-over-AUX.
 Linux already supports CEC over DisplayPort adapters in the kernel
 (`drm_dp_cec`), but only for display drivers that expose their DP AUX channel
 to it: amdgpu, i915 and nouveau do, NVIDIA's driver does not. This project
-talks to the adapter through the NVIDIA driver's own Resource Manager API
-instead, so TV power/input/volume control works with the NVIDIA driver and no
-extra hardware.
+adds a small kernel module that creates a standard `/dev/cecN`, plus a helper
+service that talks to the adapter through the NVIDIA driver's own Resource
+Manager API. Anything that already speaks Linux CEC then works with the NVIDIA
+driver and no extra hardware: SteamOS / Steam's built-in HDMI-CEC settings (TV
+wake/standby, remote control, volume), `cec-ctl`, libcec and Kodi.
 
-**Status: early development.** Feasibility is confirmed; the daemon is not
-written yet. Progress and findings: [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
+**Status: early development.** Feasibility is confirmed and the architecture
+is chosen; the module and helper are not written yet. Progress and findings: [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
 
 ## Check your hardware
 

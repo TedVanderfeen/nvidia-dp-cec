@@ -10,9 +10,12 @@ implement **CEC-Tunneling-over-AUX** (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
 The in-kernel implementation (`drivers/gpu/drm/display/drm_dp_cec.c`) needs a
 `drm_dp_aux` from the display driver. amdgpu, i915 and nouveau provide one;
 NVIDIA's driver (open or proprietary kernel modules) does not, so `/dev/cecN`
-never appears. This project fills that gap using only the NVIDIA GPU: it
-reaches the AUX channel through the NVIDIA Resource Manager (RM) control API
-that the driver already exposes to userspace.
+never appears. This project fills that gap using only the NVIDIA GPU: a small
+kernel module registers a real `/dev/cecN`, and a helper service reaches the
+AUX channel through the NVIDIA Resource Manager (RM) control API that the
+driver already exposes to userspace. Everything built on the kernel CEC
+framework then works unchanged: SteamOS's CEC stack (steamos-manager, cecd,
+cec-audio-control), `cec-ctl`, libcec/Kodi.
 
 Target: any NVIDIA GPU, driver branch and distribution where the RM API
 below exists, not one particular machine. Hardware-specific findings belong in
@@ -20,25 +23,36 @@ below exists, not one particular machine. Hardware-specific findings belong in
 
 ## Architecture
 
-- **Phase 1: userspace daemon, no kernel code.**
-  RM client → device (`NV01_DEVICE_0`) → display common (`NV04_DISPLAY_COMMON`,
-  class `0x73`, parent is the *device*) on `/dev/nvidiactl`. DPCD access with
-  `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x731341`). CEC tunneling driven by polling,
-  mirroring `drm_dp_cec.c`. A CLI talks to the daemon over a Unix socket.
-- **Phase 2 (optional): a `/dev/cecN` adapter** so `cec-ctl`, libcec and
-  anything else built on the kernel CEC framework work unchanged. Two candidate
-  designs are compared in the tracker.
+Two components (decision D7 in the tracker):
+
+- **`nvidia-dp-cec.ko` (`kmod/`)**: registers one `cec_adapter` per tunneling
+  adapter the helper reports, with DRM connector info and the physical address
+  from the EDID the helper supplies. Implements `adap_enable`, `adap_log_addr`,
+  `adap_monitor_all_enable` and `adap_transmit` by queueing requests to the
+  helper, and feeds received messages and transmit results back into the CEC
+  framework. Uses only upstream kernel APIs: no NVIDIA symbols or headers, so
+  it rebuilds with the kernel (DKMS) and is unaffected by NVIDIA driver updates.
+- **Helper (`src/`)**: root service. RM client → device (`NV01_DEVICE_0`) →
+  display common (`NV04_DISPLAY_COMMON`, class `0x73`, parent is the
+  *device*) on `/dev/nvidiactl`; DPCD access with
+  `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x731341`). Discovers adapters, then pumps
+  the CEC tunneling registers (as `drm_dp_cec.c` does) by polling and relays
+  between the DPCD and the module's control device.
+
+The CEC protocol itself (logical-address claiming, core messages, retries,
+timing) is the kernel CEC framework's job. Neither component reimplements it.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `src/` | Daemon and CLI (C11, libc only) |
-| `include/nvrm/` | Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header |
-| `kmod/` | Phase 2 kernel module (DKMS) |
-| `packaging/` | systemd units, install script, distro/DKMS packaging |
+| `src/` | Helper service (C11, libc only) |
+| `kmod/` | Kernel module (`Dual MIT/GPL`, DKMS) |
+| `include/uapi/` | Versioned module ↔ helper interface, shared by `src/` and `kmod/` |
+| `include/nvrm/` | Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header; helper only |
+| `packaging/` | DKMS config, systemd unit, install script, SteamOS extras script |
 | `tools/` | Diagnostics and probes (`nvaux-probe.py`: read-only RM/AUX feasibility check) |
-| `tests/` | Unit tests for the CEC/DPCD state machine against a fake AUX backend |
+| `tests/` | Helper unit tests against a fake AUX/DPCD backend |
 | `docs/` | User documentation; `docs/planning/` holds the implementation tracker |
 
 ## Hard rules
@@ -59,14 +73,19 @@ below exists, not one particular machine. Hardware-specific findings belong in
    tags it was checked against, and is guarded by a `static_assert` on size.
    When adding a driver branch, diff the headers; do not guess.
 5. **Root is required** (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is
-   `RMCTRL_FLAGS_PRIVILEGED`). Open the RM, then drop everything except what the
-   socket needs; never expose raw AUX access over the socket.
-6. **No new runtime dependencies** for the daemon beyond libc. Target
+   `RMCTRL_FLAGS_PRIVILEGED`) for the helper. Open the RM and the control
+   device, then drop all other privileges; never expose raw AUX access to
+   other processes.
+6. **No new runtime dependencies** for the helper beyond libc. Target
    environments include read-only-rootfs distros (SteamOS) without a toolchain.
-7. **Testing on real hardware**: read-only probes are always fine; anything that
-   writes DPCD or changes daemon state on someone's machine needs their
+7. **Keep the split clean.** The module never touches NVIDIA interfaces; the
+   helper never makes CEC decisions (no address claiming, no replies, no
+   retries beyond what `TX_MESSAGE_INFO` encodes). Interface changes bump the
+   `include/uapi/` version.
+8. **Testing on real hardware**: read-only probes are always fine; anything that
+   writes DPCD, loads the module or starts the helper on someone's machine needs their
    go-ahead. Never reboot or restart a display session to test without asking.
-8. **Commit every change.** Each completed change (code, docs, tracker
+9. **Commit every change.** Each completed change (code, docs, tracker
    updates) is committed on its own with a message describing what changed;
    never leave finished work uncommitted.
 
@@ -79,5 +98,7 @@ below exists, not one particular machine. Hardware-specific findings belong in
   `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags), Linux
   `drm_dp_cec.c` / `include/drm/display/drm_dp.h`, VESA DisplayPort 1.3
   §5.3.3.3.1 (CEC-Tunneling-over-AUX), HDMI 1.4b CEC spec.
-- Checks: `python3 tools/nvaux-probe.py --help` must run anywhere; C code
-  builds with `-Wall -Wextra -Werror`; unit tests run without a GPU.
+- Checks: `python3 tools/nvaux-probe.py --help` must run anywhere; helper
+  builds with `-Wall -Wextra -Werror`; the module builds with `W=1` against the
+  running kernel's headers; unit tests run without a GPU. Integration testing
+  uses `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.

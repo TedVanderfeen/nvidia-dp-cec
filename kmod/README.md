@@ -1,3 +1,3 @@
-# Kernel module (phase 2)
+# Kernel module
 
-Optional `/dev/cecN` adapter. Design options A/B are in `docs/planning/implementation-tracker.md`, section "Phase 2".
+`nvidia-dp-cec.ko`: registers `/dev/cecN` adapters with the kernel CEC framework and exchanges messages with the helper. Upstream kernel APIs only; `Dual MIT/GPL`. Tasks: `docs/planning/implementation-tracker.md`, section "M2".
