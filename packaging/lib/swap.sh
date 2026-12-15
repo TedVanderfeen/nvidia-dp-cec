@@ -28,7 +28,7 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 
 # Where unload records whose cecd it stopped, for the reload that follows
 # (a separate run on SteamOS: install.sh copies the new files in between)
-STATE=/run/nvidia-dp-cec/cecd-stopped
+STATE=/run/nvidia-dp-cec-cecd-stopped
 
 # configured_gpu_access: the GPU access path the next load uses
 configured_gpu_access() {
@@ -89,7 +89,6 @@ save_cec_users() {
 		say "would remember for the reload, in $STATE: ${CEC_STOPPED_USERS[*]}"
 		return 0
 	fi
-	mkdir -p "${STATE%/*}"
 	printf '%s\n' "${CEC_STOPPED_USERS[@]}" >>"$STATE"
 }
 
@@ -154,9 +153,10 @@ reload() {
 		run udevadm settle || true
 		run systemctl start "$HELPER_UNIT" || say "warning: could not start $HELPER_UNIT: see journalctl -u $HELPER_UNIT"
 	fi
-	# starting writes the drop-in now that the module is loaded; no-op if active
+	# (re)writes the drop-in from the installed template now that the module
+	# is loaded, and restarts WirePlumber; a plain start is a no-op if active
 	for unit in $(volume_instances); do
-		run systemctl start "$unit" || say "warning: could not start $unit"
+		run systemctl restart "$unit" || say "warning: could not restart $unit"
 	done
 	[ "$DRY_RUN" = 0 ] || say "would also start each nvidia-dp-cec-volume@ instance this install enables"
 	start_cec_users

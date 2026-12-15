@@ -67,6 +67,7 @@ priv systemctl daemon-reload
 if [ -d "$CACHE" ]; then
 	# the container wrote the toolchain cache as the user; plain rm works
 	run rm -rf "$CACHE"
+	run rmdir --ignore-fail-on-non-empty "${CACHE%/*}"
 fi
 if command -v "$ENGINE" >/dev/null && "$ENGINE" image exists "$IMAGE" 2>/dev/null; then
 	run "$ENGINE" rmi "$IMAGE"
