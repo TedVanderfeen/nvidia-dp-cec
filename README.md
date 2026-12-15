@@ -77,26 +77,32 @@ Details, including how the module stays out of the NVIDIA driver's way:
 |Part|State|
 |---|---|
 |Helper (`src/`)|Done (below)|
-|Kernel module (Rust, both backends)|Being integrated; not yet run on hardware|
+|Kernel module (Rust, both backends)|Runs on the test rig with both backends; checks still open (below)|
 |Packaging (DKMS, systemd unit, SteamOS install)|Not started|
 
-Proven on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
-CH7218 adapter, TCL TV), with the helper and the C module that preceded the
-Rust one:
+Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
+CH7218 adapter, TCL TV) with the Rust module, using the in-kernel RM backend
+unless noted:
 
 - `/dev/cec0` appears with the right DRM connector and physical address; the
   kernel claims a logical address and answers the TV's queries.
 - `cec-ctl` queries to the TV (power status, OSD name, CEC version) get
-  answers in 18–57 ms.
-- SteamOS's cecd picks up the device and configures it.
-- Stopping the helper removes `/dev/cec0`; restarting it within 5 s
-  reattaches the adapter.
-- The helper idles at 0.23 % of one CPU core, waking on DisplayPort IRQ
-  events.
+  answers in 94–441 ms.
+- TV standby and wake, and the TV remote's arrow, select and back keys.
+- SteamOS's cecd picks up the device: remote keys reach its input device, and
+  the TV goes to standby when the PC suspends and wakes when it resumes. The
+  adapter recovers after suspend/resume and after the TV is turned off.
+- The helper backend, with the existing helper: the same queries and remote
+  keys work; restarting the helper within 5 s keeps `/dev/cec0`.
+- Earlier, with the helper and the C module: the helper idles at 0.23 % of
+  one CPU core, waking on DisplayPort IRQ events.
 
-Not yet checked: `cec-compliance`; SteamOS wake/standby, remote and volume
-end to end; recovery after TV power cycles, replugging, suspend/resume and
-link retraining; the closed driver; more than one GPU.
+Not yet checked: after replugging the HDMI cable the adapter came back
+without its DRM connector (fixed, not yet re-tested); volume through
+`cec-audio-control`; the Steam UI's CEC settings; `cec-compliance`; idle CPU
+of the RM backend; long-running use; link retraining; the closed driver;
+more than one GPU. Once, the TV did not wake on the first try (cause
+unknown).
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).

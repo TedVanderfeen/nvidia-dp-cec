@@ -19,7 +19,7 @@ Backends, chosen at load time with the `backend` parameter:
 - `1`: in-kernel RM only; the load fails if RM is unusable.
 - `2`: helper only.
 
-**In-kernel RM** (open driver 565+, an allowlisted branch, no proprietary taint, no kernel CFI): the module does the DP AUX I/O itself. It finds CEC-capable DP displays at load, on RM hotplug events and every 5 s, registers one adapter per display (named after its DRM connector, e.g. `NVIDIA DP-1`), and wakes on DisplayPort IRQ events, falling back to 20 ms polling if they don't arrive.
+**In-kernel RM** (open driver 565+, an allowlisted branch, no proprietary taint, no kernel CFI): the module does the DP AUX I/O itself. It finds CEC-capable DP displays at load, on RM hotplug events and every 5 s, registers one adapter per display (named after its DRM connector, e.g. `NVIDIA DP-1`; a new display waits up to 10 s for nvidia-drm to show its EDID, tracker F33), and wakes on DisplayPort IRQ events, falling back to 20 ms polling if they don't arrive.
 
 **Helper** (closed driver, or older than 565): the module exposes `/dev/nvidia-dp-cec` and the helper in `src/` does the AUX I/O.
 
