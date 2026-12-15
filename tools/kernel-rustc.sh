@@ -12,15 +12,22 @@
 #    (and, unless the system has the same LLVM, the llvm-libs package it was
 #    built against) from archive.archlinux.org, extracts it without installing
 #    into ${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/X-N and prints
-#    a wrapper there that sets LD_LIBRARY_PATH.
+#    a wrapper there that sets LD_LIBRARY_PATH. The downloads are checked
+#    against pacman's keyring when gpg and /etc/pacman.d/gnupg exist.
 #  - Fails otherwise.
 #
-# Needs: POSIX sh, curl, zstd, tar. Messages go to stderr; stdout is the path.
+# Each run deletes the cached toolchains that no kernel in /usr/lib/modules
+# was built with, except the two used last (the previous SteamOS kernel's,
+# whose headers live elsewhere).
+#
+# Needs: POSIX sh, curl, zstd, tar; gpg to check signatures. Messages go to
+# stderr; stdout is the path.
 
 set -eu
 
 ARCHIVE=https://archive.archlinux.org/packages
 ARCH=x86_64
+KEYRING=/etc/pacman.d/gnupg
 
 die() {
 	printf 'kernel-rustc: %s\n' "$*" >&2
@@ -57,13 +64,43 @@ llvm_version() {
 		{ read -r a b c && echo $((10000 * a + 100 * b + c)); }
 }
 
+# "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)" -> 1:1.100.1-1
+arch_pkgver() {
+	printf '%s\n' "$1" | sed -n 's/^rustc .* (Arch Linux rust \([0-9][0-9.:]*-[0-9][0-9.]*\))$/\1/p'
+}
+
+# prune CACHE [VER]: delete the toolchains in CACHE that no kernel in
+# /usr/lib/modules needs, except VER and the two used last (tracker K5)
+prune() {
+	keep=" ${2-} "
+	for c in /usr/lib/modules/*/build/.config; do
+		[ -r "$c" ] || continue
+		v=$(arch_pkgver "$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\(.*\)"$/\1/p' "$c")")
+		[ -z "$v" ] || keep="$keep${v#*:} "
+	done
+	n=0
+	# newest first: every run rewrites its toolchain's wrapper. The names are
+	# toolchain versions, so ls output is safe to read.
+	# shellcheck disable=SC2012
+	ls -1t "$1" | while IFS= read -r name; do
+		[ -d "$1/$name" ] || continue
+		n=$((n + 1))
+		case $keep in *" $name "*) continue ;; esac
+		[ "$n" -gt 2 ] || continue
+		say "removing $1/$name (no installed kernel uses it)"
+		rm -rf "${1:?}/$name"
+	done
+}
+
+cache=${XDG_CACHE_HOME:-${HOME:-}/.cache}/nvidia-dp-cec/toolchains
+
 if sys=$(command -v rustc) && [ "$(version_text "$sys")" = "$want_text" ]; then
+	[ ! -d "$cache" ] || prune "$cache"
 	printf '%s\n' "$sys"
 	exit 0
 fi
 
-# "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)" -> 1:1.100.1-1
-pkgver=$(printf '%s\n' "$want_text" | sed -n 's/^rustc .* (Arch Linux rust \([0-9][0-9.:]*-[0-9][0-9.]*\))$/\1/p')
+pkgver=$(arch_pkgver "$want_text")
 [ -n "$pkgver" ] || die "the kernel in $kdir was built with '$want_text';
   only Arch Linux rustc builds can be fetched automatically. Install that exact
   rustc build and pass its path as RUSTC=... (the kernel's Rust metadata does not
@@ -74,14 +111,39 @@ for tool in curl zstd tar; do
 done
 
 ver=${pkgver#*:}
-cache=${XDG_CACHE_HOME:-${HOME:?}/.cache}/nvidia-dp-cec/toolchains
+[ -n "${XDG_CACHE_HOME:-}" ] || : "${HOME:?neither XDG_CACHE_HOME nor HOME is set}"
 dir=$cache/$ver
 case $dir in
 *[!A-Za-z0-9/._+-]*) die "unsupported characters in toolchain path '$dir' (set XDG_CACHE_HOME)" ;;
 esac
 
-# fetch NAME FILE DEST MEMBERS...: download $ARCHIVE/<n>/NAME/FILE and extract
-# MEMBERS into DEST, atomically (DEST appears complete or not at all)
+# verify PKG SIG FILE: check the package's signature with pacman's keyring
+# (tracker K4b). Without gpg, the keyring or the signing key it only warns:
+# archived packages can be signed by packager keys that have since left the
+# keyring. A bad signature or a revoked key fails.
+verify() {
+	if ! command -v gpg >/dev/null || [ ! -r "$KEYRING/trustdb.gpg" ]; then
+		say "warning: $3 not verified: needs gpg and pacman's keyring ($KEYRING)"
+		return 0
+	fi
+	status=$(gpg --homedir "$KEYRING" --batch --no-auto-check-trustdb --lock-never \
+		--no-permission-warning --status-fd 1 --verify "$2" "$1" 2>/dev/null) || true
+	key=$(printf '%s\n' "$status" | sed -n 's/^\[GNUPG:\] VALIDSIG .* \([0-9A-F]*\)$/\1/p')
+	case $status in
+	*"[GNUPG:] REVKEYSIG "*) return 1 ;;
+	*"[GNUPG:] VALIDSIG "*"[GNUPG:] TRUST_FULLY "* | *"[GNUPG:] VALIDSIG "*"[GNUPG:] TRUST_ULTIMATE "*)
+		say "signature good (key $key, trusted by pacman's keyring)" ;;
+	*"[GNUPG:] VALIDSIG "*)
+		say "warning: $3 is signed by key $key, which pacman's keyring does not trust (a retired packager key?)" ;;
+	*"[GNUPG:] NO_PUBKEY "*)
+		say "warning: $3 not verified: its signing key is not in pacman's keyring ($(printf '%s\n' "$status" | sed -n 's/^\[GNUPG:\] NO_PUBKEY //p'))" ;;
+	*) return 1 ;;
+	esac
+}
+
+# fetch NAME FILE DEST MEMBERS...: download $ARCHIVE/<n>/NAME/FILE, check its
+# signature and extract MEMBERS into DEST, atomically (DEST appears complete
+# or not at all)
 fetch() {
 	name=$1 file=$2 dest=$3
 	shift 3
@@ -93,6 +155,12 @@ fetch() {
 	if ! curl -fL --retry 3 --proto '=https' -sS -o "$tmp/pkg.tar.zst" "$url"; then
 		rm -rf "$tmp"
 		die "download failed: $url"
+	fi
+	if ! curl -fL --retry 3 --proto '=https' -sS -o "$tmp/pkg.tar.zst.sig" "$url.sig"; then
+		say "warning: $file not verified: no signature at $url.sig"
+	elif ! verify "$tmp/pkg.tar.zst" "$tmp/pkg.tar.zst.sig" "$file"; then
+		rm -rf "$tmp"
+		die "bad signature on $url (or a revoked key); not using it"
 	fi
 	mkdir "$tmp/root"
 	if ! zstd -dcq "$tmp/pkg.tar.zst" | tar -xf - -C "$tmp/root" "$@"; then
@@ -134,6 +202,7 @@ exec $rustc "\$@"
 EOF
 chmod 755 "$tmp"
 mv -f "$tmp" "$wrapper"
+prune "$cache" "$ver"
 
 got=$(version_text "$wrapper")
 [ "$got" = "$want_text" ] || die "$wrapper reports '$got', expected '$want_text'"

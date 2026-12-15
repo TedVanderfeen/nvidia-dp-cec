@@ -60,8 +60,11 @@ release, or the same release from rustup, fails. The kmod Makefile runs
   the system LLVM differs, downloaded from archive.archlinux.org and
   extracted into `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`.
   Nothing is installed system-wide. This needs `curl`, `zstd` and `tar`.
-  DKMS and `packaging/install.sh` build with `XDG_CACHE_HOME=/var/cache`,
-  so root's toolchains live in `/var/cache/nvidia-dp-cec/toolchains/`.
+  The downloads are checked against pacman's keyring when `gpg` and
+  `/etc/pacman.d/gnupg` exist (a missing key only warns), and each run
+  deletes the toolchains that no kernel in `/usr/lib/modules` uses, except
+  the two used last. DKMS builds with `XDG_CACHE_HOME=/var/cache`, so
+  root's toolchains live in `/var/cache/nvidia-dp-cec/toolchains/`.
 
 On other kernels it stops with an error; install the matching rustc and pass
 it with `RUSTC=/path/to/rustc`.

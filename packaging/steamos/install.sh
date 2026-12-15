@@ -10,6 +10,7 @@
 #
 #   packaging/steamos/install.sh [--dry-run] [--backend rm|helper]
 #       [--kver RELEASE --headers KDIR] [--sign-key KEY --sign-cert CERT]
+#       [--refresh-image]
 #
 # - SteamOS has no kernel headers or toolchain: it downloads Valve's
 #   linux-neptune-*-headers package matching `uname -r` (package name and
@@ -17,7 +18,9 @@
 #   /etc/pacman.conf), extracts it under ~/.cache/nvidia-dp-cec/steamos and
 #   builds the module and the static helper in an Arch Linux container
 #   (packaging/steamos/Containerfile). --headers uses an extracted header
-#   tree instead, --kver builds for another kernel release.
+#   tree instead, --kver builds for another kernel release. The container
+#   image is built once and reused; --refresh-image pulls a newer Arch Linux
+#   base and rebuilds it (when a build fails months after the first one).
 # - SteamOS replaces /usr on update and keeps only allowlisted /etc files;
 #   systemd units in /etc/systemd/system are kept by default. The module and
 #   the helper go to /home/.nvidia-dp-cec (root-owned), one module per kernel
@@ -48,6 +51,7 @@ PACMAN_CONF=/etc/pacman.conf
 MIRRORLIST=/etc/pacman.d/mirrorlist
 KVER=$(uname -r)
 KDIR=
+BUILD_OPTS=()
 
 while [ $# -gt 0 ]; do
 	parse_common_option "$@"
@@ -56,6 +60,7 @@ while [ $# -gt 0 ]; do
 		case $1 in
 		--kver) KVER=${2:?--kver takes a kernel release} ;;
 		--headers) KDIR=$(realpath "${2:?--headers takes a directory}") ;;
+		--refresh-image) BUILD_OPTS=(--pull=newer --no-cache) NSHIFT=1 ;;
 		-h | --help) usage && exit 0 ;;
 		*) usage >&2 && exit 2 ;;
 		esac
@@ -65,7 +70,7 @@ done
 check_sign_options
 [ "$(id -u)" != 0 ] || [ "$DRY_RUN" = 1 ] || die "run as the desktop user, without sudo (the build runs in a rootless container)"
 if ! grep -qx 'ID=steamos' /etc/os-release 2>/dev/null; then
-	[ -n "$KDIR" ] || die "this is not SteamOS (use packaging/install.sh), or pass --headers"
+	[ -n "$KDIR" ] || die "this is not SteamOS (other systems: docs/install.md), or pass --headers"
 	[ "$DRY_RUN" = 1 ] || die "this is not SteamOS: only --dry-run is possible here"
 fi
 command -v "$ENGINE" >/dev/null || die "$ENGINE not found (SteamOS ships podman)"
@@ -120,7 +125,7 @@ softdep_pre() {
 [ -n "$KDIR" ] || fetch_headers
 check_kdir "$KDIR"
 say "building in a container ($ENGINE, image $IMAGE)"
-"$ENGINE" build -q -t "$IMAGE" -f "$PACKAGING/steamos/Containerfile" "$PACKAGING/steamos" >/dev/null
+"$ENGINE" build -q "${BUILD_OPTS[@]}" -t "$IMAGE" -f "$PACKAGING/steamos/Containerfile" "$PACKAGING/steamos" >/dev/null
 copy_sources "$WORK/src"
 sign=()
 if [ -n "$SIGN_KEY" ]; then
