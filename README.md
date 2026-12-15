@@ -45,57 +45,32 @@ Details: [`docs/development.md`](docs/development.md#architecture).
 
 ## Status
 
-The current code (one shared Rust implementation for the module and the
-helper, uapi v2, one packaging pipeline) is partly re-verified on hardware.
+Tested on one machine: RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
+Chrontel CH7218 adapter, TCL TV. With kernel GPU access:
 
-|Part|State|
-|---|---|
-|Kernel module, kernel GPU access|Runs on the test rig (below). Not yet rechecked with the current code: standby and wake, TV power cycle, HDMI replug, remote keys, suspend/resume, unload and idle CPU|
-|Kernel module, userspace GPU access, and the helper|Not yet run on hardware with the current code: the Rust helper and the module's uapi v2 interface. The earlier C helper ran on the test rig (below)|
-|SteamOS install|The package-based installer upgraded the test rig's earlier install (below). Re-running it, switching the GPU access path, uninstalling and rebooting are not yet checked with it; the earlier install script did all of these|
-|Arch packages|The packages build and their tests pass; never installed on a machine, so the DKMS build from them and the in-place module swap on upgrade are untested|
-
-Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
-CH7218 adapter, TCL TV) with the current code and kernel GPU access:
-
-- The SteamOS installer replaced the earlier install: it removed the old
-  files, reloaded the module, and cecd and TV volume came back on their own.
 - `/dev/cec0` appears with the right DRM connector and physical address, and
   the module loads without warnings.
-- `cec-ctl`: a logical address is claimed, monitor-all works, and queries to
-  the TV (power status, OSD name, CEC version) get answers in 19–53 ms.
-- Idle CPU: about 0.16 % of one CPU core in a 5 s sample; the full
-  measurement is still to do.
-
-Verified on the same rig with earlier builds (before the shared
-implementation and the review's efficiency changes), with kernel GPU access
-unless noted:
-
-- `/dev/cec0` appears with the right DRM connector and physical address; the
-  kernel claims a logical address and answers the TV's queries.
 - `cec-ctl` queries to the TV (power status, OSD name, CEC version) get
-  answers in 94–441 ms.
-- TV standby and wake, and the TV remote's arrow, select and back keys.
-- SteamOS's cecd picks up the device: remote keys reach its input device, and
-  the TV goes to standby when the PC suspends and wakes when it resumes. The
-  adapter recovers after suspend/resume and after the TV is turned off.
-- In Gaming Mode: Steam's HDMI-CEC settings, sleep from Steam's power menu and
-  controller wake.
-- TV volume from Steam's slider, through `cec-audio-control` and the
-  WirePlumber drop-in.
-- Replugging the HDMI cable: the adapter comes back with its DRM connector.
-- Userspace GPU access with the earlier C helper: the same queries and
-  remote keys work; restarting the helper within 5 s keeps `/dev/cec0`.
-- Idle CPU: about 0.22 % of one CPU core with kernel GPU access, waking on
-  DisplayPort IRQ events (0.23 % with the C helper).
-- Installed with the earlier SteamOS script, the module loads at boot and
-  cecd picks it up without any manual step.
+  answers in 19–56 ms; monitor-all works.
+- The TV remote's arrow, select and back keys reach Steam.
+- TV standby and wake; the TV goes to standby when the PC suspends and wakes
+  when it resumes.
+- TV volume follows Steam's volume slider.
+- The adapter comes back with its DRM connector after the TV is turned off
+  and on with its remote, and after the HDMI cable is replugged.
+- Idle CPU: about 0.22 % of one CPU core, waking on DisplayPort IRQ events.
+- SteamOS install: installing, re-running, switching the GPU access path,
+  uninstalling and rebooting; the module loads at boot and cecd picks it up.
 
-Not yet checked: the rest of the design report's re-verification list
-(§12); `cec-compliance`; long-running use; link retraining; the closed driver;
-drivers 535–550; more than one GPU; the polling fallback for adapters
-without DisplayPort IRQ events; loading before nvidia-drm has opened the
-GPU; the rebuild after a SteamOS update.
+With userspace GPU access: the same `cec-ctl` queries, monitor-all, remote
+keys and HDMI replug; restarting the helper within 5 s keeps `/dev/cec0`;
+idle CPU about 0.18 % of one core.
+
+Not tested: the Arch packages on a machine; `cec-compliance`; long-running
+use; link retraining; the closed driver; drivers 535–550; more than one GPU;
+adapters without DisplayPort IRQ events (polling); loading before nvidia-drm
+has opened the GPU; the rebuild after a SteamOS update; Secure Boot with
+enforced module signatures. Not supported: CEC through DisplayPort MST hubs.
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
