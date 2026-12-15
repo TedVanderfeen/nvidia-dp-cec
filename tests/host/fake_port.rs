@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: MIT
-//! Fake `CecPort`: records what the engine reports and hands out adapter ids by a policy the
-//! test sets, with a `RefCell<AdapterIo>` per id (as the helper's `CtlDevice` keeps them).
+//! Two `CecPort`s for the engine tests:
+//! - [`FakePort`] records what the engine reports and hands out adapter ids by a policy the test
+//!   sets, with a `RefCell<AdapterIo>` per id (as the helper's `CtlDevice` keeps them). Unlike
+//!   both real ports it keeps a display's id until the test calls [`FakePort::remove`]: it never
+//!   re-registers (a fresh id for a display that stays) and never unregisters a missing display by
+//!   itself. Tests of that use [`RegistryPort`].
+//! - [`RegistryPort`] is the kernel GPU access's port as `kmod/kernel_gpu.rs` builds `KernelPort`:
+//!   the module's real `DisplayRegistry`, here over a `FakeRegistrar`, with each adapter's
+//!   `AdapterIo` in its registration.
 
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 
+use crate::fake_registrar::FakeRegistrar;
+use crate::logic::registry::DisplayRegistry;
 use crate::shared::engine::{AdapterId, AdapterIo, CecPort, DisplayFacts};
 use crate::shared::host::PciAddr;
 
@@ -100,5 +109,37 @@ impl CecPort for FakePort {
 
     fn tx_done(&mut self, id: AdapterId, status: u32) {
         self.reports.push(Report::TxDone { id, status });
+    }
+}
+
+/// `KernelPort` (kmod/kernel_gpu.rs) over the real registry: one per engine run.
+pub(crate) struct RegistryPort<'r> {
+    pub(crate) registry: &'r mut DisplayRegistry<FakeRegistrar>,
+}
+
+impl CecPort for RegistryPort<'_> {
+    type Io<'a>
+        = RefMut<'a, AdapterIo>
+    where
+        Self: 'a;
+
+    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+        self.registry.display_seen(now, Some(gpu), d, edid)
+    }
+
+    fn scan_done(&mut self, now: u64) -> Option<u64> {
+        self.registry.scan_done(now)
+    }
+
+    fn io(&self, id: AdapterId) -> Option<RefMut<'_, AdapterIo>> {
+        self.registry.adapter(id).map(|a| a.io.borrow_mut())
+    }
+
+    fn received(&mut self, id: AdapterId, msg: &[u8]) {
+        self.registry.received(id, msg);
+    }
+
+    fn tx_done(&mut self, id: AdapterId, status: u32) {
+        self.registry.tx_done(id, status);
     }
 }

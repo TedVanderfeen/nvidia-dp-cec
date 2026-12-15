@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! The userspace GPU access's control-device protocol (uapi v2); the queue and
-//! event rules against the behaviour of the C module at commit 66794f5
-//! (kmod/nvidia-dp-cec.c).
+//! The userspace GPU access's control-device protocol (uapi v2, `kmod/logic/ctl.rs`): the
+//! request queue, the records it carries, the replay for a restarted helper, and the validation
+//! of IOC_DISPLAY, IOC_SCAN_DONE and event records.
 
 use crate::logic::ctl::*;
 use crate::shared::host::PciAddr;
@@ -80,19 +80,11 @@ fn replay_restores_enable_then_monitor_then_mask_with_broadcast() {
 }
 
 #[test]
-fn release_of_an_old_id_is_read_before_any_request_for_its_successor() {
-    // A re-registration queues RELEASE{old} before the new adapter exists, so the
-    // helper forgets (and idles) the old id before ENABLE{new} reaches it.
-    let mut q = RequestQueue::new();
-    q.open();
-    q.push(&release(4, true)).unwrap();
-    q.push(&request(NVDPCEC_REQ_ENABLE, 5, 1)).unwrap();
-    let mut out = [NvdpcecRequest::default(); 8];
-    assert_eq!(q.pop(&mut out), 2);
-    assert_eq!(
-        out[..2].iter().map(|r| (r.type_, r.id, r.value)).collect::<Vec<_>>(),
-        [(NVDPCEC_REQ_RELEASE, 4, 1), (NVDPCEC_REQ_ENABLE, 5, 1)]
-    );
+fn release_records_say_whether_to_idle() {
+    // The order RELEASE{old} before ENABLE{new} of a re-registration is the registry's
+    // (unregister first, test_registry.rs) through the queue's FIFO order (above).
+    let r = release(4, true);
+    assert_eq!((r.type_, r.id, r.value), (NVDPCEC_REQ_RELEASE, 4, 1));
     assert_eq!(release(4, false).value, 0);
 }
 
@@ -146,7 +138,7 @@ fn scan_done_records_need_reserved_zero() {
 }
 
 #[test]
-fn events_are_interpreted_like_the_c_module() {
+fn events_are_validated_and_unknown_ones_ignored() {
     let mut ev = NvdpcecEvent { type_: NVDPCEC_EVT_RX, len: 2, ..NvdpcecEvent::default() };
     ev.msg[..2].copy_from_slice(&[0x04, 0x36]);
     assert_eq!(event(&ev), Event::Rx(&[0x04, 0x36]));

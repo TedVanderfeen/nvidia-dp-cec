@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MIT
 //! End-to-end runs of the shared engine (`shared/engine.rs`) against `FakeRm` and `FakePort`
 //! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the IRQ
-//! filter, block-off, poll-error counting, and the end of an adapter's registration.
+//! filter, block-off, poll-error counting, and the end of an adapter's registration. The
+//! `kernel_path_*` tests report into the module's real registry instead (`RegistryPort`, as the
+//! kernel GPU access does), for what `FakePort` does not model: fresh ids per registration and
+//! the unregister delay.
 
 use std::alloc::{alloc, handle_alloc_error, Layout};
 
 use crate::fake::{Fake, FakeHost, NACK};
-use crate::fake_port::{FakePort, Report};
+use crate::fake_port::{FakePort, RegistryPort, Report};
+use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::fake_rm::{FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
+use crate::logic::discover::{CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
+use crate::logic::registry::DisplayRegistry;
+use crate::shared::aux::AuxError;
 use crate::shared::dpcd::*;
 use crate::shared::engine::{adapter_release, adapter_request, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals};
 use crate::shared::host::{Level, PciAddr};
@@ -59,7 +66,7 @@ fn hdmi(id: u32) -> FakeDisplay {
 /// `init` initialises the whole value at the pointer it gets.
 unsafe fn boxed<T>(init: impl FnOnce(*mut T)) -> Box<T> {
     let layout = Layout::new::<T>();
-    // SAFETY: `layout` has a non-zero size (both users are large structs); `init` writes the
+    // SAFETY: `layout` has a non-zero size (the engine is a large struct); `init` writes the
     // fresh allocation (caller), after which `Box` owns a valid, initialised value.
     unsafe {
         let p = alloc(layout).cast::<T>();
@@ -89,10 +96,8 @@ impl Rig {
     }
 
     fn with_rm(rm: FakeRm) -> Self {
-        let client = rm.clone();
-        // SAFETY: `Session::init_at` and `Engine::init_at` initialise the whole value.
-        let s = unsafe { boxed(|p| Session::init_at(p, client)) };
-        // SAFETY: as above.
+        let s = rm.session();
+        // SAFETY: `Engine::init_at` initialises the whole value.
         let e = unsafe { boxed(|p| Engine::init_at(p)) };
         Rig { rm, s, e, sig: Signals::new(), port: FakePort::new(), host: FakeHost::new() }
     }
@@ -117,7 +122,7 @@ impl Rig {
         self.port.id_of(PCI, display_id).expect("the display has an adapter")
     }
 
-    fn request(&mut self, display_id: u32, req: Request<'_>) -> Result<(), crate::shared::aux::AuxError> {
+    fn request(&mut self, display_id: u32, req: Request<'_>) -> Result<(), AuxError> {
         let id = self.id(display_id);
         let mut io = self.port.io(id).unwrap();
         adapter_request(&self.s, 0, display_id, &mut io, req, &self.host)
@@ -127,6 +132,19 @@ impl Rig {
     fn enable(&mut self, display_id: u32) {
         self.request(display_id, Request::Enable(true)).unwrap();
         self.request(display_id, Request::LogAddrMask(1 << 4)).unwrap();
+    }
+
+    /// One engine run at `now` reporting into the module's registry `reg`, as the kernel GPU
+    /// access's pump work does; the delay to the next.
+    fn run_kernel(&mut self, reg: &mut DisplayRegistry<FakeRegistrar>, now: u64) -> u64 {
+        self.host.set_now(now);
+        self.e.run(&self.s, &self.sig, &mut RegistryPort { registry: reg }, &self.host)
+    }
+
+    /// A CEC framework request on display [`TV`]'s registered adapter `id` (kernel: its link).
+    fn kernel_request(&self, reg: &DisplayRegistry<FakeRegistrar>, id: u32, req: Request<'_>) -> Result<(), AuxError> {
+        let a = reg.adapter(AdapterId::new(id).unwrap()).expect("adapter registered");
+        adapter_request(&self.s, 0, TV, &mut a.io.borrow_mut(), req, &self.host)
     }
 
     fn take_reports(&mut self) -> Vec<Report> {
@@ -449,6 +467,90 @@ fn release_without_idle_leaves_the_hardware_alone() {
     adapter_release(&r.s, 0, TV, &mut io, false, &r.host);
     drop(io);
     assert_eq!(r.dpcd(TV, |f| f.writes.len()), writes);
+}
+
+/// The registry's effects since the last call.
+fn effects(reg: &mut DisplayRegistry<FakeRegistrar>) -> Vec<Effect> {
+    std::mem::take(&mut reg.registrar().effects)
+}
+
+#[test]
+fn kernel_path_registers_once_the_connector_is_known_and_unregisters_a_gone_display() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    let mut reg = registry();
+    // No DRM connector has the EDID yet: nothing registered, the registry's rescan request is
+    // the next run.
+    assert_eq!(r.run_kernel(&mut reg, 0), CONNECTOR_RESCAN_MS);
+    assert_eq!(effects(&mut reg), []);
+    // nvidia-drm has read the EDID by the requested scan.
+    reg.registrar().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
+    assert_eq!(r.run_kernel(&mut reg, CONNECTOR_RESCAN_MS), RESCAN_MS);
+    assert!(
+        matches!(&effects(&mut reg)[..], [Effect::Register { gpu: Some(0), conn: Some(_), name, .. }] if name == "NVIDIA DP-1")
+    );
+    r.kernel_request(&reg, 1, Request::Enable(true)).unwrap();
+
+    // Unplugged: the adapter is still serviced during the unregister delay.
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug();
+    let gone = 1_000;
+    r.run_kernel(&mut reg, gone);
+    let calls = r.dpcd(TV, |f| f.calls);
+    r.run_kernel(&mut reg, gone + STATE_CHECK_MS);
+    assert!(r.dpcd(TV, |f| f.calls) > calls);
+    assert_eq!(effects(&mut reg), []);
+    // The first scan after the delay unregisters it, without idle, and the engine stops polling.
+    r.sig.hotplug();
+    let t = gone + UNREGISTER_DELAY_MS + 100;
+    r.run_kernel(&mut reg, t);
+    assert!(matches!(&effects(&mut reg)[..], [Effect::Unregister { serial: 1, idle: false, .. }]));
+    let calls = r.dpcd(TV, |f| f.calls);
+    for n in 1..=3 {
+        r.run_kernel(&mut reg, t + n * STATE_CHECK_MS);
+    }
+    assert_eq!(r.dpcd(TV, |f| f.calls), calls);
+
+    // Plugged in again: probed again and registered under a fresh id.
+    r.rm.with(|s| s.gpus[0].displays[0].connected = true);
+    r.sig.hotplug();
+    r.run_kernel(&mut reg, t + 4 * STATE_CHECK_MS);
+    assert!(r.dpcd(TV, |f| f.calls) > calls);
+    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { id, serial: 2, .. }] if id.get() == 2));
+}
+
+#[test]
+fn kernel_path_late_connector_moves_the_engine_to_the_new_adapter() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    let mut reg = registry();
+    r.run_kernel(&mut reg, 0);
+    // No connector within the wait: registered without connector info, and enabled.
+    r.run_kernel(&mut reg, CONNECTOR_WAIT_MS);
+    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { conn: None, .. }]));
+    r.kernel_request(&reg, 1, Request::Enable(true)).unwrap();
+    r.kernel_request(&reg, 1, Request::LogAddrMask(1 << 4)).unwrap();
+
+    // The connector shows up: the next scan registers the display again, under id 2.
+    reg.registrar().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
+    let t = CONNECTOR_WAIT_MS + RESCAN_MS;
+    r.run_kernel(&mut reg, t);
+    assert!(matches!(
+        &effects(&mut reg)[..],
+        [Effect::Unregister { serial: 1, idle: true, .. }, Effect::Register { id, conn: Some(_), .. }] if id.get() == 2
+    ));
+    assert!(reg.adapter(AdapterId::new(1).unwrap()).is_none());
+
+    // The framework enables the new adapter; what the TV sends reaches it.
+    r.kernel_request(&reg, 2, Request::Enable(true)).unwrap();
+    r.kernel_request(&reg, 2, Request::LogAddrMask(1 << 4)).unwrap();
+    r.dpcd(TV, |f| {
+        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
+        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
+        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
+        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
+    });
+    let at = r.sig.dp_irq(0, TV, t + 100);
+    r.run_kernel(&mut reg, at);
+    assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(2).unwrap(), msg: vec![0x04, 0x8f] }]);
 }
 
 #[test]

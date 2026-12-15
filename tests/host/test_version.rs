@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! The driver version in `/proc/driver/nvidia/version`
-//! (`helper/src/version.rs`) and the system control ids its major selects (F64).
+//! The driver version in `/proc/driver/nvidia/version` (`helper/src/version.rs`). The system
+//! control ids its major selects (F64) are `test_rm_gpu.rs`'s.
 
-use crate::shared::rm::abi::SystemCtrl;
 use crate::version::driver_version;
 
 #[test]
@@ -22,16 +21,4 @@ fn tokens_that_are_not_versions() {
     assert_eq!(driver_version(""), None);
     // A trailing dot, letters, or no dot: skipped, the next token wins.
     assert_eq!(driver_version("535. v1.2 x86_64 64 550.163.01"), Some(("550.163.01", 550)));
-}
-
-#[test]
-fn system_control_ids_were_renumbered_in_555() {
-    let r535 = SystemCtrl { get_supported: 0x0073_0120, get_connect_state: 0x0073_0122 };
-    let r555 = SystemCtrl { get_supported: 0x0073_0107, get_connect_state: 0x0073_0108 };
-    for major in [535, 550, 554] {
-        assert_eq!(SystemCtrl::for_major(major), r535, "{major}");
-    }
-    for major in [555, 620] {
-        assert_eq!(SystemCtrl::for_major(major), r555, "{major}");
-    }
 }

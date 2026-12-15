@@ -2,20 +2,35 @@
 //! Fake `Registrar`: records every kernel effect of registration in order, answers the DRM
 //! connector lookup from a table, and fails registrations on request.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::mem::MaybeUninit;
 
 use crate::logic::discover::{Connector, Lookup, NAME_LEN};
-use crate::logic::registry::Registrar;
-use crate::shared::engine::{AdapterId, DisplayFacts};
+use crate::logic::registry::{DisplayRegistry, Registrar};
+use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts};
 use crate::shared::host::{Level, PciAddr};
 
-/// A registered fake adapter: its id and a serial number unique per registration, so that a
-/// re-registration is told apart from the first one.
-#[derive(Debug, PartialEq, Eq)]
+/// A registered fake adapter: its id, a serial number unique per registration (so that a
+/// re-registration is told apart from the first one), and its tunnelling state, which the kernel
+/// GPU access keeps in the adapter's link, fresh per registration (`KernelLink::io`).
+#[derive(Debug)]
 pub(crate) struct FakeAdapter {
     pub(crate) id: AdapterId,
     pub(crate) serial: u32,
+    pub(crate) io: RefCell<AdapterIo>,
+}
+
+/// An empty registry over a new [`FakeRegistrar`], built in place as the module does.
+pub(crate) fn registry() -> Box<DisplayRegistry<FakeRegistrar>> {
+    let mut b = Box::new(MaybeUninit::<DisplayRegistry<FakeRegistrar>>::uninit());
+    // SAFETY: the box is valid for writes and aligned; `init_at` initialises every field, so the
+    // box holds a valid registry afterwards.
+    unsafe {
+        DisplayRegistry::init_at(b.as_mut_ptr(), FakeRegistrar::new());
+        Box::from_raw(Box::into_raw(b).cast::<DisplayRegistry<FakeRegistrar>>())
+    }
 }
 
 /// One kernel effect, in order.
@@ -35,8 +50,8 @@ pub(crate) enum Effect {
 pub(crate) struct FakeRegistrar {
     /// Every effect so far.
     pub(crate) effects: Vec<Effect>,
-    /// Lookup answers by (PCI, EDID); anything else is `Err(Lookup::NotFound)`, as the shim
-    /// answers for an unknown or empty EDID.
+    /// Lookup answers by (PCI, non-empty EDID); anything else is `Err(Lookup::NotFound)`, as the
+    /// shim answers for an unknown EDID, and always for an empty one.
     pub(crate) connectors: BTreeMap<((u32, u32, u32), Vec<u8>), Result<Connector, Lookup>>,
     /// Lookup answer for every GPU without a DRM card yet (`Err(Lookup::NoDevice)`).
     pub(crate) no_device: Vec<PciAddr>,
@@ -79,8 +94,12 @@ impl Registrar for FakeRegistrar {
 
     fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup> {
         self.lookups.set(self.lookups.get() + 1);
+        // As nvdpcec_shim_drm_find_connector(): the DRM card first, then the EDID.
         if self.no_device.contains(&pci) {
             return Err(Lookup::NoDevice);
+        }
+        if edid.is_empty() {
+            return Err(Lookup::NotFound);
         }
         self.connectors.get(&((pci.domain, pci.bus, pci.devfn), edid.to_vec())).copied().unwrap_or(Err(Lookup::NotFound))
     }
@@ -96,7 +115,7 @@ impl Registrar for FakeRegistrar {
         let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
         self.live.insert(id.get(), self.serial);
         self.effects.push(Effect::Register { id, serial: self.serial, gpu, facts: *d, name, conn: conn.copied() });
-        Ok(FakeAdapter { id, serial: self.serial })
+        Ok(FakeAdapter { id, serial: self.serial, io: RefCell::default() })
     }
 
     fn unregister(&mut self, a: FakeAdapter, idle: bool) {

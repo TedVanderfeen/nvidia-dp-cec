@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::shared::aux::{AuxBackend, AuxReply, MAX_CHUNK};
+use crate::shared::aux::{AuxBackend, AuxReply};
 use crate::shared::rm::abi::{
     NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV_OK,
 };
@@ -15,6 +15,9 @@ use crate::shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
 use crate::shared::host::{Clock, Host, Level};
 
 pub(crate) const MEM_SIZE: usize = 0x4000;
+/// AGENTS.md rule 2: at most 16 data bytes per transaction. A literal, not the production
+/// `aux::MAX_CHUNK`, so that the fake checks the code rather than agreeing with it.
+const RULE2_MAX: usize = 16;
 
 /// One scripted reply.
 #[derive(Clone, Copy, Debug)]
@@ -94,7 +97,7 @@ impl Fake {
 impl AuxBackend for Fake {
     fn xfer(&mut self, write: bool, addr: u32, data: &mut [u8]) -> AuxReply {
         let len = data.len();
-        assert!((1..=MAX_CHUNK).contains(&len), "transaction of {len} bytes (rule 2)");
+        assert!((1..=RULE2_MAX).contains(&len), "transaction of {len} bytes (rule 2)");
         assert!(
             !write || (0x3000..=0x30ff).contains(&addr) && addr as usize + len <= 0x3100,
             "write outside 0x3000-0x30ff: 0x{addr:05x}+{len} (rule 1)"

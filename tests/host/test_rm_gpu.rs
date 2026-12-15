@@ -4,8 +4,6 @@
 //! discovery with its RM-call counts per scan (E2d), the RM EDID cache (F10), the AUX packing
 //! with its rule-1/2 guards, and the system control ids per driver branch (§4.3.1, F64).
 
-use std::mem::MaybeUninit;
-
 use crate::fake::FakeHost;
 use crate::fake_rm::*;
 use crate::shared::attach::{GpuWatch, Note};
@@ -17,21 +15,11 @@ use crate::shared::rm::session::Session;
 use crate::shared::rm::{parse_major, RmClient};
 use crate::shared::scan::GpuDisplays;
 
-const NEW_SUPPORTED: u32 = 0x0073_0107;
-const NEW_CONNECT: u32 = 0x0073_0108;
-const OLD_SUPPORTED: u32 = 0x0073_0120;
-const OLD_CONNECT: u32 = 0x0073_0122;
-
-/// A session of `rm`, built in place as the shells do (design §7.3).
-fn session(rm: &FakeRm) -> Box<Session<FakeRm>> {
-    let mut b: Box<MaybeUninit<Session<FakeRm>>> = Box::new(MaybeUninit::uninit());
-    // SAFETY: `b` is room for one session; `init_at` initialises all of it, so the cast box owns
-    // an initialised value.
-    unsafe {
-        Session::init_at(b.as_mut_ptr(), rm.clone());
-        Box::from_raw(Box::into_raw(b).cast::<Session<FakeRm>>())
-    }
-}
+/// The system control ids from 555 and before it, as the headers define them (the fake's table).
+const NEW_SUPPORTED: u32 = system_ctrl_ids(555).0;
+const NEW_CONNECT: u32 = system_ctrl_ids(555).1;
+const OLD_SUPPORTED: u32 = system_ctrl_ids(550).0;
+const OLD_CONNECT: u32 = system_ctrl_ids(550).1;
 
 fn edid_buf() -> Box<Nv0073CtrlSpecificGetEdidV2Params> {
     Box::new(RmParams::zeroed())
@@ -50,7 +38,7 @@ fn hdmi(id: u32) -> FakeDisplay {
 
 /// A session with every GPU set up.
 fn attached(rm: &FakeRm, host: &FakeHost) -> Box<Session<FakeRm>> {
-    let s = session(rm);
+    let s = rm.session();
     s.attach(&mut GpuWatch::new(), host);
     s
 }
@@ -98,7 +86,7 @@ fn attach_sets_up_a_gpu() {
     let mut g = FakeGpu::new(0x100, 0, 1);
     g.pci = (2, 0x41, 3);
     let rm = FakeRm::new(620, vec![g]);
-    let s = session(&rm);
+    let s = rm.session();
     let mut watch = GpuWatch::new();
     let att = s.attach(&mut watch, &host);
     assert_eq!(att.added, 0..1);
@@ -151,7 +139,7 @@ fn gpus_attached_later_are_set_up_then() {
     let host = FakeHost::new();
     let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
     rm.with(|s| s.attached.clear());
-    let s = session(&rm);
+    let s = rm.session();
     let mut watch = GpuWatch::new();
     let att = s.attach(&mut watch, &host);
     assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)));
@@ -178,7 +166,7 @@ fn failed_gpu_listing_is_logged_once_per_run_of_failures() {
     let host = FakeHost::new();
     let rm = one_gpu(620, vec![]);
     rm.with(|s| s.gpu_ids_status = Some(0x65));
-    let s = session(&rm);
+    let s = rm.session();
     let mut watch = GpuWatch::new();
     assert_eq!(s.attach(&mut watch, &host).note, Some(Note::CheckFailed));
     assert_eq!(s.attach(&mut watch, &host).note, None);
@@ -195,7 +183,7 @@ fn gpu_without_display_is_closed_and_not_tried_again() {
     let mut g = FakeGpu::new(0x100, 0, 1);
     g.has_display = false;
     let rm = FakeRm::new(620, vec![g]);
-    let s = session(&rm);
+    let s = rm.session();
     let mut watch = GpuWatch::new();
     let att = s.attach(&mut watch, &host);
     assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)));
@@ -220,7 +208,7 @@ fn set_up_failures_skip_the_gpu_and_release_it() {
         let host = FakeHost::new();
         let rm = one_gpu(620, vec![FakeDisplay::dp(0x100)]);
         inject(&rm);
-        let s = session(&rm);
+        let s = rm.session();
         let mut watch = GpuWatch::new();
         let att = s.attach(&mut watch, &host);
         assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)), "{msg}");
@@ -428,9 +416,11 @@ fn aux_is_one_rm_call_per_transaction() {
     }
     assert_eq!(rm.controls(NV0073_CTRL_CMD_DP_AUXCH_CTRL), 4);
 
-    // Retry delays sleep on the caller's clock.
-    a.sleep_us(250);
-    assert_eq!(host.slept_us.get(), 250);
+    // A deferred transaction is retried after a sleep on the caller's clock.
+    rm.with(|s| s.gpus[0].displays[1].dpcd.script(&[crate::fake::DEFER]));
+    aux::read(&mut gpu.aux(0x200, &host), DP_CEC_TUNNELING_CAPABILITY, &mut buf[..1]).unwrap();
+    assert_eq!(rm.controls(NV0073_CTRL_CMD_DP_AUXCH_CTRL), 6);
+    assert_eq!(host.slept_us.get(), u64::from(aux::RETRY_SLEEP_US));
 }
 
 #[test]

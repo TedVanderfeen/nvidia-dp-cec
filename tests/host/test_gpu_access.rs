@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! The `gpu_access` parameter and the `nvidia_branches` modinfo string (tracker D21).
+//! The `gpu_access` parameter and the `nvidia_branches` modinfo formatter (tracker D21). The
+//! module's own list, `ALLOWED_BRANCHES` in `kmod/rm/abi.rs`, is kernel-only code; the module
+//! build formats it in a `static`, where a length mismatch fails the build.
 
 use crate::logic::gpu_access::*;
 
@@ -14,14 +16,6 @@ fn parameter_values() {
     ] {
         assert_eq!(GpuAccess::parse(bad), None, "{:?}", core::str::from_utf8(bad));
     }
-}
-
-#[test]
-fn modinfo_string_matches_module_info() {
-    const BRANCHES: [u32; 10] = [565, 570, 575, 580, 590, 595, 610, 615, 620, 621];
-    const LEN: usize = modinfo_len(b"nvidia_branches", &BRANCHES);
-    static ENTRY: [u8; LEN] = modinfo_entry(b"nvidia_branches", &BRANCHES);
-    assert_eq!(&ENTRY[..], b"nvidia_branches=565,570,575,580,590,595,610,615,620,621\0");
 }
 
 #[test]

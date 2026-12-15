@@ -3,7 +3,6 @@
 //! no `DRM connector:` line (design §5.3), and `test-tx` restores
 //! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.
 
-use std::alloc::{alloc, handle_alloc_error, Layout};
 use std::cell::Cell;
 
 use crate::cmd::{probe, test_tx, Card};
@@ -50,19 +49,9 @@ fn cec_display(id: u32) -> FakeDisplay {
     d
 }
 
-/// A session of `rm` with every GPU set up, built in place as the helper does (design §7.3).
+/// A session of `rm` with every GPU set up.
 fn session(rm: &FakeRm, host: &FakeHost) -> Box<Session<FakeRm>> {
-    let layout = Layout::new::<Session<FakeRm>>();
-    // SAFETY: the layout is non-zero-sized; `init_at` initialises the fresh allocation, after
-    // which `Box` owns a valid value.
-    let s = unsafe {
-        let p = alloc(layout).cast::<Session<FakeRm>>();
-        if p.is_null() {
-            handle_alloc_error(layout);
-        }
-        Session::init_at(p, rm.clone());
-        Box::from_raw(p)
-    };
+    let s = rm.session();
     s.attach(&mut GpuWatch::new(), host);
     s
 }

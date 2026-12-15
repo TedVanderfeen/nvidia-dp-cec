@@ -195,7 +195,7 @@ fn announced_event_resets_the_miss_counter() {
 
 #[test]
 fn irq_without_event_keeps_the_miss_count() {
-    // As the helper: only an IRQ poll that finds something resets the count.
+    // Only an IRQ poll that finds something resets the count.
     let mut p = started(ON);
     for t in [1000, 2000] {
         p.begin(t, ON, false);

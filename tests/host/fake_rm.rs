@@ -7,19 +7,30 @@
 //! so does this fake on a transaction over 16 bytes. `GET_EDID_V2` without `COPY_CACHE_YES` (a
 //! DDC read, F10) panics too.
 //!
-//! The system control ids follow the configured driver major ([`SystemCtrl::for_major`]): the
-//! other branch's ids get `NV_ERR_NOT_SUPPORTED`, as RM refuses an unknown control.
+//! The system control ids follow the configured driver major, from the fake's own table of what
+//! the headers say ([`system_ctrl_ids`]), not from the production code's
+//! [`SystemCtrl::for_major`]: the other branch's ids get `NV_ERR_NOT_SUPPORTED`, as RM refuses an
+//! unknown control. (Before 555, `0x730108` is in fact `GET_SCANLINE`, which RM would run; the
+//! tests assert that the other branch's ids are never sent.)
+//!
+//! Where RM's behaviour is visible to the shared code, the fake follows NVIDIA's sources
+//! (open-gpu-kernel-modules 620.85.02): `NV01_FREE` ignores `hObjectParent` (`entry_points.c`
+//! `_nv01FreeWithSecInfo`); a client may allocate a second `NV01_DEVICE_0` for an instance it
+//! already has (`device.c`, refused only under vGPU); `SET_NOTIFICATION` needs an event object
+//! under the subdevice and keeps one action per subdevice and notifier, refusing to arm one that
+//! is armed (`subdevice_ctrl_event_kernel.c`, `NV_ERR_INVALID_STATE`).
 
 use std::any::type_name;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 use std::rc::Rc;
 
 use crate::fake::Fake;
 use crate::shared::attach::MAX_GPUS;
 use crate::shared::aux::AuxBackend;
 use crate::shared::rm::abi::*;
+use crate::shared::rm::session::Session;
 use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
 
 /// The fake client's handle.
@@ -29,11 +40,26 @@ pub(crate) const FAKE_EVENT_CLASS: u32 = 0x0000_0079;
 pub(crate) const NV_ERR_INVALID_CLASS: u32 = 0x0000_0022;
 pub(crate) const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x0000_0033;
 pub(crate) const NV_ERR_NOT_SUPPORTED: u32 = 0x0000_0056;
-pub(crate) const NV_ERR_STATE_IN_USE: u32 = 0x0000_0063;
+pub(crate) const NV_ERR_INVALID_STATE: u32 = 0x0000_0040;
+/// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE` and `_SINGLE` (`ctrl2080event.h`).
+const ACTION_DISABLE: u32 = 0;
+const ACTION_SINGLE: u32 = 1;
 /// `NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A`: an HDMI/DVI output, not DP.
 pub(crate) const OR_PROTOCOL_TMDS_A: u32 = 0x0000_0001;
 /// What [`FakeRm::open_gpu`] returns for an unknown or refused GPU: `-ENODEV`.
 pub(crate) const OPEN_GPU_ERR: i32 = -19;
+
+/// `NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED` and `_GET_CONNECT_STATE` of driver major `major`, as
+/// `ctrl0073system.h` defines them: `0x730120`/`0x730122` at 535.43.02 … 550.163.01,
+/// `0x730107`/`0x730108` from 555.42.02 (F64). Independent of the production table, which the
+/// tests check against it.
+pub(crate) const fn system_ctrl_ids(major: u32) -> (u32, u32) {
+    if major < 555 {
+        (0x0073_0120, 0x0073_0122)
+    } else {
+        (0x0073_0107, 0x0073_0108)
+    }
+}
 
 /// One display output of a fake GPU.
 pub(crate) struct FakeDisplay {
@@ -106,7 +132,8 @@ pub(crate) struct Obj {
     pub(crate) notify_index: u32,
     /// Event objects: `NV0005_ALLOC_PARAMETERS.data`.
     pub(crate) data: u64,
-    /// Event objects: `SET_NOTIFICATION` with `ACTION_REPEAT` was sent for it.
+    /// Event objects: `SET_NOTIFICATION` with `ACTION_REPEAT` is in force for its notifier on
+    /// its subdevice.
     pub(crate) armed: bool,
 }
 
@@ -136,6 +163,8 @@ pub(crate) struct State {
     /// Persistent failures: the operation gets this status.
     pub(crate) fail: BTreeMap<Op, u32>,
     pub(crate) objects: BTreeMap<u32, Obj>,
+    /// `SET_NOTIFICATION` actions other than `DISABLE`, by (subdevice handle, notifier).
+    pub(crate) notify_actions: BTreeMap<(u32, u32), u32>,
     pub(crate) client_freed: bool,
     pub(crate) calls: Vec<Call>,
     next_handle: u32,
@@ -180,12 +209,25 @@ impl FakeRm {
                 no_events: Vec::new(),
                 fail: BTreeMap::new(),
                 objects: BTreeMap::new(),
+                notify_actions: BTreeMap::new(),
                 client_freed: false,
                 calls: Vec::new(),
                 next_handle: 0xcaf0_0001,
                 in_call: false,
             })),
             keeps: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// A session of this client with no GPU set up yet, built in place as the shells do (design
+    /// §7.3).
+    pub(crate) fn session(&self) -> Box<Session<FakeRm>> {
+        let mut b: Box<MaybeUninit<Session<FakeRm>>> = Box::new(MaybeUninit::uninit());
+        // SAFETY: `b` is room for one session; `init_at` initialises all of it, so the cast box
+        // owns an initialised value.
+        unsafe {
+            Session::init_at(b.as_mut_ptr(), self.clone());
+            Box::from_raw(Box::into_raw(b).cast::<Session<FakeRm>>())
         }
     }
 
@@ -312,7 +354,7 @@ impl State {
     }
 
     fn control<P: RmParams>(&mut self, h_object: u32, cmd: u32, params: &mut P) -> u32 {
-        let ctrl = SystemCtrl::for_major(self.major);
+        let (get_supported, get_connect_state) = system_ctrl_ids(self.major);
         let target = if h_object == H_CLIENT { None } else { self.objects.get(&h_object).copied() };
         if h_object != H_CLIENT && target.is_none() {
             return NV_ERR_INVALID_OBJECT_HANDLE;
@@ -331,13 +373,13 @@ impl State {
                 (p.domain, p.bus, p.slot) = g.pci;
                 NV_OK
             }
-            c if c == ctrl.get_supported => {
+            c if c == get_supported => {
                 let p: &mut Nv0073CtrlSystemGetSupportedParams = cast(params);
                 let Some(g) = self.disp_gpu(h_object, p.sub_device_instance) else { return NV_ERR_INVALID_ARGUMENT };
                 p.display_mask = g.displays.iter().fold(0, |m, d| m | d.id);
                 NV_OK
             }
-            c if c == ctrl.get_connect_state => {
+            c if c == get_connect_state => {
                 let p: &mut Nv0073CtrlSystemGetConnectStateParams = cast(params);
                 let Some(g) = self.disp_gpu(h_object, p.sub_device_instance) else { return NV_ERR_INVALID_ARGUMENT };
                 let connected = g.displays.iter().filter(|d| d.connected).fold(0, |m, d| m | d.id);
@@ -365,7 +407,12 @@ impl State {
                 let len = p.size as usize + 1;
                 assert!(len <= NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE, "AUX transaction of {len} bytes (rule 2)");
                 assert_ne!(p.cmd & NV0073_CTRL_DP_AUXCH_CMD_TYPE_AUX, 0, "not a native AUX transaction");
-                let write = p.cmd & 1 == NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE;
+                // REQ_TYPE is bits 1:0; WRITE_STATUS (2) applies to I2C only.
+                let write = match p.cmd & 3 {
+                    NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE => true,
+                    NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ => false,
+                    t => panic!("AUX request type {t} on a native transaction"),
+                };
                 let Some(d) = self.display(h_object, p.sub_device_instance, p.display_id) else { return NV_ERR_INVALID_ARGUMENT };
                 let mut data = p.data;
                 let r = d.dpcd.xfer(write, p.addr, &mut data[..len]);
@@ -383,9 +430,27 @@ impl State {
                 }
                 let p: &mut Nv2080CtrlEventSetNotificationParams = cast(params);
                 let (event, action) = (p.event, p.action);
+                // RM's notification list exists once an event object is under the subdevice.
+                if !self.objects.values().any(|o| o.parent == h_object && o.class == FAKE_EVENT_CLASS) {
+                    return NV_ERR_INVALID_STATE;
+                }
+                match action {
+                    ACTION_DISABLE => {
+                        self.notify_actions.remove(&(h_object, event));
+                    }
+                    ACTION_SINGLE | NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT => {
+                        // Only a disabled notifier can be armed.
+                        if self.notify_actions.contains_key(&(h_object, event)) {
+                            return NV_ERR_INVALID_STATE;
+                        }
+                        self.notify_actions.insert((h_object, event), action);
+                    }
+                    _ => return NV_ERR_INVALID_ARGUMENT,
+                }
+                let armed = action == NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
                 for o in self.objects.values_mut() {
                     if o.parent == h_object && o.notify_index == event && o.class == FAKE_EVENT_CLASS {
-                        o.armed = action == NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+                        o.armed = armed;
                     }
                 }
                 NV_OK
@@ -406,9 +471,6 @@ impl State {
                 let dev = p.device_id;
                 if !self.gpus.iter().any(|g| g.device_instance == dev) {
                     return Err(NV_ERR_INVALID_ARGUMENT);
-                }
-                if self.objects.values().any(|o| o.class == NV01_DEVICE_0 && o.instance == dev) {
-                    return Err(NV_ERR_STATE_IN_USE);
                 }
                 obj.instance = dev;
             }
@@ -450,20 +512,21 @@ impl State {
         Ok(h)
     }
 
-    fn free(&mut self, h_parent: u32, h_object: u32) -> u32 {
+    /// `NV01_FREE`: RM looks the object up by client and handle only; `h_parent` is ignored.
+    fn free(&mut self, _h_parent: u32, h_object: u32) -> u32 {
         if h_object == H_CLIENT {
             self.objects.clear();
+            self.notify_actions.clear();
             self.client_freed = true;
             return NV_OK;
         }
-        match self.objects.get(&h_object) {
-            Some(o) if o.parent == h_parent => {}
-            Some(_) => return NV_ERR_INVALID_ARGUMENT,
-            None => return NV_ERR_INVALID_OBJECT_HANDLE,
+        if !self.objects.contains_key(&h_object) {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         let mut gone = vec![h_object];
         while let Some(h) = gone.pop() {
             self.objects.remove(&h);
+            self.notify_actions.retain(|&(sub, _), _| sub != h);
             gone.extend(self.objects.iter().filter(|(_, o)| o.parent == h).map(|(&c, _)| c));
         }
         NV_OK

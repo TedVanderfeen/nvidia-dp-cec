@@ -3,9 +3,7 @@
 //! connector of F33/F45, naming, physical address, caps changes, fresh ids per registration
 //! (design Revision 3), the unregister delay, orphans and the relative `rescan_ms`.
 
-use std::mem::MaybeUninit;
-
-use crate::fake_registrar::{connector, Effect, FakeRegistrar};
+use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::logic::discover::{Lookup, CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
 use crate::logic::registry::{rescan_ms, DisplayRegistry, MAX_ADAPTERS};
 use crate::shared::edid::EDID_BLOCK;
@@ -17,16 +15,6 @@ type Registry = DisplayRegistry<FakeRegistrar>;
 const PCI: PciAddr = PciAddr { domain: 0, bus: 1, devfn: 0 };
 const PCI2: PciAddr = PciAddr { domain: 0, bus: 2, devfn: 0 };
 const INVALID: u16 = 0xffff;
-
-fn registry() -> Box<Registry> {
-    let mut b = Box::new(MaybeUninit::<Registry>::uninit());
-    // SAFETY: the box is valid for writes and aligned; init_at initializes every field, so the
-    // box holds a valid registry afterwards.
-    unsafe {
-        DisplayRegistry::init_at(b.as_mut_ptr(), FakeRegistrar::new());
-        Box::from_raw(Box::into_raw(b).cast::<Registry>())
-    }
-}
 
 fn id(n: u32) -> AdapterId {
     AdapterId::new(n).unwrap()
