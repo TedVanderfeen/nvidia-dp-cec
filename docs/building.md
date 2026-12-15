@@ -1,0 +1,100 @@
+# Building
+
+There are no packages yet: DKMS, a systemd unit and a SteamOS installer are
+planned (tracker milestone M4). Until then, build from source with the
+commands below.
+
+## Tests
+
+```bash
+make test
+```
+
+Builds the helper with `-Wall -Wextra -Werror` and runs its unit tests
+against a fake adapter; no GPU needed. When `cargo` is installed it also runs
+the module's Rust logic tests on the host (`make test-rust`).
+
+## Helper
+
+```bash
+make            # build/nvidia-dp-cec-helper
+make static     # the same, statically linked, for systems without a toolchain
+```
+
+The helper needs only libc at runtime, so a static build copies to SteamOS or
+any other distribution as a single file. Commands (all need root):
+
+|Command|Purpose|
+|---|---|
+|`probe`|List connected DisplayPort displays and whether their adapter supports CEC tunneling. Read-only; the default|
+|`run`|Service for the helper backend: register adapters with the module and relay CEC traffic until stopped|
+|`bench`|Measure the CPU cost of polling the adapter. Read-only|
+|`test-tx`|Debug: ask the TV for its power status through the first CEC-capable adapter, then restore the adapter's state|
+
+`-v` turns on debug logging.
+
+## Kernel module
+
+```bash
+make -C kmod [KDIR=/lib/modules/<release>/build] [W=1]
+```
+
+Builds `kmod/nvidia-dp-cec.ko`. `KDIR` defaults to the running kernel's
+headers.
+
+The kernel headers must come from a 6.17 or newer kernel built with
+`CONFIG_RUST=y` and include its Rust metadata: `$KDIR/rust/` must contain
+`.rmeta` files. SteamOS's and CachyOS's header packages do.
+
+### The Rust toolchain
+
+A kernel's Rust metadata only loads with the identical rustc build that built
+the kernel, down to the distribution's version suffix; a different rustc
+release, or the same release from rustup, fails. The kmod Makefile runs
+`tools/kernel-rustc.sh KDIR` to find the right one:
+
+- the system `rustc`, when it reports exactly the kernel's
+  `CONFIG_RUSTC_VERSION_TEXT`;
+- for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS),
+  the matching rust package, plus the `llvm-libs` it was built against when
+  the system LLVM differs, downloaded from archive.archlinux.org and
+  extracted into `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`.
+  Nothing is installed system-wide. This needs `curl`, `zstd` and `tar`.
+
+On other kernels it stops with an error; install the matching rustc and pass
+it with `RUSTC=/path/to/rustc`.
+
+Clang-built kernels (`CONFIG_CC_IS_CLANG=y`) get `LLVM=1` automatically.
+
+### Building for another kernel
+
+Point `KDIR` at that kernel's header tree. SteamOS has no headers in
+`/usr/lib/modules/$(uname -r)/build`; use the matching
+`linux-neptune-*-headers` package from Valve's repository, extracted on the
+build machine, as `KDIR`.
+
+## Loading by hand
+
+`insmod` does not load dependencies: load the modules listed by
+`modinfo -F depends kmod/nvidia-dp-cec.ko` with `modprobe` first. With Secure
+Boot enforcing module signatures, sign the module with your own key (MOK)
+before loading it.
+
+```bash
+sudo insmod kmod/nvidia-dp-cec.ko               # backend=0: auto
+sudo insmod kmod/nvidia-dp-cec.ko backend=2     # force the helper backend
+sudo ./build/nvidia-dp-cec-helper run           # helper backend only
+```
+
+The module logs to `dmesg`. Each CEC-capable adapter appears as `/dev/cecN`:
+
+```bash
+cec-ctl -d0 --playback                          # claim a logical address
+cec-ctl -d0 --to 0 --give-device-power-status   # ask the TV
+```
+
+On SteamOS, cecd configures the device itself, following the HDMI-CEC
+options in Steam's settings.
+
+Unload with `sudo rmmod nvidia_dp_cec`; it must be unloaded before the NVIDIA
+driver.

@@ -1,65 +1,64 @@
 # AGENTS.md
 
-Guidance for anyone (human or AI agent) working in this repository.
+Rules and facts for AI agents working in this repository. The project
+overview for humans is in [`README.md`](README.md) and `docs/`; read it once
+for context, and keep human-facing material there, not here.
 
-## What this project is
+## Scope
 
-HDMI-CEC for NVIDIA GPUs on Linux, through DisplayPort→HDMI adapters that
-implement **CEC-Tunneling-over-AUX** (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
-
-The in-kernel implementation (`drivers/gpu/drm/display/drm_dp_cec.c`) needs a
-`drm_dp_aux` from the display driver. amdgpu, i915 and nouveau provide one;
-NVIDIA's driver (open or proprietary kernel modules) does not, so `/dev/cecN`
-never appears. This project fills that gap using only the NVIDIA GPU. A
-kernel module registers a real `/dev/cecN` and reaches the AUX channel through
-the NVIDIA Resource Manager (RM) control API. Everything built on the kernel
-CEC framework then works unchanged: SteamOS's CEC stack (steamos-manager,
-cecd, cec-audio-control), `cec-ctl`, libcec/Kodi.
-
-Primary user: SteamOS on NVIDIA (the test rig). Target: any NVIDIA GPU, driver
-branch and distribution that meets the minimums below. Hardware-specific
-findings belong in `docs/planning/implementation-tracker.md` under the test
-rig they came from.
+- HDMI-CEC for NVIDIA GPUs on Linux through DisplayPort→HDMI adapters that
+  implement CEC-Tunneling-over-AUX (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
+- The kernel's `drm_dp_cec.c` needs a `drm_dp_aux`, which NVIDIA's driver does
+  not provide. `nvidia-dp-cec.ko` registers a real `/dev/cecN` per adapter
+  and reaches the AUX channel through the NVIDIA Resource Manager (RM).
+- Primary user: SteamOS on NVIDIA. Its CEC stack (cecd, steamos-manager,
+  cec-audio-control) needs only a kernel `/dev/cecN` with DRM connector info
+  (F9).
+- The CEC protocol (logical-address claiming, core messages, retries, timing)
+  belongs to the kernel CEC framework. Never reimplement it.
+- Record hardware-specific findings in
+  `docs/planning/implementation-tracker.md` under the test rig they came from.
 
 ## Architecture
 
-**Target (D18, milestone M5; not built yet):** a single kernel module,
-`nvidia-dp-cec.ko`, written in Rust plus a thin C shim. It has two backends
-and chooses one at load time:
+One kernel module, `nvidia-dp-cec.ko`, in Rust plus a thin C shim (D18). It
+picks one of two backends at load time; the `backend` module parameter
+overrides the choice (`0` auto, `1` RM only, `2` helper only).
 
-- **In-kernel RM (open driver, 565+):** the module resolves
-  `nvidia_get_rm_ops()` at runtime with `symbol_get()`. Then it does
-  everything itself, with no userspace service:
+- **RM backend:** open NVIDIA driver 565+ on an allowlisted branch
+  (565, 570, 575, 580, 590, 595, 610, 615, 620, 621). No userspace service.
+  - Resolves `nvidia_get_rm_ops()` with `symbol_get()` and performs the
+    version handshake (F17).
   - Builds the RM object tree: client → device (`NV01_DEVICE_0`) → display
-    common (`NV04_DISPLAY_COMMON`, class `0x73`, parent is the *device*), plus
-    the subdevice.
+    common (`NV04_DISPLAY_COMMON`, class `0x73`, parent is the *device*),
+    plus the subdevice.
   - DPCD access with `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x731341`).
-  - Wakes on the `NV2080_NOTIFIERS_DP_IRQ` kernel callback.
-  - Pumps the CEC tunneling registers, as `drm_dp_cec.c` does.
-  - Tracker F17 covers the interface; F18 covers the Rust build.
-- **Helper (closed driver, or open drivers older than 565):** the module
-  exposes the control device `/dev/nvidia-dp-cec` (`include/uapi/`). The
-  root helper in `src/` does the AUX I/O through the RM ioctls on
-  `/dev/nvidiactl`.
+  - Wakes on the `NV2080_NOTIFIERS_DP_IRQ` kernel callback, with D17's
+    polling fallback.
+  - Pumps the CEC tunneling registers as `drm_dp_cec.c` does.
+- **Helper backend:** the closed driver, open drivers older than 565, and
+  kCFI kernels. The module exposes `/dev/nvidia-dp-cec` (uapi v1,
+  `include/uapi/`). The root helper in `src/` does the AUX I/O through the RM
+  ioctls on `/dev/nvidiactl`. Minimum driver 535 (D15).
 
 Code split inside the module:
 - **Rust:** the RM client, adapter discovery, the tunneling pump, adapter
-  state and the helper protocol.
+  state and the helper protocol. Keep the pump logic free of `kernel::` types
+  so it builds and tests on the host.
 - **C shim:** only calls that take kernel C structs the prebuilt Rust bindings
   lack: the CEC framework, DRM connector lookup and `drm_client` hotplug,
-  `symbol_get`/`symbol_put`, and checking nvidia.ko's taint.
+  `symbol_get`/`symbol_put`, nvidia.ko's taint check, and the control
+  device's file operations. `kmod/shim.h` is the C ↔ Rust ABI.
 
-**Current code (until M5 lands):** `kmod/` is the C module (helper backend
-only), and `src/` is the helper for both drivers (D7).
-
-The CEC protocol itself (logical-address claiming, core messages, retries,
-timing) is the kernel CEC framework's job. No component reimplements it.
+Project state: see the README's Status section and the tracker. M1–M2 (helper
+and the former C module) ran on the test rig; M5 (the Rust module) has not
+yet run on hardware; M4 (packaging) is not done.
 
 ## Minimums
 
 |Path|Driver|Kernel|
 |---|---|---|
-|In-kernel RM backend|Open kernel modules 565+ (D19)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20)|
+|RM backend|Open kernel modules 565+, allowlisted branch (D19)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20)|
 |Helper backend|535+, open or closed (D15)|Same as the module|
 
 ## Layout
@@ -67,13 +66,13 @@ timing) is the kernel CEC framework's job. No component reimplements it.
 |Path|Contents|
 |---|---|
 |`src/`|Helper service (C11, libc only)|
-|`kmod/`|Kernel module (`Dual MIT/GPL`, DKMS). C today; Rust plus C shim after M5|
+|`kmod/`|Kernel module (`Dual MIT/GPL`): Rust plus a thin C shim|
 |`include/uapi/`|Versioned module ↔ helper interface, shared by `src/` and `kmod/`|
 |`include/nvrm/`|Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header|
-|`packaging/`|DKMS config, systemd unit, install script, SteamOS extras script|
-|`tools/`|Diagnostics and probes (`nvaux-probe.py`: read-only RM/AUX feasibility check)|
+|`packaging/`|M4, not built yet: DKMS config, systemd unit, install script, SteamOS extras script|
+|`tools/`|`kernel-rustc.sh` (finds or fetches the kernel's exact rustc), `nvaux-probe.py` (read-only RM/AUX feasibility check), `bench/`|
 |`tests/`|Helper unit tests against a fake AUX/DPCD backend|
-|`docs/`|User documentation; `docs/planning/` holds the implementation tracker|
+|`docs/`|Human documentation; `docs/planning/` holds the implementation tracker|
 
 ## Hard rules
 
@@ -94,9 +93,9 @@ timing) is the kernel CEC framework's job. No component reimplements it.
      `include/nvrm/`; the in-kernel ops are `nvidia_modeset_rm_ops_t` and
      `nvidia_kernel_rmapi_ops_t`. Each is guarded by a size assertion.
    - When adding a driver branch, diff the headers; do not guess.
-   - The in-kernel backend runs only on driver branches in its allowlist.
-     Nothing checks sizes on that path, so a wrong layout corrupts kernel
-     memory. Select layouts by the running driver's version (F17: the
+   - The RM backend runs only on driver branches in its allowlist. Nothing
+     checks sizes on that path, so a wrong layout corrupts kernel memory.
+     Select layouts by the running driver's version (F17: the
      `NVOS21`/`NVOS64` alloc change in 575, `open_gpu` in 595).
 5. **The NVIDIA boundary.**
    - The module never links against NVIDIA symbols. It reaches RM only
@@ -118,8 +117,9 @@ timing) is the kernel CEC framework's job. No component reimplements it.
    - The module uses only the kernel's own Rust crates (`kernel`,
      `pin_init`, `ffi`), with no external crates.
    - It must be built with the exact rustc build that built the kernel,
-     taken from the headers' `CONFIG_RUSTC_VERSION_TEXT` (F18). The build
-     tooling fetches that toolchain; never weaken the kernel's version check.
+     taken from the headers' `CONFIG_RUSTC_VERSION_TEXT` (F18).
+     `tools/kernel-rustc.sh` fetches that toolchain; never weaken the
+     kernel's version check.
 8. **Keep responsibilities clean.**
    - Neither backend makes CEC decisions: no address claiming, no replies,
      no retries beyond what `TX_MESSAGE_INFO` encodes.
@@ -134,7 +134,8 @@ timing) is the kernel CEC framework's job. No component reimplements it.
    - If a local, untracked `STEAM-MACHINE.md` exists, it describes the
      primary test rig (SteamOS): how to connect, build for its kernel,
      deploy, check and undo. Use it for anything checked on that system, and
-     never commit it.
+     never commit it or copy its contents (hosts, addresses) into tracked
+     files.
 10. **Commit every change.** Each completed change (code, docs, tracker
     updates) is committed on its own with a message describing what changed;
     never leave finished work uncommitted.
@@ -144,6 +145,8 @@ timing) is the kernel CEC framework's job. No component reimplements it.
 - Record findings with evidence (command, driver version, output) in
   `docs/planning/implementation-tracker.md` as you make them; update task
   status there in the same change as the code.
+- When behaviour, requirements or status change in a way users see, update
+  `README.md` and `docs/*.md` in the same change.
 - Reference sources:
   - NVIDIA open-gpu-kernel-modules: `src/common/sdk/nvidia/inc/`,
     `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags, and
@@ -156,13 +159,12 @@ timing) is the kernel CEC framework's job. No component reimplements it.
     HDMI 1.4b CEC spec.
 - Checks:
   - `make test`: the helper with `-Wall -Wextra -Werror` plus the unit tests,
-    no GPU needed; also run it with `CC=clang`.
+    no GPU needed; also run it with `CC=clang`. It also runs the host Rust
+    tests of the module logic (`make test-rust`) when cargo is installed.
   - `python3 tools/nvaux-probe.py --help` must run anywhere.
   - The helper's `probe` on real hardware is read-only.
-  - The module builds with `W=1` against the running kernel's headers
-    (`LLVM=1` on clang-built kernels) and against the test rig's SteamOS
-    headers (GCC).
-  - Rust logic that doesn't touch `kernel::` types is unit-tested on the host
-    with `cargo test`.
+  - `make -C kmod [KDIR=…] W=1` builds the module cleanly against the running
+    kernel's headers (`LLVM=1` is added automatically on clang-built kernels)
+    and against the test rig's SteamOS headers (GCC).
   - Integration testing uses `cec-ctl`, `cec-compliance` and, on SteamOS,
     cecd.
