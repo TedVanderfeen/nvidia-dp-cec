@@ -5,9 +5,9 @@
 
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::logic::discover::{Lookup, CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
-use crate::logic::registry::{rescan_ms, DisplayRegistry, MAX_ADAPTERS};
+use crate::logic::registry::{rescan_ms, DisplayRegistry};
 use crate::shared::edid::EDID_BLOCK;
-use crate::shared::engine::{AdapterId, DisplayFacts};
+use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
 use crate::shared::host::{Level, PciAddr};
 
 type Registry = DisplayRegistry<FakeRegistrar>;
