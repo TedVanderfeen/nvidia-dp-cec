@@ -59,12 +59,12 @@ Project state: the README's Status section and the tracker.
 |Path|Contents|
 |---|---|
 |`src/`|Helper service (C11, libc only)|
-|`kmod/`|Kernel module (`Dual MIT/GPL`): Rust plus a thin C shim|
+|`kmod/`|Kernel module (`Dual MIT/GPL`). Rust: `nvidia_dp_cec.rs` (crate root, backend choice, CEC callbacks), `rm_backend.rs`, `helper.rs`, `wq.rs` (workqueue), `shim.rs` (Rust side of `shim.h`), `logic/` (`core`-only logic, host-tested), `rm/` (in-kernel RM ABI and calls). C shim: `shim.c`, `shim.h`|
 |`include/uapi/`|Versioned module ↔ helper interface, shared by `src/` and `kmod/`|
 |`include/nvrm/`|Minimal RM ABI declarations (ioctl numbers, NVOS structs, the 0x0073 controls we use), each citing its open-gpu-kernel-modules header|
 |`packaging/`|M4, not built yet: DKMS config, systemd unit, install script, SteamOS extras script|
 |`tools/`|`kernel-rustc.sh` (rule 7), `nvaux-probe.py` (read-only RM/AUX feasibility check), `bench/`|
-|`tests/`|Helper unit tests against a fake AUX/DPCD backend|
+|`tests/`|Helper unit tests against a fake AUX/DPCD backend; `tests/kmod-logic/`: host cargo tests of `kmod/logic` (`make test-rust`)|
 |`docs/`|Human documentation; `docs/planning/` holds the implementation tracker|
 
 ## Hard rules
