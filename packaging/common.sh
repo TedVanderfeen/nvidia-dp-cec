@@ -56,11 +56,14 @@ run() {
 	"$@"
 }
 
-# need_root: ask for the sudo password now, before the first privileged step
+# need_root: ask for the sudo password now, before the first privileged step.
+# A NOPASSWD rule passes `sudo -n true` but not `sudo -v`, which still asks
+# for the password under sudo's default verifypw=all.
 need_root() {
 	if [ -n "$SUDO" ] && [ "$DRY_RUN" = 0 ]; then
 		say "the next steps need root"
-		"$SUDO" -v || die "sudo failed (on SteamOS, set a password with passwd first)"
+		{ "$SUDO" -n true 2>/dev/null || "$SUDO" -v; } ||
+			die "sudo failed (on SteamOS, set a password with passwd first)"
 	fi
 }
 
