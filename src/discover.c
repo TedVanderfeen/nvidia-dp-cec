@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "discover.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include "aux_rm.h"
@@ -26,22 +27,93 @@ static void read_edid(struct rm *rm, struct dp_display *d)
 	memcpy(d->edid, p.edid_buffer, p.buffer_size);
 }
 
-static void probe_dpcd(struct rm *rm, struct dp_display *d)
+static void probe_dpcd(struct aux_chan *aux, struct dp_display *d)
 {
-	struct aux_rm a;
-	int ret;
+	int ret = aux_read(aux, DP_DPCD_REV, d->caps, sizeof(d->caps));
 
-	aux_rm_init(&a, rm, d->gpu, d->display_id);
-	ret = aux_read(&a.chan, DP_DPCD_REV, d->caps, sizeof(d->caps));
 	if (ret) {
 		d->aux_error = ret;
 		return;
 	}
 	d->is_branch = d->caps[DP_DOWNSTREAMPORT_PRESENT] & DP_DWN_STRM_PORT_PRESENT;
 	if (d->is_branch)
-		aux_read(&a.chan, DP_DOWNSTREAM_PORT_0, &d->ds_port0, 1);
-	aux_read(&a.chan, d->is_branch ? DP_BRANCH_OUI : DP_SINK_OUI, d->ident, sizeof(d->ident));
-	d->aux_error = aux_read(&a.chan, DP_CEC_TUNNELING_CAPABILITY, &d->cec_cap, 1);
+		aux_read(aux, DP_DOWNSTREAM_PORT_0, &d->ds_port0, 1);
+	aux_read(aux, d->is_branch ? DP_BRANCH_OUI : DP_SINK_OUI, d->ident, sizeof(d->ident));
+	d->aux_error = aux_read(aux, DP_CEC_TUNNELING_CAPABILITY, &d->cec_cap, 1);
+}
+
+/* FNV-1a: tells a changed EDID from the cached one */
+static uint32_t edid_hash(const struct dp_display *d)
+{
+	uint32_t h = 2166136261u;
+
+	for (uint32_t i = 0; i < d->edid_len; i++)
+		h = (h ^ d->edid[i]) * 16777619u;
+	return h;
+}
+
+void discover_probe(struct discover_cache *cache, struct aux_chan *aux, struct dp_display *d)
+{
+	struct discover_known *k = NULL;
+	uint32_t hash;
+	uint8_t cap;
+
+	if (!cache) {
+		probe_dpcd(aux, d);
+		return;
+	}
+	hash = edid_hash(d);
+	for (unsigned i = 0; i < cache->n && !k; i++)
+		if (cache->known[i].gpu == d->gpu && cache->known[i].display_id == d->display_id)
+			k = &cache->known[i];
+	if (k && k->edid_hash == hash) {
+		if (!(k->cec_cap & DP_CEC_TUNNELING_CAPABLE) && (d->gpu->events & RM_EVENT_HOTPLUG)) {
+			d->cec_cap = k->cec_cap;
+			k->seen = true;
+			return;
+		}
+		d->aux_error = aux_read(aux, DP_CEC_TUNNELING_CAPABILITY, &cap, 1);
+		if (!d->aux_error && cap == k->cec_cap) {
+			d->cec_cap = cap;
+			k->seen = true;
+			return;
+		}
+		if (d->aux_error) {
+			*k = cache->known[--cache->n]; /* unreadable: probe in full next time */
+			return;
+		}
+		log_debug("display 0x%x: CEC capability 0x%02x, was 0x%02x", d->display_id, cap,
+			  k->cec_cap);
+	}
+	probe_dpcd(aux, d);
+	if (d->aux_error) {
+		if (k)
+			*k = cache->known[--cache->n];
+		return;
+	}
+	if (!k) {
+		if (cache->n == DISCOVER_MAX)
+			return;
+		k = &cache->known[cache->n++];
+	}
+	*k = (struct discover_known){
+		.gpu = d->gpu,
+		.display_id = d->display_id,
+		.edid_hash = hash,
+		.cec_cap = d->cec_cap,
+		.seen = true,
+	};
+}
+
+void discover_cache_sweep(struct discover_cache *cache)
+{
+	for (unsigned i = 0; i < cache->n;) {
+		if (cache->known[i].seen) {
+			cache->known[i++].seen = false;
+		} else {
+			cache->known[i] = cache->known[--cache->n];
+		}
+	}
 }
 
 static bool same_display_object(struct rm *rm, unsigned idx)
@@ -52,7 +124,8 @@ static bool same_display_object(struct rm *rm, unsigned idx)
 	return false;
 }
 
-unsigned discover_dp_displays(struct rm *rm, struct dp_display *out, unsigned max)
+unsigned discover_dp_displays(struct rm *rm, struct dp_display *out, unsigned max,
+			      struct discover_cache *cache)
 {
 	unsigned n = 0;
 
@@ -107,14 +180,18 @@ unsigned discover_dp_displays(struct rm *rm, struct dp_display *out, unsigned ma
 				continue;
 
 			struct dp_display *d = &out[n++];
+			struct aux_rm a;
 
 			memset(d, 0, sizeof(*d));
 			d->gpu = gpu;
 			d->display_id = id;
-			probe_dpcd(rm, d);
+			d->drm_status = -ENOENT;
 			read_edid(rm, d);
-			d->drm_status = drm_find_connector(DRM_SYSFS, &gpu->pci, d->edid, d->edid_len, &d->drm);
+			aux_rm_init(&a, rm, gpu, id);
+			discover_probe(cache, &a.chan, d);
 		}
 	}
+	if (cache)
+		discover_cache_sweep(cache);
 	return n;
 }

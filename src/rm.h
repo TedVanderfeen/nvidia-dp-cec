@@ -15,6 +15,10 @@
 /* rm_ctrl() result when the ioctl itself failed (errno is logged) */
 #define RM_STATUS_IOCTL_FAILED 0xffffffffu
 
+/* RM event kinds (rm_events_arm(), rm_events_drain(), rm_gpu.events) */
+#define RM_EVENT_DP_IRQ  (1u << 0)  /* NV2080_NOTIFIERS_DP_IRQ: DisplayPort IRQ_HPD */
+#define RM_EVENT_HOTPLUG (1u << 1)  /* NV2080_NOTIFIERS_HOTPLUG: connect/disconnect */
+
 struct rm_gpu {
 	uint32_t gpu_id;
 	uint32_t minor;
@@ -24,7 +28,8 @@ struct rm_gpu {
 	int dev_fd;
 	uint32_t h_device;
 	uint32_t h_disp;      /* NV04_DISPLAY_COMMON */
-	uint32_t h_subdev;    /* NV20_SUBDEVICE_0, set by rm_dp_irq_arm() */
+	uint32_t h_subdev;    /* NV20_SUBDEVICE_0, set by rm_events_arm() */
+	unsigned events;      /* RM_EVENT_* armed for this GPU */
 };
 
 struct rm {
@@ -47,13 +52,20 @@ void rm_close(struct rm *rm);
 uint32_t rm_ctrl(struct rm *rm, uint32_t h_object, uint32_t cmd, void *params, uint32_t size);
 
 /*
- * Have the RM signal ctl_fd (POLLIN) on every DisplayPort IRQ_HPD of every
- * GPU (NV2080_NOTIFIERS_DP_IRQ). The event does not say which display.
- * Returns the number of GPUs armed; 0 means the caller has to poll.
+ * Have the RM signal ctl_fd (POLLIN) on every DisplayPort IRQ_HPD and every
+ * display connect/disconnect of every GPU. Neither event says which display.
+ * Both are broadcast notifications (tracker F16, F26); never call the
+ * read-and-clear NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE (rule 3).
+ * Sets each GPU's events; returns the RM_EVENT_* kinds armed on at least one
+ * GPU.
  */
-unsigned rm_dp_irq_arm(struct rm *rm);
+unsigned rm_events_arm(struct rm *rm);
 
-/* Discard every queued RM event on ctl_fd; returns how many there were. */
+/*
+ * Take every queued RM event off ctl_fd. Each one is kept by the kernel until
+ * read, so call this whenever ctl_fd is readable. Returns the RM_EVENT_*
+ * kinds seen.
+ */
 unsigned rm_events_drain(struct rm *rm);
 
 /* Parse "620.85.02" style versions from /proc/driver/nvidia/version text. */

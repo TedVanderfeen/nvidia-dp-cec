@@ -9,16 +9,12 @@
 
 #define SERVICE_CTL_DEVICE "/dev/nvidia-dp-cec"
 
-#define SERVICE_POLL_MS 20          /* while tunneling is enabled without DP IRQ events
-                                       (tracker F6), or while a transmit is pending */
-#define SERVICE_IRQ_SAFETY_MS 1000  /* safety poll when DP IRQ events are armed (F16) */
-#define SERVICE_IRQ_MAX_MISSES 3    /* consecutive unannounced adapter events before
-                                       falling back to SERVICE_POLL_MS */
-#define SERVICE_IDLE_MS 1000        /* nothing enabled */
-#define SERVICE_STATE_CHECK_MS 1000 /* re-arm check (cect_ensure_state) */
-#define SERVICE_RESCAN_MS 5000      /* hotplug / EDID changes */
+/* Loop timing: pump.h */
 #define SERVICE_TX_TIMEOUT_MS 2000  /* adapter never reported a TX result; under the
                                        CEC framework's own 2.1 s transmit timeout */
+#define SERVICE_CONNECTOR_WAIT_MS 10000  /* a new adapter waits this long for its DRM
+                                            connector's EDID (tracker F33) */
+#define SERVICE_CONNECTOR_RESCAN_MS 500  /* rescan interval meanwhile */
 
 int service_run(void);
 

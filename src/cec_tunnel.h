@@ -30,6 +30,25 @@ struct cect_event {
 	enum cect_tx_result tx;
 };
 
+/* The state programmed into an adapter with cect_enable()/cect_set_log_addr_mask(). */
+struct cect_state {
+	bool enable, snoop;
+	uint16_t mask;                    /* without the broadcast bit, which is always added */
+};
+
+/* Per-adapter bookkeeping of cect_check(); zero-initialise it. */
+struct cect_check_ctx {
+	bool no_block;                    /* block read refused or unreliable: per-register reads */
+	unsigned block_strikes;           /* consecutive checks the block read failed alone */
+};
+
+/* Consecutive checks in which the block read fails while single-register reads work, before
+   an adapter is switched to single-register reads for good. */
+#define CECT_BLOCK_STRIKES 2u
+
+/* The block cect_check() reads: CONTROL 0x3001 up to LOGICAL_ADDRESS_MASK 0x300F. */
+#define CECT_BLOCK_LEN (DP_CEC_LOGICAL_ADDRESS_MASK + 2u - DP_CEC_TUNNELING_CONTROL)
+
 /* DP_CEC_TUNNELING_CONTROL: enable tunneling, optionally snoop all traffic. */
 int cect_enable(struct aux_chan *aux, bool enable, bool snoop);
 
@@ -52,8 +71,29 @@ int cect_poll(struct aux_chan *aux, struct cect_event *ev);
 /*
  * Make sure the adapter still has the state we programmed (it may reset after
  * an HDMI hotplug or TV power cycle). *rearmed is set if anything had to be
- * rewritten.
+ * rewritten: the control register, then the mask (the CH7218 resets the mask
+ * when tunneling is enabled, tracker F13). Reads control and mask one by one.
  */
-int cect_ensure_state(struct aux_chan *aux, bool enable, bool snoop, uint16_t mask, bool *rearmed);
+int cect_ensure_state(struct aux_chan *aux, const struct cect_state *want, bool *rearmed);
+
+/*
+ * The periodic poll and state check of one adapter: cect_poll() and
+ * cect_ensure_state() in one AUX read of 0x3001..0x300F (review E1c). The
+ * order of drm_dp_cec.c is kept: RX_MESSAGE_INFO is read again after the
+ * block when IRQ_FLAGS has a message, then the RX buffer; IRQ_FLAGS is
+ * acknowledged as in cect_poll(). The state is compared after the events are
+ * handled. ev is always initialised. A mismatch is confirmed with
+ * single-register reads of control and mask before anything is rewritten;
+ * if those disagree with the block, the block is not trusted again
+ * (ctx->no_block).
+ *
+ * A failed block read is retried per register (cect_poll() then
+ * cect_ensure_state()) in the same call; when that works CECT_BLOCK_STRIKES
+ * times in a row, ctx->no_block is set and the adapter gets per-register
+ * reads from then on. When both fail (a link error, e.g. during an HPD bounce)
+ * the error is returned and nothing is counted.
+ */
+int cect_check(struct aux_chan *aux, struct cect_check_ctx *ctx, const struct cect_state *want,
+	       struct cect_event *ev, bool *rearmed);
 
 #endif

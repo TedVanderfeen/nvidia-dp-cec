@@ -17,6 +17,7 @@
 #include "edid.h"
 #include "log.h"
 #include "nvidia-dp-cec.h"
+#include "pump.h"
 #include "rm.h"
 
 struct adapter {
@@ -27,21 +28,32 @@ struct adapter {
 	uint32_t id;           /* module handle */
 	struct aux_rm aux;
 	uint16_t phys_addr;    /* last value sent to the module */
-	bool enabled, snoop;
-	uint16_t mask;
+	struct cect_state state;       /* as the module asked for it */
+	struct cect_check_ctx check;
 	bool tx_pending;
-	double tx_started;
-	double state_changed;  /* last enable/snoop/mask write */
+	uint64_t tx_started;
+	uint64_t state_changed;        /* last enable/snoop/mask write */
 	unsigned poll_errors;
+};
+
+/* A new adapter whose DRM connector does not have its EDID yet (tracker F33). */
+struct connector_wait {
+	struct rm_gpu *gpu;
+	uint32_t display_id;
+	uint64_t since;
+	bool seen;             /* in the current scan */
 };
 
 static struct {
 	struct rm rm;
 	int ctl;
+	unsigned events;       /* RM_EVENT_* armed on ctl_fd */
+	struct pump pump;
 	struct adapter adapters[DISCOVER_MAX];
 	struct dp_display scan[DISCOVER_MAX];
-	bool irq;              /* RM signals DP IRQ_HPD on rm.ctl_fd (F16) */
-	unsigned irq_misses;   /* consecutive adapter events found without an IRQ */
+	struct discover_cache cache;
+	struct connector_wait waits[DISCOVER_MAX];
+	unsigned n_waits;
 } svc;
 
 static volatile sig_atomic_t stop;
@@ -52,12 +64,12 @@ static void on_signal(int sig)
 	stop = 1;
 }
 
-static double now_s(void)
+static uint64_t now_ms(void)
 {
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 static void fmt_msg(char *out, size_t size, const uint8_t *msg, unsigned len)
@@ -158,15 +170,48 @@ static struct adapter *add_adapter(const struct dp_display *d)
 	return a;
 }
 
-static void rescan(void)
+/*
+ * A new adapter is registered once its DRM connector has the display's EDID:
+ * the RM reports a display before nvidia-drm has read it (tracker F33), and
+ * the module fixes the connector info at registration. Returns true while d
+ * should wait (rescanning every SERVICE_CONNECTOR_RESCAN_MS), at most
+ * SERVICE_CONNECTOR_WAIT_MS.
+ */
+static bool connector_wait(const struct dp_display *d, uint64_t now)
 {
-	unsigned n = discover_dp_displays(&svc.rm, svc.scan, DISCOVER_MAX);
+	struct connector_wait *w = NULL;
+
+	if (d->drm_status != -ENOENT)
+		return false;
+	for (unsigned i = 0; i < svc.n_waits && !w; i++)
+		if (svc.waits[i].gpu == d->gpu && svc.waits[i].display_id == d->display_id)
+			w = &svc.waits[i];
+	if (!w) {
+		if (svc.n_waits == DISCOVER_MAX)
+			return false;
+		w = &svc.waits[svc.n_waits++];
+		*w = (struct connector_wait){ .gpu = d->gpu, .display_id = d->display_id, .since = now };
+		log_info("display 0x%x: no DRM connector has its EDID yet; waiting up to %d s for it",
+			 d->display_id, SERVICE_CONNECTOR_WAIT_MS / 1000);
+	}
+	if (now - w->since >= SERVICE_CONNECTOR_WAIT_MS) {
+		*w = svc.waits[--svc.n_waits];
+		return false;
+	}
+	w->seen = true;
+	pump_scan_by(&svc.pump, now + SERVICE_CONNECTOR_RESCAN_MS);
+	return true;
+}
+
+static void rescan(uint64_t now)
+{
+	unsigned n = discover_dp_displays(&svc.rm, svc.scan, DISCOVER_MAX, &svc.cache);
 
 	for (unsigned i = 0; i < DISCOVER_MAX; i++)
 		svc.adapters[i].present = false;
 
 	for (unsigned i = 0; i < n; i++) {
-		const struct dp_display *d = &svc.scan[i];
+		struct dp_display *d = &svc.scan[i];
 		struct adapter *a = NULL;
 		uint16_t pa = NVDPCEC_PHYS_ADDR_INVALID;
 
@@ -176,8 +221,12 @@ static void rescan(void)
 			if (svc.adapters[j].used && svc.adapters[j].gpu == d->gpu &&
 			    svc.adapters[j].display_id == d->display_id)
 				a = &svc.adapters[j];
-		if (!a)
+		if (!a) {
+			dp_display_find_connector(d);
+			if (connector_wait(d, now))
+				continue;
 			a = add_adapter(d);
+		}
 		if (!a)
 			continue;
 		a->present = true;
@@ -191,6 +240,12 @@ static void rescan(void)
 		if (a->used && !a->present)
 			set_phys_addr(a, NVDPCEC_PHYS_ADDR_INVALID);
 	}
+	for (unsigned i = 0; i < svc.n_waits;) {
+		if (svc.waits[i].seen)
+			svc.waits[i++].seen = false;
+		else
+			svc.waits[i] = svc.waits[--svc.n_waits]; /* display gone or registered */
+	}
 }
 
 /*
@@ -200,44 +255,47 @@ static void rescan(void)
  */
 static int apply_control(struct adapter *a)
 {
-	int ret = cect_enable(&a->aux.chan, a->enabled, a->snoop);
+	int ret = cect_enable(&a->aux.chan, a->state.enable, a->state.snoop);
 
-	if (!ret && a->enabled)
-		ret = cect_set_log_addr_mask(&a->aux.chan, a->mask);
+	if (!ret && a->state.enable)
+		ret = cect_set_log_addr_mask(&a->aux.chan, a->state.mask);
 	return ret;
 }
 
-static void handle_request(const struct nvdpcec_request *r)
+static void handle_request(const struct nvdpcec_request *r, uint64_t now)
 {
 	struct adapter *a = adapter_by_id(r->id);
-	char buf[64];
 	int ret = 0;
 
 	if (!a)
 		return;
 	if (r->type != NVDPCEC_REQ_TRANSMIT)
-		a->state_changed = now_s();
+		a->state_changed = now;
 	switch (r->type) {
 	case NVDPCEC_REQ_ENABLE:
-		a->enabled = r->value != 0;
+		a->state.enable = r->value != 0;
 		ret = apply_control(a);
-		log_debug("adapter %u: tunneling %s", a->id, a->enabled ? "on" : "off");
-		if (!a->enabled && a->tx_pending)
+		log_debug("adapter %u: tunneling %s", a->id, a->state.enable ? "on" : "off");
+		if (!a->state.enable && a->tx_pending)
 			tx_done(a, NVDPCEC_TX_ERROR);
 		break;
 	case NVDPCEC_REQ_MONITOR_ALL:
-		a->snoop = r->value != 0;
-		if (a->enabled)
+		a->state.snoop = r->value != 0;
+		if (a->state.enable)
 			ret = apply_control(a);
 		break;
 	case NVDPCEC_REQ_LOG_ADDR_MASK:
-		a->mask = (uint16_t)r->value;
-		ret = cect_set_log_addr_mask(&a->aux.chan, a->mask);
-		log_debug("adapter %u: logical address mask 0x%04x", a->id, a->mask);
+		a->state.mask = (uint16_t)r->value;
+		ret = cect_set_log_addr_mask(&a->aux.chan, a->state.mask);
+		log_debug("adapter %u: logical address mask 0x%04x", a->id, a->state.mask);
 		break;
 	case NVDPCEC_REQ_TRANSMIT:
-		fmt_msg(buf, sizeof(buf), r->msg, r->len);
-		log_debug("adapter %u: tx %s (%u attempts)", a->id, buf, r->attempts);
+		if (log_enabled(LOG_DEBUG)) {
+			char buf[64];
+
+			fmt_msg(buf, sizeof(buf), r->msg, r->len);
+			log_debug("adapter %u: tx %s (%u attempts)", a->id, buf, r->attempts);
+		}
 		if (a->tx_pending) /* the framework sends one message at a time */
 			tx_done(a, NVDPCEC_TX_ERROR);
 		ret = cect_transmit(&a->aux.chan, r->msg, r->len, r->attempts ? r->attempts : 1);
@@ -245,7 +303,7 @@ static void handle_request(const struct nvdpcec_request *r)
 			tx_done(a, NVDPCEC_TX_ERROR);
 		} else {
 			a->tx_pending = true;
-			a->tx_started = now_s();
+			a->tx_started = now;
 		}
 		break;
 	default:
@@ -255,18 +313,26 @@ static void handle_request(const struct nvdpcec_request *r)
 		log_warn("adapter %u: request %u failed: %s", a->id, r->type, strerror(-ret));
 }
 
-/* Returns true if the adapter had something to report (an IRQ should have fired). */
-static bool poll_adapter(struct adapter *a)
+/*
+ * Poll one adapter; check: also verify its state (cect_check()). Returns true
+ * if the adapter had something to report (an IRQ should have fired).
+ */
+static bool poll_adapter(struct adapter *a, bool check, uint64_t now)
 {
 	static const uint32_t tx_status[] = {
 		[CECT_TX_OK] = NVDPCEC_TX_OK,
 		[CECT_TX_ERROR] = NVDPCEC_TX_ERROR,
 		[CECT_TX_NACK] = NVDPCEC_TX_NACK,
 	};
+	bool no_block = a->check.no_block, rearmed = false;
 	struct cect_event ev;
-	char buf[64];
-	int ret = cect_poll(&a->aux.chan, &ev);
+	int ret = check ? cect_check(&a->aux.chan, &a->check, &a->state, &ev, &rearmed)
+			: cect_poll(&a->aux.chan, &ev);
 
+	if (a->check.no_block && !no_block)
+		log_info("adapter %u: %u-byte reads of 0x%04x fail or disagree with single reads; "
+			 "reading the registers one by one", a->id, CECT_BLOCK_LEN,
+			 DP_CEC_TUNNELING_CONTROL);
 	if (ret) {
 		if (a->poll_errors++ == 0)
 			log_warn("adapter %u: poll failed: %s", a->id, strerror(-ret));
@@ -276,42 +342,81 @@ static bool poll_adapter(struct adapter *a)
 		log_info("adapter %u: polling recovered after %u errors", a->id, a->poll_errors);
 		a->poll_errors = 0;
 	}
+	if (rearmed) {
+		log_info("adapter %u: adapter lost its CEC state, re-armed", a->id);
+		a->state_changed = now;
+	}
 	if (ev.rx_overflow)
 		log_warn("adapter %u: received message dropped (overflow)", a->id);
 	if (ev.rx) {
 		struct nvdpcec_event e = { .type = NVDPCEC_EVT_RX, .id = a->id, .len = (uint8_t)ev.rx_len };
 
 		memcpy(e.msg, ev.rx_msg, ev.rx_len);
-		fmt_msg(buf, sizeof(buf), ev.rx_msg, ev.rx_len);
-		log_debug("adapter %u: rx %s", a->id, buf);
+		if (log_enabled(LOG_DEBUG)) {
+			char buf[64];
+
+			fmt_msg(buf, sizeof(buf), ev.rx_msg, ev.rx_len);
+			log_debug("adapter %u: rx %s", a->id, buf);
+		}
 		send_event(&e);
 	}
 	if (ev.tx != CECT_TX_NONE && a->tx_pending) {
 		log_debug("adapter %u: tx result %d", a->id, ev.tx);
 		tx_done(a, tx_status[ev.tx]);
 	}
-	if (a->tx_pending && now_s() - a->tx_started > SERVICE_TX_TIMEOUT_MS / 1000.0) {
+	if (a->tx_pending && now - a->tx_started > SERVICE_TX_TIMEOUT_MS) {
 		log_warn("adapter %u: no transmit result from the adapter", a->id);
 		tx_done(a, NVDPCEC_TX_ERROR);
 	}
 	return ev.rx || ev.rx_overflow || ev.tx != CECT_TX_NONE;
 }
 
-/*
- * A safety poll found adapter events no IRQ announced. One can race the IRQ;
- * several in a row mean IRQs do not reach us (driver, adapter or no DP
- * library servicing the sink), so poll like before.
- */
-static void irq_missed(void)
+/* Take the RM's queued events off ctl_fd; a hotplug rescans everything at once. */
+static unsigned take_rm_events(void)
+{
+	unsigned kinds = rm_events_drain(&svc.rm);
+
+	if (kinds & RM_EVENT_HOTPLUG) {
+		log_debug("display hotplug");
+		discover_cache_forget(&svc.cache);
+		pump_request_scan(&svc.pump);
+	}
+	return kinds;
+}
+
+/* A DP IRQ is queued that raced the poll just done. */
+static bool irq_since(void)
 {
 	struct pollfd p = { .fd = svc.rm.ctl_fd, .events = POLLIN };
 
-	if (poll(&p, 1, 0) > 0)
-		return; /* the IRQ is just late */
-	if (++svc.irq_misses < SERVICE_IRQ_MAX_MISSES)
-		return;
-	log_warn("DisplayPort IRQ events are not arriving; polling every %d ms", SERVICE_POLL_MS);
-	svc.irq = false;
+	return poll(&p, 1, 0) > 0 && (take_rm_events() & RM_EVENT_DP_IRQ);
+}
+
+static void poll_adapters(bool check, uint64_t now)
+{
+	bool found = false;
+
+	for (unsigned i = 0; i < DISCOVER_MAX; i++) {
+		struct adapter *a = &svc.adapters[i];
+
+		if (a->used && a->state.enable)
+			found |= poll_adapter(a, check && pump_state_settled(now, a->state_changed), now);
+	}
+	if (pump_polled(&svc.pump, found, found && pump_unannounced(&svc.pump) && irq_since()))
+		log_warn("DisplayPort IRQ events are not arriving; polling every %d ms", PUMP_POLL_MS);
+}
+
+static struct pump_activity activity(void)
+{
+	struct pump_activity act = { 0 };
+
+	for (unsigned i = 0; i < DISCOVER_MAX; i++) {
+		const struct adapter *a = &svc.adapters[i];
+
+		act.any_enabled |= a->used && a->state.enable;
+		act.any_tx |= a->used && a->state.enable && a->tx_pending;
+	}
+	return act;
 }
 
 static void shutdown_adapters(void)
@@ -319,7 +424,7 @@ static void shutdown_adapters(void)
 	for (unsigned i = 0; i < DISCOVER_MAX; i++) {
 		struct adapter *a = &svc.adapters[i];
 
-		if (!a->used || !a->enabled)
+		if (!a->used || !a->state.enable)
 			continue;
 		/* idle state as drm_dp_cec.c leaves it; never clear the broadcast bit (F11) */
 		cect_enable(&a->aux.chan, false, false);
@@ -331,7 +436,7 @@ int service_run(void)
 {
 	struct nvdpcec_hello hello = { .version = NVDPCEC_UAPI_VERSION };
 	struct sigaction sa = { .sa_handler = on_signal };
-	double next_check = 0, next_scan = 0, next_poll = 0;
+	struct pump_activity act;
 	int rc = 0;
 
 	if (geteuid() != 0) {
@@ -357,87 +462,57 @@ int service_run(void)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	log_info("nvidia-dp-cec helper running (NVIDIA driver %s)", svc.rm.version);
-	svc.irq = rm_dp_irq_arm(&svc.rm) > 0;
-	if (svc.irq)
+	svc.events = rm_events_arm(&svc.rm);
+	pump_init(&svc.pump, svc.events & RM_EVENT_DP_IRQ);
+	if (svc.events & RM_EVENT_DP_IRQ)
 		log_info("using DisplayPort IRQ events");
 	else
-		log_warn("DisplayPort IRQ events unavailable; polling every %d ms", SERVICE_POLL_MS);
+		log_warn("DisplayPort IRQ events unavailable; polling every %d ms", PUMP_POLL_MS);
+	if (svc.events & RM_EVENT_HOTPLUG)
+		log_info("using display hotplug events");
+	else
+		log_warn("display hotplug events unavailable; rescanning every %d s",
+			 PUMP_RESCAN_MS / 1000);
 
+	act = activity();
 	while (!stop) {
 		struct pollfd pfd[2] = {
 			{ .fd = svc.ctl, .events = POLLIN },
 			{ .fd = svc.rm.ctl_fd, .events = POLLIN },
 		};
-		bool any_enabled = false, any_tx = false, irq = false;
-		double t = now_s();
-		int timeout;
+		uint64_t now = now_ms(), wake = pump_next_wake(&svc.pump, now, act);
+		bool irq = false;
+		struct pump_due due;
 
-		if (t >= next_scan) {
-			rescan();
-			next_scan = t + SERVICE_RESCAN_MS / 1000.0;
-		}
-		for (unsigned i = 0; i < DISCOVER_MAX; i++) {
-			struct adapter *a = &svc.adapters[i];
-
-			any_enabled |= a->used && a->enabled;
-			any_tx |= a->used && a->enabled && a->tx_pending;
-		}
-		if (!any_enabled)
-			timeout = SERVICE_IDLE_MS;
-		else if (!svc.irq || any_tx)
-			timeout = SERVICE_POLL_MS;
-		else
-			timeout = t >= next_poll ? 0 : (int)((next_poll - t) * 1000.0) + 1;
-
-		if (poll(pfd, svc.irq ? 2 : 1, timeout) < 0) {
+		if (poll(pfd, svc.events ? 2 : 1, (int)(wake - now)) < 0) {
 			if (errno == EINTR)
 				continue;
 			log_err("poll: %s", strerror(errno));
 			rc = 1;
 			break;
 		}
-		if (svc.irq && (pfd[1].revents & POLLIN)) {
-			rm_events_drain(&svc.rm);
-			irq = true;
-		}
+		/* drained even after falling back to polling: the kernel queues every event */
+		if (svc.events && (pfd[1].revents & POLLIN))
+			irq = take_rm_events() & RM_EVENT_DP_IRQ;
+		now = now_ms();
 		if (pfd[0].revents & POLLIN) {
 			struct nvdpcec_request req[8];
 			ssize_t n = read(svc.ctl, req, sizeof(req));
 
 			for (ssize_t i = 0; i < n / (ssize_t)sizeof(req[0]); i++)
-				handle_request(&req[i]);
+				handle_request(&req[i], now);
 		}
 
-		t = now_s();
-		if (!svc.irq || irq || any_tx || t >= next_poll) {
-			bool found = false;
-
-			for (unsigned i = 0; i < DISCOVER_MAX; i++) {
-				struct adapter *a = &svc.adapters[i];
-
-				if (a->used && a->enabled)
-					found |= poll_adapter(a);
-			}
-			if (svc.irq && !irq && !any_tx && found)
-				irq_missed();
-			else if (irq && found)
-				svc.irq_misses = 0;
-			next_poll = t + SERVICE_IRQ_SAFETY_MS / 1000.0;
-		}
-		if (t >= next_check) {
-			for (unsigned i = 0; i < DISCOVER_MAX; i++) {
-				struct adapter *a = &svc.adapters[i];
-				bool rearmed = false;
-
-				/* the CH7218 can read back stale values right after a write */
-				if (a->used && a->enabled &&
-				    t - a->state_changed >= SERVICE_STATE_CHECK_MS / 1000.0 &&
-				    cect_ensure_state(&a->aux.chan, true, a->snoop, a->mask, &rearmed) == 0 &&
-				    rearmed)
-					log_info("adapter %u: adapter lost its CEC state, re-armed", a->id);
-			}
-			next_check = t + SERVICE_STATE_CHECK_MS / 1000.0;
-		}
+		/*
+		 * act is from before the wait: a transmit requested just now is
+		 * polled PUMP_POLL_MS later, not at once.
+		 */
+		due = pump_begin(&svc.pump, now, act, irq);
+		if (due.scan)
+			rescan(now);
+		if (due.poll)
+			poll_adapters(due.check, now);
+		act = activity();
 	}
 
 	log_info("stopping");

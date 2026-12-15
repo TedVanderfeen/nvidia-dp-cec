@@ -156,6 +156,7 @@ struct nv0005_alloc_parameters {
 };
 
 /* src/common/sdk/nvidia/inc/class/cl2080_notification.h */
+#define NV2080_NOTIFIERS_HOTPLUG 1u /* display connect/disconnect */
 #define NV2080_NOTIFIERS_DP_IRQ 7u /* DisplayPort IRQ_HPD (short pulse) */
 
 /* src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080event.h */

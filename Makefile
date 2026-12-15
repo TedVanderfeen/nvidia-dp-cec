@@ -8,8 +8,9 @@ CARGO   ?= cargo
 BUILD   := build
 HELPER  := $(BUILD)/nvidia-dp-cec-helper
 
-HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c src/service.c
-TESTS       := $(BUILD)/test_aux $(BUILD)/test_cec_tunnel $(BUILD)/test_drm $(BUILD)/test_edid $(BUILD)/test_version
+HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c src/pump.c src/service.c
+TESTS       := $(BUILD)/test_aux $(BUILD)/test_cec_tunnel $(BUILD)/test_discover $(BUILD)/test_drm \
+               $(BUILD)/test_edid $(BUILD)/test_pump $(BUILD)/test_version
 
 .PHONY: all test test-rust static clean
 
@@ -26,9 +27,13 @@ $(BUILD)/test_aux: tests/test_aux.c src/aux.c src/log.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
 $(BUILD)/test_cec_tunnel: tests/test_cec_tunnel.c src/cec_tunnel.c src/aux.c src/log.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
+$(BUILD)/test_discover: tests/test_discover.c src/discover.c src/aux.c src/aux_rm.c src/rm.c src/drm.c src/log.c | $(BUILD)
+	$(CC) $(CFLAGS) -Itests -o $@ $^
 $(BUILD)/test_drm: tests/test_drm.c src/drm.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
 $(BUILD)/test_edid: tests/test_edid.c src/edid.c | $(BUILD)
+	$(CC) $(CFLAGS) -Itests -o $@ $^
+$(BUILD)/test_pump: tests/test_pump.c src/pump.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
 $(BUILD)/test_version: tests/test_version.c src/rm.c src/log.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^

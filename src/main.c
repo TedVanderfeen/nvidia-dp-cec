@@ -115,7 +115,9 @@ static int cmd_probe(void)
 		return 2;
 
 	printf("NVIDIA driver %s\n", rm.version);
-	n = discover_dp_displays(&rm, displays, DISCOVER_MAX);
+	n = discover_dp_displays(&rm, displays, DISCOVER_MAX, NULL);
+	for (unsigned i = 0; i < n; i++)
+		dp_display_find_connector(&displays[i]);
 	for (unsigned g = 0; g < rm.n_gpus; g++) {
 		struct rm_gpu *gpu = &rm.gpus[g];
 		unsigned shown = 0;
@@ -194,7 +196,7 @@ static int cmd_test_tx(void)
 	}
 	if (rm_open(&rm))
 		return 2;
-	n = discover_dp_displays(&rm, displays, DISCOVER_MAX);
+	n = discover_dp_displays(&rm, displays, DISCOVER_MAX, NULL);
 	for (unsigned i = 0; i < n && !d; i++)
 		if (dp_display_cec_capable(&displays[i]))
 			d = &displays[i];
@@ -203,6 +205,7 @@ static int cmd_test_tx(void)
 		rm_close(&rm);
 		return 2;
 	}
+	dp_display_find_connector(d);
 	printf("adapter: display 0x%08x%s%s\n", d->display_id, d->drm_status == 0 ? " on " : "",
 	       d->drm_status == 0 ? d->drm.name : "");
 
@@ -304,7 +307,7 @@ static int cmd_bench(unsigned interval_ms, unsigned seconds)
 	}
 	if (rm_open(&rm))
 		return 2;
-	n = discover_dp_displays(&rm, displays, DISCOVER_MAX);
+	n = discover_dp_displays(&rm, displays, DISCOVER_MAX, NULL);
 	for (unsigned i = 0; i < n && !d; i++)
 		if (dp_display_cec_capable(&displays[i]))
 			d = &displays[i];
