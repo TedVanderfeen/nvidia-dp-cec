@@ -41,7 +41,7 @@
 #   only the helper restarts, and /dev/cecN stays.
 # - It also removes what an install of the design with kernel GPU access
 #   left behind: gpu_access.env, a module of that design for another kernel,
-#   the build cache ~/.cache/nvidia-dp-cec and the podman image
+#   the build cache ~/.cache/nvidia-dp-cec/steamos and the podman image
 #   localhost/nvidia-dp-cec-build.
 # --uninstall stops and removes all of it: the module, the units, the TV
 # volume drop-in and /home/.nvidia-dp-cec; cecd starts again.
@@ -95,7 +95,8 @@ fetch_and_run() {
 	tar -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1
 	# GitHub's tarballs carry their commit (git archive's pax header)
 	if command -v git >/dev/null; then
-		commit=$(gzip -dc "$tmp/src.tar.gz" | git get-tar-commit-id 2>/dev/null) || commit=''
+		# git stops reading after the header: no pipefail for gzip's SIGPIPE
+		commit=$(set +o pipefail; gzip -dc "$tmp/src.tar.gz" 2>/dev/null | git get-tar-commit-id) || commit=''
 	fi
 	rm -f "$tmp/src.tar.gz"
 	if ! in_tree "$tmp/src/packaging/steamos"; then
@@ -283,10 +284,11 @@ old_module() {
 }
 
 # remove_old_layout: what an install of the design with kernel GPU access
-# left that this one does not overwrite: its build cache and podman image,
-# and in /home/.nvidia-dp-cec gpu_access.env and modules for other kernels
+# left that this one does not overwrite: its build cache (headers and
+# toolchains) and podman image, and in /home/.nvidia-dp-cec gpu_access.env
+# and modules for other kernels
 remove_old_layout() {
-	local home d
+	local home cache d
 	remove "$DIR/gpu_access.env"
 	for d in "$DIR"/modules/*/; do
 		if [ "${d%/}" != "$DIR/modules/$KVER" ] && old_module "$d/nvidia-dp-cec.ko"; then
@@ -296,7 +298,11 @@ remove_old_layout() {
 	done
 	if [ -n "$DESKTOP_USER" ]; then
 		home=$(getent passwd "$DESKTOP_USER" | cut -d: -f6)
-		[ -z "$home" ] || remove "$home/.cache/nvidia-dp-cec"
+		cache=$home/.cache/nvidia-dp-cec
+		if [ -n "$home" ] && [ -d "$cache/steamos" ]; then
+			remove "$cache/steamos"
+			priv rmdir --ignore-fail-on-non-empty "$cache"
+		fi
 	fi
 	if [ "$(id -u)" != 0 ] && command -v podman >/dev/null && podman image exists "$OLD_IMAGE" 2>/dev/null; then
 		say "removing the old build container image $OLD_IMAGE"
@@ -372,26 +378,32 @@ install_all() {
 	else
 		lib_run swap.sh reload
 	fi
-	priv systemctl start "$HELPER_UNIT" ${volume_unit:+"$volume_unit"}
+	priv systemctl start "$HELPER_UNIT" ${volume_unit:+"$volume_unit"} ||
+		say "warning: could not start $HELPER_UNIT ${volume_unit}: see journalctl -u $HELPER_UNIT"
 	finish "installed $NAME $VERSION for $KVER"
 	[ "$DRY_RUN" = 1 ] || print_checks
 }
 
 uninstall_all() {
-	local f units=()
+	local f units=() files=()
 	LIB=$PACKAGING/lib
 	need_root
 	# this tree's lib: unload, disable-all and start-cecd need no installed
 	# layout
 	lib_run swap.sh unload
 	lib_run volume.sh disable-all
+	# the volume template's instances went with disable-all; systemctl
+	# refuses to stop a template
 	for f in "$UNITS"/nvidia-dp-cec-*.service; do
-		[ -e "$f" ] && units+=("${f##*/}")
+		[ -e "$f" ] || continue
+		files+=("$f")
+		case $f in
+		*@.service) ;;
+		*) units+=("${f##*/}") ;;
+		esac
 	done
-	if [ ${#units[@]} -gt 0 ]; then
-		priv systemctl disable --now "${units[@]}"
-		remove "${units[@]/#/$UNITS/}"
-	fi
+	[ ${#units[@]} -eq 0 ] || priv systemctl disable --now "${units[@]}"
+	[ ${#files[@]} -eq 0 ] || remove "${files[@]}"
 	remove_old_layout
 	remove "$DIR"
 	priv systemctl daemon-reload
