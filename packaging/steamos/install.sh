@@ -37,8 +37,7 @@
 #   module is loaded.
 # - Updating in place: stops cecd and cec-audio-control (they keep
 #   /dev/cecN open, tracker F21) and the helper, swaps the module, loads it
-#   and starts them again. It also removes what an install before the one
-#   packaging pipeline (D25) left that this one does not use.
+#   and starts them again.
 # --dry-run builds (downloads included), prints the GPU access path, the
 # staged files and every change it would make, and installs nothing.
 set -euo pipefail
