@@ -11,7 +11,10 @@
 //! - [`tunnel`]: CEC tunneling registers and the per-display DPCD probe
 //!   (`src/cec_tunnel.c`, `src/discover.c`).
 //! - [`edid`]: CEC physical address (`src/edid.c`).
-//! - [`pump`]: when to poll, re-check and rescan (`src/service.c`, D17).
+//! - [`pump`]: when to poll, re-check and rescan (`src/service.c`, D17), the
+//!   DP IRQ filter and when the pump work runs next.
+//! - [`scan`]: what the RM backend's display scan remembers between scans
+//!   (display list, probed displays).
 //! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h` for the helper backend.
 //! - [`ctl`]: the helper backend's control-device protocol (the C module at
 //!   commit 66794f5).
@@ -30,5 +33,6 @@ pub(crate) mod discover;
 pub(crate) mod dpcd;
 pub(crate) mod edid;
 pub(crate) mod pump;
+pub(crate) mod scan;
 pub(crate) mod tunnel;
 pub(crate) mod uapi;

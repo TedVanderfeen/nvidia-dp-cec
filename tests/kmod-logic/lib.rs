@@ -27,6 +27,8 @@ mod test_edid;
 #[cfg(test)]
 mod test_pump;
 #[cfg(test)]
+mod test_scan;
+#[cfg(test)]
 mod test_tunnel;
 #[cfg(test)]
 mod test_uapi;

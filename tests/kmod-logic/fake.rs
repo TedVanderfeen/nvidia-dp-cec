@@ -44,6 +44,11 @@ pub(crate) struct Fake {
     pub(crate) slept_us: u64,
     /// (addr, data) of every acknowledged write, in order.
     pub(crate) writes: Vec<(u32, Vec<u8>)>,
+    /// (addr, len) of every read transaction, in order.
+    pub(crate) reads: Vec<(u32, usize)>,
+    /// Reads longer than 2 bytes return 0 for these addresses (an adapter
+    /// that serves some registers only to short reads).
+    pub(crate) zeros_in_long_reads: std::ops::Range<u32>,
 }
 
 impl Fake {
@@ -58,7 +63,16 @@ impl Fake {
 
     /// Zeroed memory (as test_cec_tunnel.c).
     pub(crate) fn zeroed() -> Self {
-        Fake { mem: vec![0; MEM_SIZE], script: VecDeque::new(), calls: 0, lens: Vec::new(), slept_us: 0, writes: Vec::new() }
+        Fake {
+            mem: vec![0; MEM_SIZE],
+            script: VecDeque::new(),
+            calls: 0,
+            lens: Vec::new(),
+            slept_us: 0,
+            writes: Vec::new(),
+            reads: Vec::new(),
+            zeros_in_long_reads: 0..0,
+        }
     }
 
     pub(crate) fn script(&mut self, steps: &[Step]) {
@@ -85,6 +99,9 @@ impl AuxBackend for Fake {
         let s = self.script.pop_front().unwrap_or(ACK_ALL);
         self.calls += 1;
         self.lens.push(len);
+        if !write {
+            self.reads.push((addr, len));
+        }
 
         let mut r = AuxReply { status: s.status, reply_type: s.reply_type, done: 0, retry_ms: s.retry_ms };
         if s.status != NV_OK || s.reply_type != NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK {
@@ -103,6 +120,13 @@ impl AuxBackend for Fake {
             }
         } else {
             data[..done].copy_from_slice(&self.mem[a..a + done]);
+            if len > 2 {
+                for (i, v) in data[..done].iter_mut().enumerate() {
+                    if self.zeros_in_long_reads.contains(&((a + i) as u32)) {
+                        *v = 0;
+                    }
+                }
+            }
         }
         r.done = done as u32;
         r

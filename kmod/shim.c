@@ -385,6 +385,13 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 	return 0;
 }
 
+/* ---------------------------------------------------------- debug messages */
+
+void nvdpcec_shim_debug_dp_irq(u32 gpu, u32 display_id)
+{
+	pr_debug(KBUILD_MODNAME ": DP IRQ, GPU %u display %#x\n", gpu, display_id);
+}
+
 /* --------------------------------------------------------- control device */
 
 #define NVDPCEC_READ_BATCH 8

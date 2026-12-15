@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MIT
-//! The pump's timing rules (src/service.c, tracker D17).
+//! The pump's timing rules (src/service.c, tracker D17; review E3a, E4a, E4b).
 
 use crate::logic::pump::*;
 
-const IDLE: Activity = Activity { any_enabled: false, any_tx: false };
-const ON: Activity = Activity { any_enabled: true, any_tx: false };
-const TX: Activity = Activity { any_enabled: true, any_tx: true };
+const IDLE: Activity = Activity { any_enabled: false, tx_since: None };
+const ON: Activity = Activity { any_enabled: true, tx_since: None };
+
+/// Enabled, with a transmit pending since `t`.
+const fn tx(t: u64) -> Activity {
+    Activity { any_enabled: true, tx_since: Some(t) }
+}
 
 fn due(scan: bool, poll: bool, check: bool) -> Due {
-    Due { scan, poll, check }
+    Due { scan, poll, check, irq_only: false }
 }
+
+/// A poll only an IRQ asked for.
+const IRQ_POLL: Due = Due { scan: false, poll: true, check: false, irq_only: true };
 
 /// An event-mode pump right after its first run at t=0.
 fn started(act: Activity) -> Pump {
@@ -33,35 +40,64 @@ fn events_armed_safety_poll_every_second() {
     assert_eq!(p.next_wake(0, ON), IRQ_SAFETY_MS);
     assert!(!p.begin(500, ON, false).poll);
     assert!(!p.begin(999, ON, false).poll);
-    assert!(p.begin(1000, ON, false).poll);
-    assert!(!p.polled(false, false));
+    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
+    assert_eq!(p.polled(false, false, false), Verdict::Fine);
     assert_eq!(p.next_wake(1000, ON), 2000);
 }
 
 #[test]
-fn irq_polls_at_once_and_pushes_the_safety_poll() {
+fn idle_is_one_poll_per_second_even_after_an_irq() {
+    // The state check rides on the safety poll; an IRQ poll must not pull the
+    // two timers apart (2 reads/s).
     let mut p = started(ON);
-    assert_eq!(p.begin(300, ON, true), due(false, true, false));
-    assert!(!p.polled(true, false));
-    assert!(!p.begin(1000, ON, false).poll);
-    assert!(p.begin(1300, ON, false).poll);
+    assert_eq!(p.begin(300, ON, true), IRQ_POLL);
+    assert_eq!(p.next_wake(300, ON), STATE_CHECK_MS);
+    let mut polls = 0;
+    let mut t = 300;
+    while t < 5000 {
+        t = p.next_wake(t, ON);
+        let d = p.begin(t, ON, false);
+        assert!(d.poll && d.check, "at {t}: {d:?}");
+        polls += 1;
+    }
+    assert_eq!(polls, 5); // 1000, 2000, 3000, 4000, 5000
 }
 
 #[test]
-fn poll_every_20ms_while_a_transmit_is_pending() {
+fn irq_polls_at_once() {
     let mut p = started(ON);
-    assert_eq!(p.next_wake(10, TX), 10 + POLL_MS);
-    for t in [30, 50, 70] {
-        assert!(p.begin(t, TX, false).poll);
-        assert!(!p.polled(true, false)); // TX results are expected, not IRQ misses
-        assert_eq!(p.next_wake(t, TX), t + POLL_MS);
+    assert_eq!(p.begin(300, ON, true), IRQ_POLL);
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    // the check (and with it the safety poll) stays at 1000
+    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
+}
+
+#[test]
+fn transmit_wake_polls_nothing_before_poll_ms() {
+    // E3a: the transmit callback runs the pump at once; no AUX before the
+    // frame can have left the wire.
+    let mut p = started(ON);
+    assert_eq!(p.begin(500, tx(500), false), Due::default());
+    assert_eq!(p.next_wake(500, tx(500)), 500 + POLL_MS);
+    for t in [520, 540, 560] {
+        assert_eq!(p.begin(t, tx(500), false), due(false, true, false));
+        // TX results are expected, not IRQ misses
+        assert_eq!(p.polled(true, false, false), Verdict::Fine);
+        assert_eq!(p.next_wake(t, tx(500)), t + POLL_MS);
     }
     assert!(p.irq_mode());
-    // transmit done: back to the safety poll, counted from the last poll (the
-    // state check at 1000 comes first)
-    assert_eq!(p.next_wake(70, ON), STATE_CHECK_MS);
-    assert_eq!(p.begin(1000, ON, false), due(false, false, true));
-    assert_eq!(p.next_wake(1000, ON), 70 + IRQ_SAFETY_MS);
+    // transmit done: the state check (and safety poll) at 1000 comes next
+    assert_eq!(p.next_wake(560, ON), STATE_CHECK_MS);
+}
+
+#[test]
+fn irq_during_a_transmit_polls_at_once_and_restarts_the_tx_interval() {
+    let mut p = started(ON);
+    assert_eq!(p.begin(500, tx(500), false), Due::default());
+    assert_eq!(p.begin(510, tx(500), true), IRQ_POLL);
+    assert_eq!(p.next_wake(510, tx(500)), 510 + POLL_MS);
+    assert!(!p.begin(520, tx(500), false).poll);
+    assert!(p.begin(530, tx(500), false).poll);
 }
 
 #[test]
@@ -71,8 +107,10 @@ fn poll_every_20ms_without_events() {
     p.begin(0, ON, false);
     for t in (20..200).step_by(20) {
         assert_eq!(p.next_wake(t - 20, ON), t);
+        // a callback's run in between polls nothing
+        assert!(!p.begin(t - 10, ON, true).poll);
         assert!(p.begin(t, ON, false).poll);
-        assert!(!p.polled(true, false));
+        assert_eq!(p.polled(true, false, false), Verdict::Fine);
     }
 }
 
@@ -86,7 +124,7 @@ fn gpu_without_events_after_start_switches_to_polling() {
     assert_eq!(p.next_wake(0, ON), POLL_MS);
     assert!(p.begin(POLL_MS, ON, false).poll);
     // IRQs no longer matter, and polling stays on.
-    assert!(!p.polled(true, true));
+    assert_eq!(p.polled(true, false, true), Verdict::Fine);
     assert_eq!(p.next_wake(POLL_MS, ON), 2 * POLL_MS);
 }
 
@@ -106,13 +144,14 @@ fn three_unannounced_events_fall_back_to_polling() {
     let mut p = started(ON);
     for (i, t) in [1000, 2000, 3000].into_iter().enumerate() {
         assert!(p.begin(t, ON, false).poll);
-        assert_eq!(p.polled(true, false), i == 2, "miss {}", i + 1);
+        let want = if i == 2 { Verdict::Polling } else { Verdict::Fine };
+        assert_eq!(p.polled(true, false, false), want, "miss {}", i + 1);
     }
     assert!(!p.irq_mode());
     assert_eq!(p.next_wake(3000, ON), 3000 + POLL_MS);
     assert!(p.begin(3020, ON, false).poll);
     // no way back, and later misses don't report again
-    assert!(!p.polled(true, false));
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
     assert!(!p.irq_mode());
 }
 
@@ -121,7 +160,7 @@ fn a_late_irq_is_not_a_miss() {
     let mut p = started(ON);
     for t in [1000, 2000, 3000, 4000] {
         assert!(p.begin(t, ON, false).poll);
-        assert!(!p.polled(true, true));
+        assert_eq!(p.polled(true, false, true), Verdict::Fine);
     }
     assert!(p.irq_mode());
 }
@@ -131,7 +170,7 @@ fn safety_polls_without_events_are_not_misses() {
     let mut p = started(ON);
     for t in [1000, 2000, 3000, 4000] {
         assert!(p.begin(t, ON, false).poll);
-        assert!(!p.polled(false, false));
+        assert_eq!(p.polled(false, false, false), Verdict::Fine);
     }
     assert!(p.irq_mode());
 }
@@ -141,17 +180,17 @@ fn announced_event_resets_the_miss_counter() {
     let mut p = started(ON);
     for t in [1000, 2000] {
         p.begin(t, ON, false);
-        p.polled(true, false);
+        p.polled(true, false, false);
     }
     p.begin(2100, ON, true);
-    assert!(!p.polled(true, false));
-    for t in [3100, 4100] {
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    for t in [3000, 4000] {
         p.begin(t, ON, false);
-        assert!(!p.polled(true, false));
+        assert_eq!(p.polled(true, false, false), Verdict::Fine);
     }
     assert!(p.irq_mode());
-    p.begin(5100, ON, false);
-    assert!(p.polled(true, false));
+    p.begin(5000, ON, false);
+    assert_eq!(p.polled(true, false, false), Verdict::Polling);
 }
 
 #[test]
@@ -160,21 +199,23 @@ fn irq_without_event_keeps_the_miss_count() {
     let mut p = started(ON);
     for t in [1000, 2000] {
         p.begin(t, ON, false);
-        p.polled(true, false);
+        p.polled(true, false, false);
     }
     p.begin(2100, ON, true);
-    assert!(!p.polled(false, false));
-    p.begin(3100, ON, false);
-    assert!(p.polled(true, false));
+    assert_eq!(p.polled(false, false, false), Verdict::Fine);
+    p.begin(3000, ON, false);
+    assert_eq!(p.polled(true, false, false), Verdict::Polling);
 }
 
 #[test]
-fn state_check_every_second() {
+fn state_check_every_second_and_always_with_a_poll() {
     let mut p = started(ON);
     assert!(!p.begin(999, ON, false).check);
-    assert!(p.begin(1000, ON, false).check);
+    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
     assert!(!p.begin(1500, ON, false).check);
-    assert!(p.begin(2000, ON, false).check);
+    assert_eq!(p.begin(2000, ON, false), due(false, true, true));
+    // an IRQ poll is no state check
+    assert!(!p.begin(2100, ON, true).check);
     // deadline counts even in polling mode
     let mut p = Pump::new(false);
     p.begin(0, ON, false);
@@ -224,12 +265,11 @@ fn scan_by_brings_the_rescan_forward_only() {
 #[test]
 fn next_wake_takes_the_earliest_deadline() {
     let mut p = started(ON);
-    // safety poll and state check both at 1000
     assert_eq!(p.next_wake(0, ON), 1000);
-    p.begin(400, ON, true); // poll moves to 1400, check stays at 1000
+    p.begin(400, ON, true);
     assert_eq!(p.next_wake(400, ON), 1000);
-    p.begin(1000, ON, false); // check moves to 2000
-    assert_eq!(p.next_wake(1000, ON), 1400);
+    // a pending transmit comes first
+    assert_eq!(p.next_wake(400, tx(395)), 420);
     // a past deadline means now
     assert_eq!(p.next_wake(1500, ON), 1500);
     // rescan before anything else
@@ -240,12 +280,145 @@ fn next_wake_takes_the_earliest_deadline() {
 #[test]
 fn transmit_timeout_after_two_seconds() {
     let mut c = AdapterClock::default();
-    assert!(!c.tx_pending() && !c.tx_expired(10_000));
+    assert!(c.tx_since().is_none() && !c.tx_expired(10_000));
     c.tx_begin(100);
-    assert!(c.tx_pending());
+    assert_eq!(c.tx_since(), Some(100));
     assert!(!c.tx_expired(100 + TX_TIMEOUT_MS));
     assert!(c.tx_expired(101 + TX_TIMEOUT_MS));
     assert!(c.tx_end());
     assert!(!c.tx_end());
     assert!(!c.tx_expired(10_000));
+}
+
+// IRQ filter (review E4a). Two adapters, A and B, on one pump.
+
+#[test]
+fn irq_polls_only_the_named_adapter() {
+    let mut p = started(ON);
+    let (mut a, mut b) = (AdapterIrq::default(), AdapterIrq::default());
+    let d = p.begin(300, ON, true);
+    assert!(p.polls(d, true, &mut a));
+    assert!(!p.polls(d, false, &mut b));
+    // an id that names no adapter: no AUX at all
+    let d = p.begin(400, ON, true);
+    assert!(!p.polls(d, false, &mut a) && !p.polls(d, false, &mut b));
+    // timed polls cover everyone
+    let d = p.begin(1000, ON, false);
+    assert!(p.polls(d, false, &mut a) && p.polls(d, false, &mut b));
+}
+
+#[test]
+fn misrouted_event_turns_the_filter_off_not_irq_mode() {
+    let mut p = started(ON);
+    let (mut a, mut b) = (AdapterIrq::default(), AdapterIrq::default());
+    // B's event raised an IRQ that named A
+    let d = p.begin(200, ON, true);
+    assert!(p.polls(d, true, &mut a));
+    assert!(!p.adapter_polled(true, false, &mut a));
+    assert!(!p.polls(d, false, &mut b));
+    assert_eq!(p.polled(false, false, false), Verdict::Fine);
+    // A gets a real IRQ meanwhile: B stays marked
+    let d = p.begin(500, ON, true);
+    assert!(p.polls(d, true, &mut a));
+    assert!(!p.adapter_polled(true, true, &mut a));
+    assert!(!p.polls(d, false, &mut b));
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    // the safety poll finds B's event
+    let d = p.begin(1000, ON, false);
+    assert!(p.polls(d, false, &mut a));
+    assert!(!p.adapter_polled(false, false, &mut a));
+    assert!(p.polls(d, false, &mut b));
+    assert!(p.adapter_polled(false, true, &mut b));
+    assert_eq!(p.polled(true, true, false), Verdict::FilterOff);
+    assert!(p.irq_mode() && !p.irq_filter());
+    // every IRQ polls every adapter now
+    let d = p.begin(1200, ON, true);
+    assert!(p.polls(d, false, &mut b));
+    assert!(!p.adapter_polled(false, true, &mut b));
+    // and the filter-off poll was no miss: two more unannounced events stay in IRQ mode
+    for t in [2000, 3000] {
+        p.begin(t, ON, false);
+        assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    }
+    assert!(p.irq_mode());
+}
+
+#[test]
+fn a_late_irq_keeps_the_filter() {
+    let mut p = started(ON);
+    let mut b = AdapterIrq::default();
+    let d = p.begin(200, ON, true);
+    assert!(!p.polls(d, false, &mut b));
+    let d = p.begin(1000, ON, false);
+    assert!(p.polls(d, false, &mut b));
+    assert!(p.adapter_polled(false, true, &mut b));
+    assert_eq!(p.polled(true, true, true), Verdict::Fine);
+    assert!(p.irq_filter());
+}
+
+#[test]
+fn announced_or_tx_events_are_not_misrouted() {
+    let mut p = started(ON);
+    let mut b = AdapterIrq::default();
+    let d = p.begin(200, ON, true);
+    assert!(!p.polls(d, false, &mut b));
+    // B's own IRQ follows
+    let d = p.begin(300, ON, true);
+    assert!(p.polls(d, true, &mut b));
+    assert!(!p.adapter_polled(true, true, &mut b));
+    // a transmit poll on a marked adapter: results are expected
+    let d = p.begin(400, ON, true);
+    assert!(!p.polls(d, false, &mut b));
+    let d = p.begin(500, tx(450), false);
+    assert!(p.polls(d, false, &mut b));
+    assert!(!p.adapter_polled(false, true, &mut b));
+    // a safety poll without events clears the mark
+    let d = p.begin(600, ON, true);
+    assert!(!p.polls(d, false, &mut b));
+    let d = p.begin(1000, ON, false);
+    assert!(p.polls(d, false, &mut b));
+    assert!(!p.adapter_polled(false, false, &mut b));
+    let d = p.begin(2000, ON, false);
+    assert!(p.polls(d, false, &mut b));
+    assert!(!p.adapter_polled(false, true, &mut b));
+}
+
+#[test]
+fn irq_log_names_displays_per_gpu() {
+    let log = IrqLog::new();
+    assert!(!log.pending());
+    // E4b: the run waits for the duplicate ~1 ms later (F16), but no longer than 2 ms
+    let at = log.record(1, 0x200, 1000);
+    assert!((1001..=1002).contains(&at), "{at}");
+    log.record(1, 0x400, 1001);
+    assert!(log.pending());
+    let irqs = log.take();
+    assert!(!log.pending());
+    assert!(irqs.names(1, 0x200) && irqs.names(1, 0x400));
+    assert!(!irqs.names(1, 0x100) && !irqs.names(0, 0x200));
+    // display id 0, or a GPU index beyond the table: every display
+    log.record(0, 0, 0);
+    let irqs = log.take();
+    assert!(irqs.names(0, 0x100) && irqs.names(5, 0x800));
+    log.record(1000, 0x100, 0);
+    assert!(log.take().names(3, 0x1));
+    assert!(!log.take().names(3, 0x1));
+}
+
+#[test]
+fn next_run_keeps_the_earliest_request() {
+    let n = NextRun::new();
+    assert!(n.pull(100));
+    // later requests leave the scheduled run alone
+    assert!(!n.pull(102));
+    assert!(!n.pull(100));
+    // an earlier one reschedules
+    assert!(n.pull(60));
+    // the caller that armed 100 sees that 60 came meanwhile, the one that armed 60 doesn't
+    assert_eq!(n.rearmed(100), Some(60));
+    assert_eq!(n.rearmed(60), None);
+    // once the work runs, any request schedules again
+    n.running();
+    assert_eq!(n.rearmed(60), None);
+    assert!(n.pull(500));
 }

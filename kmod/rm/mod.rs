@@ -22,7 +22,8 @@
 //!   only grows; indices into it are the `gpu` arguments of [`EventSink`].
 //! - [`allowed_branches`]: the driver-branch allowlist, also in the module's `nvidia_branches`
 //!   modinfo field for the installer.
-//! - [`Gpu::gpu_id`], [`Gpu::pci`], [`Gpu::connected_dp_displays`], [`Gpu::edid`],
+//! - [`Gpu::gpu_id`], [`Gpu::pci`], [`Gpu::connected_dp_displays`] (a display-id mask, with the
+//!   caller's `logic::scan::GpuDisplays` cache), [`Gpu::edid`] (into a reusable [`EdidBuf`]),
 //!   [`Gpu::aux`] (a [`GpuAux`], the `logic::aux::AuxBackend`), [`Gpu::events_armed`].
 //! - Dropping the [`Rm`] frees the RM client (and every object under it), closes the GPUs,
 //!   frees the stacks and finally drops the nvidia.ko reference (`nvdpcec_shim_rm_put()`).
@@ -73,6 +74,7 @@ use kernel::time::{delay::fsleep, Delta};
 use crate::logic::attach::{GpuWatch, Note, MAX_GPUS};
 use crate::logic::aux::{AuxBackend, AuxReply};
 use crate::logic::backend;
+use crate::logic::scan::GpuDisplays;
 use abi::{RmParams, NV_OK};
 use api::{Api, ModuleRef, Stack};
 
@@ -565,10 +567,8 @@ impl Gpu {
             .control(&mut self.stack.lock(), self.h_client, h_object, cmd, params)
     }
 
-    /// Display ids of the connected DisplayPort displays, as `src/discover.c` finds them:
-    /// supported displays, their cached connect state (no DDC, no load detection), then the
-    /// output resource of each, keeping SOR with protocol DP A/B.
-    pub(crate) fn connected_dp_displays(&self) -> Result<KVec<u32>> {
+    /// `GET_SUPPORTED`'s display mask.
+    fn supported_displays(&self) -> Result<u32> {
         let mut sup = abi::Nv0073CtrlSystemGetSupportedParams::zeroed();
         sup.sub_device_instance = self.sub_device_instance;
         let st = self.control(
@@ -584,12 +584,17 @@ impl Gpu {
             );
             return Err(EIO);
         }
+        Ok(sup.display_mask)
+    }
+
+    /// The cached connect state (no DDC, no load detection) of the displays in `supported`.
+    fn connect_state(&self, supported: u32) -> Result<u32> {
         let mut cs = abi::Nv0073CtrlSystemGetConnectStateParams::zeroed();
         cs.sub_device_instance = self.sub_device_instance;
         cs.flags = abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_METHOD_CACHED
             | abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_DDC_DISABLE
             | abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_LOAD_DISABLE;
-        cs.display_mask = sup.display_mask;
+        cs.display_mask = supported;
         let st = self.control(
             self.h_disp,
             abi::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
@@ -603,11 +608,41 @@ impl Gpu {
             );
             return Err(EIO);
         }
+        Ok(cs.display_mask)
+    }
 
-        let mut out = KVec::new();
+    /// Display ids (a mask) of the connected DisplayPort displays, as `src/discover.c` finds
+    /// them: supported displays, their cached connect state, then the output resource of each,
+    /// keeping SOR with protocol DP A/B. `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
+    /// and the `OR_GET_INFO`s come from `cache` while it holds them for this connect mask
+    /// (`logic::scan`).
+    pub(crate) fn connected_dp_displays(&self, cache: &mut GpuDisplays) -> Result<u32> {
+        let supported = match cache.supported() {
+            Some(s) => s,
+            None => {
+                let s = self.supported_displays()?;
+                cache.set_supported(s);
+                s
+            }
+        };
+        let mut connected = self.connect_state(supported)?;
+        if let Some(dp) = cache.dp_displays(connected) {
+            return Ok(dp);
+        }
+        // Unknown, or the connect mask changed (which forgot `supported` too).
+        if cache.supported().is_none() {
+            let s = self.supported_displays()?;
+            cache.set_supported(s);
+            if s != supported {
+                connected = self.connect_state(s)?;
+            }
+        }
+
+        let mut out = 0;
+        let mut complete = true;
         for bit in 0..u32::BITS {
             let display_id = 1u32 << bit;
-            if cs.display_mask & display_id == 0 {
+            if connected & display_id == 0 {
                 continue;
             }
             let mut or = abi::Nv0073CtrlSpecificOrGetInfoParams::zeroed();
@@ -624,41 +659,37 @@ impl Gpu {
                     display_id,
                     st
                 );
+                complete = false;
                 continue;
             }
             if or.type_ == abi::NV0073_CTRL_SPECIFIC_OR_TYPE_SOR
                 && (or.protocol == abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A
                     || or.protocol == abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_B)
             {
-                out.push(display_id, GFP_KERNEL)?;
+                out |= display_id;
             }
+        }
+        if complete {
+            cache.set_list(connected, out);
         }
         Ok(out)
     }
 
-    /// The EDID RM has cached for `display_id` (`COPY_CACHE_YES`: no DDC traffic, tracker F10);
-    /// empty if RM has none.
-    pub(crate) fn edid(&self, display_id: u32) -> Result<KVec<u8>> {
-        let mut p = KBox::init(
-            abi::Nv0073CtrlSpecificGetEdidV2Params::init_zeroed(),
-            GFP_KERNEL,
-        )?;
+    /// The EDID RM has cached for `display_id` (`COPY_CACHE_YES`: no DDC traffic, tracker F10),
+    /// in `buf`; empty if RM has none.
+    pub(crate) fn edid<'a>(&self, display_id: u32, buf: &'a mut EdidBuf) -> &'a [u8] {
+        let p = &mut *buf.0;
         p.sub_device_instance = self.sub_device_instance;
         p.display_id = display_id;
         p.buffer_size = abi::NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES as u32;
         p.flags = abi::NV0073_CTRL_SPECIFIC_GET_EDID_FLAGS_COPY_CACHE_YES;
-        let st = self.control(
-            self.h_disp,
-            abi::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2,
-            &mut *p,
-        );
-
-        let mut out = KVec::new();
+        let st = self.control(self.h_disp, abi::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, p);
         let len = p.buffer_size as usize;
         if st == NV_OK && len <= p.edid_buffer.len() {
-            out.extend_from_slice(&p.edid_buffer[..len], GFP_KERNEL)?;
+            &p.edid_buffer[..len]
+        } else {
+            &[]
         }
-        Ok(out)
     }
 
     /// The AUX channel of `display_id`: one `NV0073_CTRL_CMD_DP_AUXCH_CTRL` per transaction.
@@ -887,6 +918,19 @@ impl Gpu {
                 .free(stack, self.h_client, self.h_client, self.h_device);
         }
         self.api.close_gpu(stack, self.gpu_id);
+    }
+}
+
+/// Reusable `GET_EDID_V2` parameters (about 2 KiB) for [`Gpu::edid`], so that scans don't
+/// allocate.
+pub(crate) struct EdidBuf(KBox<abi::Nv0073CtrlSpecificGetEdidV2Params>);
+
+impl EdidBuf {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self(KBox::init(
+            abi::Nv0073CtrlSpecificGetEdidV2Params::init_zeroed(),
+            GFP_KERNEL,
+        )?))
     }
 }
 

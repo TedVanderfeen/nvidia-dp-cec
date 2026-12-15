@@ -15,6 +15,25 @@
 //!   CH7218 times out on writes that clear it.
 //! - F13: the CH7218 resets the mask to broadcast-only when tunneling is
 //!   enabled, so [`apply_control`] rewrites the mask after every control write.
+//!
+//! # The pump's adapter read ([`service`], review E1c)
+//!
+//! One 15-byte read of `0x3001..=0x300F` (one AUX transaction, F62) gives
+//! CONTROL, RX_MESSAGE_INFO, TX_MESSAGE_INFO, IRQ_FLAGS and the
+//! logical-address mask. IRQ_FLAGS is handled as [`poll`] does; the block's
+//! RX_MESSAGE_INFO was sampled before the flags, so it is never used: with
+//! `RX_MESSAGE_INFO_VALID` set, `0x3002` is read again after the block, then
+//! the buffer (`drm_dp_cec.c` order: flags, info, buffer). CONTROL and the mask
+//! from the same read replace [`ensure_state`]'s two reads, on the same
+//! cadence and stale-readback guard; polls between state checks read
+//! `IRQ_FLAGS` alone (one byte is the cheaper transaction, F5). A mismatch
+//! seen in the block is confirmed with single-register reads before anything
+//! is rewritten. An adapter falls back to [`poll`] plus [`ensure_state`] for
+//! good ([`BlockReads`], [`BlockOff`]) when it refuses the block read while
+//! `IRQ_FLAGS` alone can be read in the same check, [`BLOCK_FAILS_MAX`] checks
+//! in a row (a link that is down fails both, which never counts), or when the
+//! block disagrees with single-register reads. Same rules as the helper's
+//! `cect_check()`.
 
 use super::aux::{self, AuxBackend, AuxError};
 use super::dpcd::*;
@@ -151,10 +170,15 @@ pub(crate) fn transmit<B: AuxBackend + ?Sized>(b: &mut B, msg: &[u8], attempts: 
 /// if one is ready. If reading the message fails the flags stay set, so the
 /// next poll retries it.
 pub(crate) fn poll<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Event, AuxError> {
-    let mut ev = Event::NONE;
     let mut flags = [0u8];
     aux::read(b, DP_CEC_TUNNELING_IRQ_FLAGS, &mut flags)?;
-    let flags = flags[0];
+    handle_flags(b, flags[0])
+}
+
+/// The part of [`poll`] after `DP_CEC_TUNNELING_IRQ_FLAGS` was read as `flags`:
+/// RX_MESSAGE_INFO, then the RX buffer, then the write-acknowledge.
+fn handle_flags<B: AuxBackend + ?Sized>(b: &mut B, flags: u8) -> Result<Event, AuxError> {
+    let mut ev = Event::NONE;
     if flags == 0 {
         return Ok(ev);
     }
@@ -209,6 +233,130 @@ pub(crate) fn ensure_state<B: AuxBackend + ?Sized>(b: &mut B, c: &Control) -> Re
     Ok(rearmed)
 }
 
+/// First register of the pump's block read.
+const BLOCK_FIRST: u32 = DP_CEC_TUNNELING_CONTROL;
+/// `0x3001..=0x300F`: one AUX transaction (rule 2).
+const BLOCK_LEN: usize = (DP_CEC_LOGICAL_ADDRESS_MASK + 2 - BLOCK_FIRST) as usize;
+const _: () = assert!(BLOCK_LEN <= aux::MAX_CHUNK);
+
+/// State checks in a row in which the block read failed while a
+/// single-register read worked, before an adapter is switched to
+/// single-register reads. More than one, so that a link coming back between
+/// the two reads (HPD bounce, F45/F61) cannot trip it. As the helper's
+/// `CECT_BLOCK_STRIKES`.
+pub(crate) const BLOCK_FAILS_MAX: u8 = 2;
+
+/// Whether one adapter gets the block read, and its safety net (module
+/// documentation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockReads {
+    off: bool,
+    fails: u8,
+}
+
+/// Why [`service`] switched an adapter to single-register reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockOff {
+    /// The block read failed [`BLOCK_FAILS_MAX`] checks in a row while
+    /// `IRQ_FLAGS` alone could be read.
+    Refused,
+    /// Single-register reads of control or the mask disagreed with the block:
+    /// the adapter returns wrong data (such as zeros) for some of its bytes.
+    Inconsistent,
+}
+
+/// What one [`service`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Serviced {
+    pub(crate) ev: Event,
+    /// Control or mask had to be rewritten.
+    pub(crate) rearmed: bool,
+    /// This call switched the adapter to single-register reads (log it).
+    pub(crate) block_off: Option<BlockOff>,
+}
+
+/// The pump's read of one adapter whose tunneling is enabled: events as
+/// [`poll`], and with `check` its state compared with `c` and re-armed as
+/// [`ensure_state`] does (F11, F13), from one block read (module
+/// documentation). `check` is the pump's [`super::pump::STATE_CHECK_MS`]
+/// cadence and the stale-readback guard
+/// ([`super::pump::AdapterClock::check_due`]) together.
+pub(crate) fn service<B: AuxBackend + ?Sized>(
+    b: &mut B,
+    block: &mut BlockReads,
+    c: &Control,
+    check: bool,
+) -> Result<Serviced, AuxError> {
+    let mut out = Serviced { ev: Event::NONE, rearmed: false, block_off: None };
+    if !check {
+        out.ev = poll(b)?;
+        return Ok(out);
+    }
+    if block.off {
+        out.ev = poll(b)?;
+        out.rearmed = ensure_state(b, c)?;
+        return Ok(out);
+    }
+    let mut r = [0u8; BLOCK_LEN];
+    match aux::read(b, BLOCK_FIRST, &mut r) {
+        Ok(()) => {}
+        // NACK or an RM error: the adapter may refuse the block, or the link
+        // is down, and then the single-register reads fail too.
+        Err(AuxError::Io) => {
+            out.ev = poll(b)?;
+            out.rearmed = ensure_state(b, c)?;
+            block.fails += 1;
+            if block.fails >= BLOCK_FAILS_MAX {
+                block.off = true;
+                out.block_off = Some(BlockOff::Refused);
+            }
+            return Ok(out);
+        }
+        Err(e) => return Err(e),
+    }
+    block.fails = 0;
+    let at = |reg: u32| r[(reg - BLOCK_FIRST) as usize];
+    out.ev = handle_flags(b, at(DP_CEC_TUNNELING_IRQ_FLAGS))?;
+    let ctl = at(DP_CEC_TUNNELING_CONTROL);
+    let mask = u16::from_le_bytes([at(DP_CEC_LOGICAL_ADDRESS_MASK), at(DP_CEC_LOGICAL_ADDRESS_MASK + 1)]);
+    if !lost(c, ctl, mask) {
+        return Ok(out);
+    }
+    // Confirm before rewriting anything: an adapter could return zeros for
+    // registers it does not serve in a block read, and would then be re-armed
+    // at every check.
+    let mut ctl1 = [0u8];
+    aux::read(b, DP_CEC_TUNNELING_CONTROL, &mut ctl1)?;
+    let mut m = [0u8; 2];
+    aux::read(b, DP_CEC_LOGICAL_ADDRESS_MASK, &mut m)?;
+    let (ctl1, mask1) = (ctl1[0], u16::from_le_bytes(m));
+    if (ctl ^ ctl1) & (DP_CEC_TUNNELING_ENABLE | DP_CEC_SNOOPING_ENABLE) != 0 || c.enabled && mask != mask1 {
+        block.off = true;
+        out.block_off = Some(BlockOff::Inconsistent);
+    }
+    if lost(c, ctl1, mask1) {
+        rearm(b, c, ctl1)?;
+        out.rearmed = true;
+    }
+    Ok(out)
+}
+
+/// Control (reserved bits ignored) or, while enabled, the mask differ from `c`.
+fn lost(c: &Control, ctl: u8, mask: u16) -> bool {
+    ctl & (DP_CEC_TUNNELING_ENABLE | DP_CEC_SNOOPING_ENABLE) != control_value(c.enabled, c.snoop)
+        || c.enabled && mask != with_broadcast(c.mask)
+}
+
+/// Re-arm after [`lost`], as [`ensure_state`]: control (and then the mask,
+/// which enabling resets, F13) if control differs, else the mask alone.
+fn rearm<B: AuxBackend + ?Sized>(b: &mut B, c: &Control, ctl: u8) -> Result<(), AuxError> {
+    if ctl & (DP_CEC_TUNNELING_ENABLE | DP_CEC_SNOOPING_ENABLE) != control_value(c.enabled, c.snoop) {
+        apply_control(b, c)
+    } else {
+        set_log_addr_mask(b, c.mask)
+    }
+}
+
 /// What [`probe`] reads from one display's DPCD (`src/discover.c` `probe_dpcd()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Probe {
@@ -242,9 +390,11 @@ impl Probe {
     }
 }
 
-/// Read-only DPCD probe of one display: receiver caps, branch and downstream
-/// port 0, device identification, CEC tunneling capability. Fails if the caps
-/// or the CEC capability can't be read; the port and ident reads are best effort.
+/// Read-only DPCD probe of one display: CEC tunneling capability first, and
+/// only for a display that has it, receiver caps, branch and downstream port 0
+/// and device identification (review E2b: one read per non-CEC display). Fails
+/// if the CEC capability or the caps can't be read; the port and ident reads
+/// are best effort.
 pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Probe, AuxError> {
     let mut p = Probe {
         caps: [0; DP_RECEIVER_CAP_SIZE],
@@ -253,6 +403,12 @@ pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Probe, AuxError
         ident: [0; DP_DEVICE_ID_LEN],
         cec_cap: 0,
     };
+    let mut cap = [0u8];
+    aux::read(b, DP_CEC_TUNNELING_CAPABILITY, &mut cap)?;
+    p.cec_cap = cap[0];
+    if !p.cec_capable() {
+        return Ok(p);
+    }
     aux::read(b, DP_DPCD_REV, &mut p.caps)?;
     p.is_branch = p.caps[DP_DOWNSTREAMPORT_PRESENT as usize] & DP_DWN_STRM_PORT_PRESENT != 0;
     if p.is_branch {
@@ -265,8 +421,5 @@ pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B) -> Result<Probe, AuxError
     if aux::read(b, ident_addr, &mut p.ident).is_err() {
         p.ident = [0; DP_DEVICE_ID_LEN];
     }
-    let mut cap = [0u8];
-    aux::read(b, DP_CEC_TUNNELING_CAPABILITY, &mut cap)?;
-    p.cec_cap = cap[0];
     Ok(p)
 }

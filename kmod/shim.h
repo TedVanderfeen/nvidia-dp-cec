@@ -165,6 +165,18 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 				    u32 *connector_id, char *name, size_t name_len);
 
 /* -------------------------------------------------------------------------
+ * Debug messages
+ */
+
+/*
+ * pr_debug() of one RM DP IRQ callback (GPU index, display id), which the Rust
+ * pr_debug! can't do: it has no dynamic debug. Enable with
+ *   echo 'module nvidia_dp_cec +p' > /sys/kernel/debug/dynamic_debug/control
+ * Callable from the RM event callback (no locks, no sleeping).
+ */
+void nvdpcec_shim_debug_dp_irq(u32 gpu, u32 display_id);
+
+/* -------------------------------------------------------------------------
  * Control device /dev/nvidia-dp-cec (helper backend, include/uapi v1)
  *
  * The shim owns the miscdevice, the wait queue, copy_{to,from}_user and

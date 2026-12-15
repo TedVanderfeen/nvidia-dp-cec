@@ -253,28 +253,180 @@ fn probe_sink_reads_sink_oui() {
 }
 
 #[test]
-fn probe_without_tunneling() {
+fn probe_without_tunneling_reads_only_the_capability() {
+    // review E2b: one read per non-CEC display
     let mut f = ch7218_like();
     f.set(DP_CEC_TUNNELING_CAPABILITY, 0);
     let p = probe(&mut f).unwrap();
     assert!(!p.cec_capable());
     assert_eq!(p.uapi_caps(), 0);
+    assert_eq!(f.reads, [(DP_CEC_TUNNELING_CAPABILITY, 1)]);
 }
 
 #[test]
 fn probe_errors() {
-    // caps unreadable: fail
+    // CEC capability unreadable: fail
     let mut f = ch7218_like();
     f.script(&[NACK]);
     assert_eq!(probe(&mut f), Err(AuxError::Io));
+    // caps unreadable: fail
+    let mut f = ch7218_like();
+    f.script(&[ACK_ALL, NACK]);
+    assert_eq!(probe(&mut f), Err(AuxError::Io));
     // port and ident are best effort
     let mut f = ch7218_like();
-    f.script(&[ACK_ALL, NACK, NACK]);
+    f.script(&[ACK_ALL, ACK_ALL, NACK, NACK]);
     let p = probe(&mut f).unwrap();
     assert_eq!((p.ds_port0, p.ident), (0, [0; DP_DEVICE_ID_LEN]));
     assert!(p.cec_capable());
-    // CEC capability unreadable: fail
-    let mut f = ch7218_like();
-    f.script(&[ACK_ALL, ACK_ALL, ACK_ALL, NACK]);
-    assert_eq!(probe(&mut f), Err(AuxError::Io));
+}
+
+// The pump's read (`service`, review E1c).
+
+const MASK: u32 = DP_CEC_LOGICAL_ADDRESS_MASK;
+
+/// An adapter armed as `on()` asks: tunneling on, LA 4.
+fn armed() -> Fake {
+    let mut f = Fake::zeroed();
+    f.set(CTL, 0x01);
+    f.set(MASK, 0x10);
+    f.set(MASK + 1, 0x80);
+    f
+}
+
+fn on() -> Control {
+    control(true, false, 1 << 4)
+}
+
+#[test]
+fn service_check_is_one_block_read_when_nothing_is_pending() {
+    let mut f = armed();
+    let mut blk = BlockReads::default();
+    let s = service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!((s.ev.any(), s.rearmed, s.block_off), (false, false, None));
+    assert_eq!(f.reads, [(CTL, 15)]);
+    assert!(f.writes.is_empty());
+}
+
+#[test]
+fn service_between_checks_reads_irq_flags_alone() {
+    let mut f = armed();
+    f.set(CTL, 0); // lost state is not looked at without a check
+    let s = service(&mut f, &mut BlockReads::default(), &on(), false).unwrap();
+    assert!(!s.rearmed);
+    assert_eq!(f.reads, [(FLAGS, 1)]);
+    assert!(f.writes.is_empty());
+}
+
+#[test]
+fn service_rx_rereads_info_after_the_block_then_the_buffer() {
+    let mut f = armed();
+    f.set(FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
+    f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
+    f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
+    f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x90);
+    let s = service(&mut f, &mut BlockReads::default(), &on(), true).unwrap();
+    assert_eq!(s.ev.rx(), Some(&[0x04, 0x90][..]));
+    assert_eq!(f.reads, [(CTL, 15), (DP_CEC_RX_MESSAGE_INFO, 1), (DP_CEC_RX_MESSAGE_BUFFER, 2)]);
+    assert_eq!(f.writes, [(FLAGS, vec![DP_CEC_RX_MESSAGE_INFO_VALID])]);
+}
+
+#[test]
+fn service_tx_results_from_the_block() {
+    let cases = [
+        (DP_CEC_TX_MESSAGE_SENT, TxResult::Ok),
+        (DP_CEC_TX_ADDRESS_NACK_ERROR, TxResult::Nack),
+        (DP_CEC_TX_LINE_ERROR, TxResult::Error),
+    ];
+    for (flags, want) in cases {
+        let mut f = armed();
+        f.set(FLAGS, flags);
+        let s = service(&mut f, &mut BlockReads::default(), &on(), true).unwrap();
+        assert_eq!(s.ev.tx, want, "flags 0x{flags:02x}");
+        assert_eq!(f.writes, [(FLAGS, vec![flags])]);
+        assert_eq!(f.at(FLAGS), 0);
+    }
+}
+
+#[test]
+fn service_rearms_lost_state_control_then_mask() {
+    // control lost (adapter reset): confirmed by single reads, then control
+    // and mask rewritten in F13 order
+    let mut f = armed();
+    f.set(CTL, 0);
+    f.set(MASK, 0);
+    let s = service(&mut f, &mut BlockReads::default(), &on(), true).unwrap();
+    assert!(s.rearmed && s.block_off.is_none());
+    assert_eq!(f.reads, [(CTL, 15), (CTL, 1), (MASK, 2)]);
+    assert_eq!(f.writes, [(CTL, vec![0x01]), (MASK, vec![0x10, 0x80])]);
+    // mask without the broadcast bit (F11): the mask alone
+    let mut f = armed();
+    f.set(MASK + 1, 0x00);
+    let s = service(&mut f, &mut BlockReads::default(), &on(), true).unwrap();
+    assert!(s.rearmed);
+    assert_eq!(f.writes, [(MASK, vec![0x10, 0x80])]);
+    // reserved control bits are no mismatch
+    let mut f = armed();
+    f.set(CTL, 0x81);
+    let s = service(&mut f, &mut BlockReads::default(), &on(), true).unwrap();
+    assert!(!s.rearmed && f.writes.is_empty());
+}
+
+#[test]
+fn service_block_zeros_switch_to_single_reads_without_rewriting() {
+    // The adapter serves the mask only to short reads: the block shows it lost.
+    let mut f = armed();
+    f.zeros_in_long_reads = MASK..MASK + 2;
+    let mut blk = BlockReads::default();
+    let s = service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!((s.rearmed, s.block_off), (false, Some(BlockOff::Inconsistent)));
+    assert!(f.writes.is_empty());
+    // from now on: IRQ_FLAGS, then control and mask
+    f.reads.clear();
+    let s = service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!((s.rearmed, s.block_off), (false, None));
+    assert_eq!(f.reads, [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
+    assert!(f.writes.is_empty());
+}
+
+#[test]
+fn service_block_nack_falls_back_after_two_checks() {
+    let mut f = armed();
+    let mut blk = BlockReads::default();
+    f.set(FLAGS, DP_CEC_TX_MESSAGE_SENT);
+    f.script(&[NACK]);
+    // the check still happens, with single reads
+    let s = service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!((s.ev.tx, s.block_off), (TxResult::Ok, None));
+    assert_eq!(f.reads, [(CTL, 15), (FLAGS, 1), (CTL, 1), (MASK, 2)]);
+    // a block read that works resets the count
+    f.script(&[ACK_ALL]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, None);
+    f.script(&[NACK]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, None);
+    f.script(&[NACK]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, Some(BlockOff::Refused));
+    f.reads.clear();
+    service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!(f.reads, [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
+}
+
+#[test]
+fn service_link_down_never_disables_block_reads() {
+    // HPD bounce (F45/F61): single reads fail too
+    let mut f = armed();
+    let mut blk = BlockReads::default();
+    for _ in 0..3 {
+        f.script(&[NACK, NACK]);
+        assert_eq!(service(&mut f, &mut blk, &on(), true), Err(AuxError::Io));
+    }
+    // DEFER/timeouts exhausted: transient, not counted either
+    f.script(&[DEFER; 17]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true), Err(AuxError::TimedOut));
+    // one real refusal is not enough
+    f.script(&[NACK]);
+    assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, None);
+    f.reads.clear();
+    service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!(f.reads, [(CTL, 15)]);
 }

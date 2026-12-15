@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn nvdpcec_shim_ctl_register() -> c_int;
     fn nvdpcec_shim_ctl_unregister();
     fn nvdpcec_shim_ctl_wake();
+    fn nvdpcec_shim_debug_dp_irq(gpu: u32, display_id: u32);
 }
 
 /// The `backend` module parameter's value.
@@ -226,4 +227,10 @@ impl Drop for CtlDevice {
 pub(crate) fn ctl_wake() {
     // SAFETY: no arguments; the wait queue is static.
     unsafe { nvdpcec_shim_ctl_wake() };
+}
+
+/// Dynamic-debug message for one DP IRQ callback (`shim.h`); safe in RM's event callback.
+pub(crate) fn debug_dp_irq(gpu: usize, display_id: u32) {
+    // SAFETY: plain integers; the function takes no locks.
+    unsafe { nvdpcec_shim_debug_dp_irq(u32::try_from(gpu).unwrap_or(u32::MAX), display_id) };
 }

@@ -64,19 +64,6 @@ impl Queue {
         };
     }
 
-    /// `queue_delayed_work()`: run `w` after `delay_ms` unless it is already scheduled.
-    pub(crate) fn schedule<T>(&self, w: &DelayedWork<T>, delay_ms: u64) {
-        // SAFETY: as in `modify`.
-        unsafe {
-            bindings::queue_delayed_work_on(
-                bindings::wq_misc_consts_WORK_CPU_UNBOUND as c_int,
-                self.0.as_ptr(),
-                delayed_work_ptr(w),
-                jiffies(delay_ms),
-            )
-        };
-    }
-
     /// `cancel_delayed_work_sync()`: `w` is neither scheduled nor running when this returns,
     /// unless queued again afterwards.
     pub(crate) fn cancel<T>(&self, w: &DelayedWork<T>) {
