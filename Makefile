@@ -5,6 +5,8 @@
 #   make          build/nvidia-dp-cec-helper, dynamically linked (glibc)
 #   make static   build/nvidia-dp-cec-helper, static (musl; needs that rustup target or rust-musl)
 #   make test     every host test, warnings as errors
+#   make vmtest   the C module in VMs: Ubuntu 5.15, Debian 6.12, the host kernel, a debug kernel
+#                 (tests/vm/README.md)
 CARGO      ?= cargo
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 MUSL       := $(shell uname -m)-unknown-linux-musl
@@ -13,7 +15,7 @@ BUILD  := build
 HELPER := $(BUILD)/nvidia-dp-cec-helper
 CARGO_BUILD := $(CARGO) build --release --locked --offline -p nvidia-dp-cec-helper
 
-.PHONY: all static test clean
+.PHONY: all static test vmtest clean
 
 all:
 	$(CARGO_BUILD)
@@ -28,6 +30,9 @@ static:
 
 test:
 	RUSTFLAGS=-Dwarnings $(CARGO) test --workspace --locked --offline
+
+vmtest:
+	tests/vm/run.sh
 
 clean:
 	rm -rf $(BUILD) $(TARGET_DIR)
