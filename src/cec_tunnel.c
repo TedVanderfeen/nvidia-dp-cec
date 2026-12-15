@@ -181,7 +181,8 @@ int cect_check(struct aux_chan *aux, struct cect_check_ctx *ctx, const struct ce
 	ret = cect_poll(aux, ev);
 	if (!ret)
 		ret = cect_ensure_state(aux, want, rearmed);
-	if (ret || !block_ret)
+	/* exhausted DEFER/timeout retries (-ETIMEDOUT) are transient and never count */
+	if (ret || block_ret != -EIO)
 		return ret;
 	log_debug("block read of 0x%04x+%u failed (%d), single-register reads work",
 		  DP_CEC_TUNNELING_CONTROL, CECT_BLOCK_LEN, block_ret);

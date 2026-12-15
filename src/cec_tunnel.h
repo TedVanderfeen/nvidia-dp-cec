@@ -88,10 +88,12 @@ int cect_ensure_state(struct aux_chan *aux, const struct cect_state *want, bool 
  * (ctx->no_block).
  *
  * A failed block read is retried per register (cect_poll() then
- * cect_ensure_state()) in the same call; when that works CECT_BLOCK_STRIKES
- * times in a row, ctx->no_block is set and the adapter gets per-register
- * reads from then on. When both fail (a link error, e.g. during an HPD bounce)
- * the error is returned and nothing is counted.
+ * cect_ensure_state()) in the same call; when the block read fails with -EIO
+ * (NACK or RM error) and that works CECT_BLOCK_STRIKES times in a row,
+ * ctx->no_block is set and the adapter gets per-register reads from then on.
+ * Exhausted DEFER retries (-ETIMEDOUT) are transient and never count. When
+ * both fail (a link error, e.g. during an HPD bounce) the error is returned
+ * and nothing is counted.
  */
 int cect_check(struct aux_chan *aux, struct cect_check_ctx *ctx, const struct cect_state *want,
 	       struct cect_event *ev, bool *rearmed);

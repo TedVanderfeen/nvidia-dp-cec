@@ -20,6 +20,7 @@ static uint8_t mem[0x4000];
 static struct xfer xfers[64];
 static unsigned n_xfers, n_writes;
 static bool nack_block;              /* NACK reads of more than one byte at 0x3001 */
+static bool defer_block;             /* DEFER reads of more than one byte at 0x3001 */
 static bool link_down;               /* every transaction fails */
 static uint32_t nack_read_addr;      /* NACK reads starting here (0: none) */
 static bool block_zero_mask;         /* a block read returns 0x00 for 0x300E..0x300F */
@@ -38,6 +39,10 @@ static void fake_xfer(void *ctx, bool write, uint32_t addr, uint8_t *data, uint3
 	}
 	if (link_down) {
 		*r = (struct aux_reply){ .status = LINK_DOWN_STATUS };
+		return;
+	}
+	if (!write && defer_block && addr == DP_CEC_TUNNELING_CONTROL && len > 1) {
+		*r = (struct aux_reply){ .status = NV_OK, .reply_type = NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER };
 		return;
 	}
 	if (!write && ((nack_block && addr == DP_CEC_TUNNELING_CONTROL && len > 1) ||
@@ -80,7 +85,7 @@ static void reset(void)
 {
 	memset(mem, 0, sizeof(mem));
 	n_xfers = n_writes = 0;
-	nack_block = link_down = false;
+	nack_block = defer_block = link_down = false;
 	nack_read_addr = 0;
 	block_zero_mask = false;
 	rx_info_after_block = -1;
@@ -363,6 +368,20 @@ int main(void)
 	CHECK(cect_check(&aux, &ctx, &on, &ev, &rearmed) == 0 && ctx.block_strikes == 0);
 	nack_block = true;
 	CHECK(cect_check(&aux, &ctx, &on, &ev, &rearmed) == 0 && !ctx.no_block);
+
+	/*
+	 * block read DEFERs until the retries run out (-ETIMEDOUT): transient, so
+	 * the per-register reads serve the check but it never counts
+	 */
+	reset();
+	program(&on);
+	ctx = (struct cect_check_ctx){ 0 };
+	defer_block = true;
+	mem[DP_CEC_TUNNELING_IRQ_FLAGS] = DP_CEC_TX_MESSAGE_SENT;
+	CHECK(cect_check(&aux, &ctx, &on, &ev, &rearmed) == 0 && ev.tx == CECT_TX_OK);
+	for (unsigned i = 0; i < 2 * CECT_BLOCK_STRIKES; i++)
+		CHECK(cect_check(&aux, &ctx, &on, &ev, &rearmed) == 0 && !rearmed);
+	CHECK(!ctx.no_block && ctx.block_strikes == 0);
 
 	/* HPD bounce: every read fails; an error, but no strike */
 	reset();
