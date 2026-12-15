@@ -148,8 +148,8 @@ def main():
         print(f"DP display {d:#x}:")
         for addr, n, what in [(0x0000, 16, "receiver caps (DPCD rev at [0])"),
                               (0x0080, 4, "downstream port 0 caps"),
-                              (0x0500, 12, "sink OUI / device ID"),
-                              (0x0510, 12, "branch OUI / device ID"),
+                              (0x0400, 12, "sink OUI / device ID"),
+                              (0x0500, 12, "branch (adapter) OUI / device ID"),
                               (0x3000, 5, "CEC tunneling 0x3000-0x3004")]:
             st, rep, data = rm.aux_read(d, addr, n)
             print(f"  {addr:#06x} {what:34s} status={st:#x} reply={rep} data={data.hex(' ')}")
