@@ -113,6 +113,13 @@ No packages or install script exist yet. Toolchain details, building for
 another kernel (such as SteamOS's) and loading the module by hand:
 [`docs/building.md`](docs/building.md).
 
+## Further reading
+
+- [HDMI-CEC on the ArchWiki](https://wiki.archlinux.org/title/HDMI-CEC): CEC
+  on Linux in practice, including `cec-ctl` usage and adapters.
+- [HDMI CEC in the kernel's admin guide](https://docs.kernel.org/admin-guide/media/cec.html):
+  the kernel CEC framework and its tools (`cec-ctl`, `cec-compliance`).
+
 ## Licence
 
 MIT, see [`LICENSE`](LICENSE). The kernel module is `Dual MIT/GPL`.
