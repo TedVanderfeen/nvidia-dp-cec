@@ -31,6 +31,7 @@ struct adapter {
 	uint16_t mask;
 	bool tx_pending;
 	double tx_started;
+	double state_changed;  /* last enable/snoop/mask write */
 	unsigned poll_errors;
 };
 
@@ -190,6 +191,20 @@ static void rescan(void)
 	}
 }
 
+/*
+ * Write the tunneling control register, then the logical-address mask: the
+ * CH7218 resets the mask to broadcast-only when tunneling is enabled
+ * (tracker F13), so the mask must follow every control write.
+ */
+static int apply_control(struct adapter *a)
+{
+	int ret = cect_enable(&a->aux.chan, a->enabled, a->snoop);
+
+	if (!ret && a->enabled)
+		ret = cect_set_log_addr_mask(&a->aux.chan, a->mask);
+	return ret;
+}
+
 static void handle_request(const struct nvdpcec_request *r)
 {
 	struct adapter *a = adapter_by_id(r->id);
@@ -198,10 +213,12 @@ static void handle_request(const struct nvdpcec_request *r)
 
 	if (!a)
 		return;
+	if (r->type != NVDPCEC_REQ_TRANSMIT)
+		a->state_changed = now_s();
 	switch (r->type) {
 	case NVDPCEC_REQ_ENABLE:
 		a->enabled = r->value != 0;
-		ret = cect_enable(&a->aux.chan, a->enabled, a->snoop);
+		ret = apply_control(a);
 		log_debug("adapter %u: tunneling %s", a->id, a->enabled ? "on" : "off");
 		if (!a->enabled && a->tx_pending)
 			tx_done(a, NVDPCEC_TX_ERROR);
@@ -209,7 +226,7 @@ static void handle_request(const struct nvdpcec_request *r)
 	case NVDPCEC_REQ_MONITOR_ALL:
 		a->snoop = r->value != 0;
 		if (a->enabled)
-			ret = cect_enable(&a->aux.chan, true, a->snoop);
+			ret = apply_control(a);
 		break;
 	case NVDPCEC_REQ_LOG_ADDR_MASK:
 		a->mask = (uint16_t)r->value;
@@ -359,7 +376,9 @@ int service_run(void)
 				struct adapter *a = &svc.adapters[i];
 				bool rearmed = false;
 
+				/* the CH7218 can read back stale values right after a write */
 				if (a->used && a->enabled &&
+				    t - a->state_changed >= SERVICE_STATE_CHECK_MS / 1000.0 &&
 				    cect_ensure_state(&a->aux.chan, true, a->snoop, a->mask, &rearmed) == 0 &&
 				    rearmed)
 					log_info("adapter %u: adapter lost its CEC state, re-armed", a->id);

@@ -3,6 +3,8 @@
 
 #include <errno.h>
 
+#include "log.h"
+
 static uint8_t control_value(bool enable, bool snoop)
 {
 	return (uint8_t)((enable ? DP_CEC_TUNNELING_ENABLE : 0) |
@@ -84,6 +86,7 @@ int cect_ensure_state(struct aux_chan *aux, bool enable, bool snoop, uint16_t ma
 	if (ret)
 		return ret;
 	if ((ctl & (DP_CEC_TUNNELING_ENABLE | DP_CEC_SNOOPING_ENABLE)) != control_value(enable, snoop)) {
+		log_debug("tunneling control reads 0x%02x, want 0x%02x", ctl, control_value(enable, snoop));
 		ret = cect_enable(aux, enable, snoop);
 		if (ret)
 			return ret;
@@ -95,6 +98,7 @@ int cect_ensure_state(struct aux_chan *aux, bool enable, bool snoop, uint16_t ma
 	if (ret)
 		return ret;
 	if ((uint16_t)(m[0] | m[1] << 8) != want_mask) {
+		log_debug("logical address mask reads 0x%04x, want 0x%04x", m[0] | m[1] << 8, want_mask);
 		ret = cect_set_log_addr_mask(aux, mask);
 		if (ret)
 			return ret;
