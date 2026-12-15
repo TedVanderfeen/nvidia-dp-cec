@@ -98,7 +98,8 @@ timing) is the kernel CEC framework's job. Neither component reimplements it.
   `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags), Linux
   `drm_dp_cec.c` / `include/drm/display/drm_dp.h`, VESA DisplayPort 1.3
   §5.3.3.3.1 (CEC-Tunneling-over-AUX), HDMI 1.4b CEC spec.
-- Checks: `python3 tools/nvaux-probe.py --help` must run anywhere; helper
-  builds with `-Wall -Wextra -Werror`; the module builds with `W=1` against the
+- Checks: `make test` (helper with `-Wall -Wextra -Werror`, unit tests, no GPU
+  needed; also with `CC=clang`); `python3 tools/nvaux-probe.py --help` must run
+  anywhere; the helper's `probe` on real hardware is read-only; the module builds with `W=1` against the
   running kernel's headers; unit tests run without a GPU. Integration testing
   uses `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.

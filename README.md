@@ -17,16 +17,26 @@ is chosen; the module and helper are not written yet. Progress and findings: [`d
 
 ## Check your hardware
 
-Requires root (the driver only allows AUX access to administrators). Read-only;
-nothing is written to the adapter or display:
+Requires root (the driver only allows AUX access to administrators) and NVIDIA
+driver 535 or newer. Read-only; nothing is written to the adapter or display:
 
 ```bash
-sudo python3 tools/nvaux-probe.py
+make static
+sudo ./build/nvidia-dp-cec-helper probe
 ```
 
-Look for a connected `DP_A`/`DP_B` display whose `0x3000` line starts with an
-odd byte (bit 0 set = CEC tunneling supported), e.g.
-`0x3000 CEC tunneling 0x3000-0x3004 ... data=07 00 00 00 00`.
+```
+NVIDIA driver 620.85.02
+GPU 0000:01:00.0 [10de:2d05]
+  DP display 0x00000200: DPCD 1.2, adapter CH7218 (OUI 2b02f0, HW 4.4, FW 112.40 / 0x70.0x28) -> HDMI
+    CEC tunneling: yes, snooping, multiple logical addresses
+    DRM connector: card0-DP-1 (card 0, connector id 1147)
+    EDID: 512 bytes, manufacturer TCL, CEC physical address 2.0.0.0
+1 CEC-capable adapter found
+```
+
+`CEC tunneling: yes` means the adapter will work. Without a compiler,
+`sudo python3 tools/nvaux-probe.py` gives the raw register view instead.
 
 ## Contributing
 
