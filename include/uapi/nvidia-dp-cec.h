@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: (GPL-2.0 WITH Linux-syscall-note) OR MIT */
 /*
- * Interface between nvidia-dp-cec.ko and nvidia-dp-cec-helper, version 3.
+ * Interface between nvidia-dp-cec.ko and nvidia-dp-cec-helper, alpha 0.3.
  * Mirrored in shared/uapi.rs; any change bumps the version.
+ *
+ * NVDPCEC_UAPI_VERSION is (major << 16) | minor. While major is 0 the
+ * interface is pre-release and HELLO requires an exact match. From 1.0 on, the
+ * same major is compatible and a higher minor only adds things.
  *
  * The module creates /dev/nvidia-dp-cec (root only, one opener at a time) and
  * registers the CEC adapters the helper asks for; the helper does all RM
  * access, display discovery and registration policy. The helper:
  *   1. NVDPCEC_IOC_HELLO with NVDPCEC_UAPI_VERSION. Any other call first fails
- *      with EPROTO, another version with EPROTONOSUPPORT.
+ *      with EPROTO, another version (0.x: anything but an exact match) with
+ *      EPROTONOSUPPORT.
  *   2. NVDPCEC_IOC_ADD_ADAPTER per adapter, NVDPCEC_IOC_SET_PHYS_ADDR whenever
  *      the sink's EDID changes, NVDPCEC_IOC_REMOVE_ADAPTER when it gives the
  *      adapter up.
@@ -26,7 +31,7 @@
  * NVDPCEC_ADD_REATTACH_ONLY, only the re-attach happens; every other case
  * fails with ENOENT and changes nothing.
  *
- * Retired ioctl numbers: 0x02-0x04 (version 1), 0x05-0x06 (version 2).
+ * Retired ioctl numbers: 0x02-0x04 (interface 0.1), 0x05-0x06 (interface 0.2).
  */
 #ifndef _UAPI_NVIDIA_DP_CEC_H
 #define _UAPI_NVIDIA_DP_CEC_H
@@ -34,7 +39,9 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define NVDPCEC_UAPI_VERSION 3
+#define NVDPCEC_UAPI_VERSION_MAJOR 0
+#define NVDPCEC_UAPI_VERSION_MINOR 3
+#define NVDPCEC_UAPI_VERSION ((NVDPCEC_UAPI_VERSION_MAJOR << 16) | NVDPCEC_UAPI_VERSION_MINOR)
 #define NVDPCEC_DEVICE_NAME "nvidia-dp-cec"
 #define NVDPCEC_ORPHAN_GRACE_MS 10000   /* > the helper unit's RestartSec=5 plus start-up */
 #define NVDPCEC_MAX_MSG 16              /* CEC message length limit */

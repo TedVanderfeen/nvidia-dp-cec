@@ -4,7 +4,7 @@
  * CEC-Tunneling-over-AUX adapters attached to NVIDIA GPUs. nvidia-dp-cec-helper
  * does all RM access, display discovery and AUX I/O; this module only bridges
  * drivers/media/cec and the helper over /dev/nvidia-dp-cec, interface
- * version 3 (include/uapi/nvidia-dp-cec.h). It references no NVIDIA symbols.
+ * 0.3 (include/uapi/nvidia-dp-cec.h). It references no NVIDIA symbols.
  *
  * Adapter behaviour follows drivers/gpu/drm/display/drm_dp_cec.c.
  */
@@ -552,12 +552,17 @@ static long nvdpcec_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 	switch (cmd) {
 	case NVDPCEC_IOC_HELLO:
+		/* interface 0.x: exact match only */
 		if (u.hello.version != NVDPCEC_UAPI_VERSION) {
+			pr_warn("helper speaks interface %u.%u, module speaks %u.%u\n",
+				u.hello.version >> 16, u.hello.version & 0xffff,
+				NVDPCEC_UAPI_VERSION_MAJOR, NVDPCEC_UAPI_VERSION_MINOR);
 			ret = -EPROTONOSUPPORT;
 			break;
 		}
 		WRITE_ONCE(st.hello, true);
-		pr_info("helper attached (interface version %u)\n", NVDPCEC_UAPI_VERSION);
+		pr_info("helper attached (interface %u.%u)\n", NVDPCEC_UAPI_VERSION_MAJOR,
+			NVDPCEC_UAPI_VERSION_MINOR);
 		break;
 	case NVDPCEC_IOC_ADD_ADAPTER:
 		ret = add_adapter(&u.add);
