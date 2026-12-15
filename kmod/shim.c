@@ -3,7 +3,8 @@
  * C shim of nvidia-dp-cec.ko: marshals between the Rust part (nvdpcec_rs_*)
  * and kernel C APIs the prebuilt Rust bindings lack (tracker F18): the CEC
  * framework, DRM connector lookup, symbol_get() and the control device's file
- * operations. ABI and semantics: shim.h. No decisions are made here
+ * operations, and the auxiliary devices the CEC adapters hang off. ABI and
+ * semantics: shim.h. No decisions are made here
  * (AGENTS.md rule 8).
  *
  * The Rust crate root's module! owns module_init/module_exit, the license and
@@ -11,8 +12,11 @@
  * the same module.
  */
 
+#include <linux/auxiliary_bus.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/idr.h>
+#include <linux/kconfig.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -56,11 +60,57 @@ int nvdpcec_shim_param_backend(void)
 	return backend;
 }
 
+bool nvdpcec_shim_kcfi(void)
+{
+	/* CONFIG_CFI_CLANG became CONFIG_CFI in 6.18 (arch/Kconfig, v7.3) */
+	return IS_ENABLED(CONFIG_CFI) || IS_ENABLED(CONFIG_CFI_CLANG);
+}
+
+/* ------------------------------------------------- adapter parent devices */
+
+/*
+ * Each CEC adapter's parent is an auxiliary device under the GPU, bound to
+ * this driver, so that cec_register_adapter() makes this module the owner of
+ * /dev/cecN (shim.h, nvdpcec_shim_cec_add). The devices are created and freed
+ * by the auxiliary bus core (auxiliary_device_create/destroy).
+ */
+#define NVDPCEC_AUX_DEVNAME "cec"
+
+static DEFINE_IDA(nvdpcec_aux_ida);
+
+static int nvdpcec_aux_probe(struct auxiliary_device *auxdev, const struct auxiliary_device_id *id)
+{
+	return 0;
+}
+
+static const struct auxiliary_device_id nvdpcec_aux_ids[] = {
+	{ .name = KBUILD_MODNAME "." NVDPCEC_AUX_DEVNAME },
+	{}
+};
+
+static struct auxiliary_driver nvdpcec_aux_driver = {
+	.name = NVDPCEC_AUX_DEVNAME,
+	.probe = nvdpcec_aux_probe,
+	.id_table = nvdpcec_aux_ids,
+};
+
+int nvdpcec_shim_init(void)
+{
+	return auxiliary_driver_register(&nvdpcec_aux_driver);
+}
+
+void nvdpcec_shim_exit(void)
+{
+	auxiliary_driver_unregister(&nvdpcec_aux_driver);
+	ida_destroy(&nvdpcec_aux_ida);
+}
+
 /* ---------------------------------------------------------- CEC adapters */
 
 struct nvdpcec_cec {
-	struct cec_adapter *adap;  /* drvdata: the Rust priv */
-	struct pci_dev *pdev;      /* reference held while registered */
+	struct cec_adapter *adap;          /* drvdata: the Rust priv */
+	struct auxiliary_device *auxdev;   /* parent, bound to nvdpcec_aux_driver */
+	int id;                            /* auxdev id from nvdpcec_aux_ida */
 };
 
 static int nvdpcec_cec_enable(struct cec_adapter *adap, bool enable)
@@ -103,23 +153,40 @@ struct nvdpcec_cec *nvdpcec_shim_cec_add(const struct nvdpcec_cec_desc *desc, vo
 	/* capabilities as in drm_dp_cec_attach() */
 	u32 caps = CEC_CAP_DEFAULTS | CEC_CAP_NEEDS_HPD;
 	struct nvdpcec_cec *cec;
+	struct pci_dev *pdev;
 	int ret;
 
-	cec = kzalloc(sizeof(*cec), GFP_KERNEL);
-	if (!cec) {
-		*err = -ENOMEM;
+	/* cec_register_adapter() WARNs on a NULL parent */
+	if (!desc->has_pci) {
+		*err = -ENODEV;
 		return NULL;
 	}
-	if (desc->has_pci)
-		cec->pdev = pci_get_domain_bus_and_slot(desc->pci_domain, desc->pci_bus,
-							desc->pci_devfn);
-	/*
-	 * cec_register_adapter() WARNs on a NULL parent and takes the adapter's
-	 * owner from the parent's driver.
-	 */
-	if (!cec->pdev || !cec->pdev->dev.driver) {
+	pdev = pci_get_domain_bus_and_slot(desc->pci_domain, desc->pci_bus, desc->pci_devfn);
+	if (!pdev) {
+		*err = -ENODEV;
+		return NULL;
+	}
+	cec = kzalloc(sizeof(*cec), GFP_KERNEL);
+	if (!cec) {
+		ret = -ENOMEM;
+		goto err_pdev;
+	}
+	cec->id = ida_alloc(&nvdpcec_aux_ida, GFP_KERNEL);
+	if (cec->id < 0) {
+		ret = cec->id;
+		goto err_free;
+	}
+	/* the device holds its own reference on the parent */
+	cec->auxdev = auxiliary_device_create(&pdev->dev, KBUILD_MODNAME, NVDPCEC_AUX_DEVNAME,
+					      NULL, cec->id);
+	if (!cec->auxdev) {
+		ret = -ENOMEM;
+		goto err_ida;
+	}
+	/* bound synchronously when created; the adapter's owner is its driver's */
+	if (!cec->auxdev->dev.driver) {
 		ret = -ENODEV;
-		goto err_put;
+		goto err_auxdev;
 	}
 
 	if (desc->monitor_all)
@@ -130,7 +197,7 @@ struct nvdpcec_cec *nvdpcec_shim_cec_add(const struct nvdpcec_cec_desc *desc, vo
 					 desc->multiple_la ? CEC_MAX_LOG_ADDRS : 1);
 	if (IS_ERR(cec->adap)) {
 		ret = PTR_ERR(cec->adap);
-		goto err_put;
+		goto err_auxdev;
 	}
 
 	if (desc->has_connector) {
@@ -143,16 +210,22 @@ struct nvdpcec_cec *nvdpcec_shim_cec_add(const struct nvdpcec_cec_desc *desc, vo
 		cec_s_conn_info(cec->adap, &conn);
 	}
 
-	ret = cec_register_adapter(cec->adap, &cec->pdev->dev);
+	ret = cec_register_adapter(cec->adap, &cec->auxdev->dev);
 	if (ret) {
 		cec_delete_adapter(cec->adap);
-		goto err_put;
+		goto err_auxdev;
 	}
+	pci_dev_put(pdev);
 	return cec;
 
-err_put:
-	pci_dev_put(cec->pdev);
+err_auxdev:
+	auxiliary_device_destroy(cec->auxdev);
+err_ida:
+	ida_free(&nvdpcec_aux_ida, cec->id);
+err_free:
 	kfree(cec);
+err_pdev:
+	pci_dev_put(pdev);
 	*err = ret;
 	return NULL;
 }
@@ -160,7 +233,12 @@ err_put:
 void nvdpcec_shim_cec_remove(struct nvdpcec_cec *cec)
 {
 	cec_unregister_adapter(cec->adap);
-	pci_dev_put(cec->pdev);
+	/*
+	 * Unregisters the parent; open /dev/cecN handles keep its memory (freed by
+	 * the auxiliary bus core) and this module until they are closed.
+	 */
+	auxiliary_device_destroy(cec->auxdev);
+	ida_free(&nvdpcec_aux_ida, cec->id);
 	kfree(cec);
 }
 
@@ -249,7 +327,7 @@ static int nvdpcec_drm_primary(struct device *dev, void *data)
 
 int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 				    const u8 *edid, size_t edid_len, u32 *card_no,
-				    u32 *connector_id)
+				    u32 *connector_id, char *name, size_t name_len)
 {
 	struct drm_connector_list_iter iter;
 	struct drm_connector *connector;
@@ -258,6 +336,7 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 	struct drm_device *drm;
 	unsigned int matches = 0;
 	u32 card, id = 0;
+	char conn_name[32] = "";
 
 	pdev = pci_get_domain_bus_and_slot(pci_domain, pci_bus, pci_devfn);
 	if (!pdev)
@@ -281,6 +360,7 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 		if (blob && blob->length == edid_len && !memcmp(blob->data, edid, edid_len)) {
 			matches++;
 			id = connector->base.id;
+			strscpy(conn_name, connector->name, sizeof(conn_name));
 		}
 	}
 	drm_connector_list_iter_end(&iter);
@@ -294,6 +374,7 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 		return -ENOENT;
 	*card_no = card;
 	*connector_id = id;
+	strscpy(name, conn_name, name_len);
 	return 0;
 }
 
