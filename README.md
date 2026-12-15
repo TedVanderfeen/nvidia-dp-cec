@@ -24,7 +24,7 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
 |Component|Requirement|
 |---|---|
 |Kernel|Linux 6.17 or newer with `CONFIG_RUST=y`, and kernel headers that include the Rust metadata (`rust/*.rmeta`). SteamOS and CachyOS kernels qualify|
-|NVIDIA driver|Open kernel modules 565 or newer: the module alone. Closed driver, 535–560, or a kernel with kCFI: the module plus the root helper|
+|NVIDIA driver|Open kernel modules on a supported branch (565, 570, 575, 580, 590, 595, 610, 615, 620, 621) and a kernel without kCFI: the module alone. Anything else (closed driver, another branch from 535 on, or a kCFI kernel): the module plus the root helper|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX. Proven: Chrontel CH7218|
 |Build|The exact rustc build that built your kernel; `make -C kmod` fetches it automatically for Arch-based kernels (Arch, CachyOS, SteamOS)|
 
@@ -80,7 +80,7 @@ Details, including how the module stays out of the NVIDIA driver's way:
 |---|---|
 |Helper (`src/`)|Done (below)|
 |Kernel module (Rust, both backends)|Runs on the test rig with both backends; checks still open (below)|
-|Packaging (SteamOS install script, Arch packages with DKMS)|SteamOS script dry-run tested, on-rig test in progress; Arch packages build and their DKMS build is tested, not yet installed on a machine|
+|Packaging (SteamOS install script, Arch packages with DKMS)|SteamOS script installed on the test rig: install, in-place update, reboot and uninstall verified. Arch packages build and their DKMS build is tested, not yet installed on a machine|
 
 Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
 CH7218 adapter, TCL TV) with the Rust module, using the in-kernel RM backend
@@ -105,11 +105,13 @@ unless noted:
 - Replugging the HDMI cable: the adapter comes back with its DRM connector.
 - The helper backend, with the existing helper: the same queries and remote
   keys work; restarting the helper within 5 s keeps `/dev/cec0`.
-- Earlier, with the helper and the C module: the helper idles at 0.23 % of
-  one CPU core, waking on DisplayPort IRQ events.
+- Idle CPU: the RM backend uses about 0.22 % of one CPU core, waking on
+  DisplayPort IRQ events (the helper with the earlier C module: 0.23 %).
+- Installed with the SteamOS script, the module loads at boot and cecd picks
+  it up without any manual step.
 
-Not yet checked: `cec-compliance`; idle CPU of the RM backend; long-running
-use; link retraining; the closed driver; more than one GPU.
+Not yet checked: `cec-compliance`; long-running use; link retraining; the
+closed driver; more than one GPU.
 
 Known TV quirk: the test rig's TCL TV gets stuck powering on when told to wake
 while it is still going into standby (it failed 8 and 13 s after standby,
