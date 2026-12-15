@@ -3,6 +3,7 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Iinclude -Iinclude/uapi -Isrc
 LDFLAGS ?=
+CARGO   ?= cargo
 
 BUILD   := build
 HELPER  := $(BUILD)/nvidia-dp-cec-helper
@@ -10,7 +11,7 @@ HELPER  := $(BUILD)/nvidia-dp-cec-helper
 HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c src/service.c
 TESTS       := $(BUILD)/test_aux $(BUILD)/test_cec_tunnel $(BUILD)/test_drm $(BUILD)/test_edid $(BUILD)/test_version
 
-.PHONY: all test static clean
+.PHONY: all test test-rust static clean
 
 all: $(HELPER)
 
@@ -34,6 +35,14 @@ $(BUILD)/test_version: tests/test_version.c src/rm.c src/log.c | $(BUILD)
 
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do $$t; done
+
+# Host unit tests of the kernel module's Rust logic (kmod/logic). `make test`
+# runs them too when cargo is installed.
+test-rust:
+	$(CARGO) test --manifest-path tests/kmod-logic/Cargo.toml
+ifneq ($(shell command -v $(CARGO) 2>/dev/null),)
+test: test-rust
+endif
 
 $(BUILD):
 	mkdir -p $@

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+
+//! Pure logic of nvidia-dp-cec, shared by both backends and unit-tested on the
+//! host (`tests/kmod-logic/`, `make test-rust`).
+//!
+//! Uses only `core`: no `alloc`, no `kernel::`, no clock. Ported from the
+//! helper (`src/`), which stays the reference implementation:
+//! - [`dpcd`]: DPCD register map (`src/dpcd.h`).
+//! - [`aux`]: chunked AUX reads/writes with retries over an [`aux::AuxBackend`]
+//!   (`src/aux.c`).
+//! - [`tunnel`]: CEC tunneling registers and the per-display DPCD probe
+//!   (`src/cec_tunnel.c`, `src/discover.c`).
+//! - [`edid`]: CEC physical address (`src/edid.c`).
+//! - [`pump`]: when to poll, re-check and rescan (`src/service.c`, D17).
+//! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h` for the helper backend.
+
+pub(crate) mod aux;
+pub(crate) mod dpcd;
+pub(crate) mod edid;
+pub(crate) mod pump;
+pub(crate) mod tunnel;
+pub(crate) mod uapi;
