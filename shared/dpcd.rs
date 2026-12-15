@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! DPCD register addresses and bits, ported from `src/dpcd.h`.
+//! DPCD register addresses and bits.
 //!
 //! Names and values as in Linux `include/drm/display/drm_dp.h`; the CEC
 //! tunneling block follows VESA DP 1.3 §5.3.3.3.1. Only `0x3000`–`0x30FF` is

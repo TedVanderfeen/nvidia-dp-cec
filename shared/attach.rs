@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Which GPUs the in-kernel RM backend sets up as RM attaches them, and what to log while it
-//! waits for them (tracker D21, boot ordering).
+//! Which GPUs the engine sets up as RM attaches them, and what to log while it waits for them
+//! (tracker D21, boot ordering).
 //!
 //! RM lists only GPUs someone has opened (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`, F27), and
 //! nvidia-drm (through nvidia-modeset) opens them only once it has probed. At boot the module
-//! can load before that, so with `backend=rm` it stays loaded and re-checks the attached GPUs
+//! can load before that, so with kernel GPU access it stays loaded and re-checks the attached GPUs
 //! at every display scan (every [`super::pump::RESCAN_MS`], and on every other scan trigger),
 //! setting up each GPU the first time RM lists it. A GPU is tried once: one without a display,
 //! or whose setup failed, is not tried again.
@@ -34,7 +34,7 @@ pub(crate) const MAX_GPUS: usize = 32;
 pub(crate) enum Note {
     /// The first successful check found GPUs with a display.
     Ready,
-    /// The first successful check found no GPU with a display: the backend waits for one.
+    /// The first successful check found no GPU with a display: the engine waits for one.
     Waiting,
     /// After [`Note::Waiting`], a check set up the first GPU with a display.
     Appeared,

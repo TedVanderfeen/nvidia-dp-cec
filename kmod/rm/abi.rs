@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! NVIDIA Resource Manager ABI of the in-kernel backend alone (tracker F17, AGENTS.md rule 4):
+//! NVIDIA Resource Manager ABI of kernel GPU access alone (tracker F17, AGENTS.md rule 4):
 //! the ops tables, `NVOS21`, the event callback, the attached-GPU query and the allowlist. The
 //! structs and ids the helper's ioctl path uses too are in `crate::shared::rm::abi`.
 //!
@@ -13,7 +13,7 @@
 //! 620.70.06, 620.85.02, 621.73.03 and 621.73.04. At each tag, a C probe compiled against that
 //! tag's own headers printed `sizeof`/`offsetof` of every struct and field below and the value of
 //! every constant, and the raw headers were diffed. Within each branch the output is identical.
-//! Across the range, the only differences that touch this file are the two the backend selects
+//! Across the range, the only differences that touch this file are the two the module selects
 //! at run time from the driver major:
 //! - `nvidia_kernel_rmapi_ops_t.params.alloc` is `NVOS21_PARAMETERS` up to 570 and
 //!   `NVOS64_PARAMETERS` from 575 ([`alloc_uses_nvos64`]);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! What the RM backend's scan remembers per GPU (review E2b, E2d).
+//! What the engine's display scan remembers per GPU (review E2b, E2d).
 
 use crate::shared::scan::*;
 

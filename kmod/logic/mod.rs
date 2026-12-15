@@ -6,7 +6,7 @@
 //! Uses only `core`: no `alloc`, nothing from the kernel crate, no clock.
 //! - [`ctl`]: the userspace GPU access's control-device protocol (uapi v2).
 //! - [`discover`]: adapter names, physical addresses and unregistering for the
-//!   display registration (`src/service.c`, `drm_dp_cec.c`).
+//!   display registration (`drm_dp_cec.c`).
 //! - [`gpu_access`]: the `gpu_access` module parameter and the `nvidia_branches`
 //!   modinfo string (D21).
 //! - [`registry`]: display registration for both GPU access paths, over a

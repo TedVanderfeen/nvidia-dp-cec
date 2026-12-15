@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The helper's `probe` and `test-tx` (`helper/src/cmd.rs`) against `FakeRm`: `probe` prints
-//! the C helper's format minus the `DRM connector:` line (design §5.3), and `test-tx` restores
+//! no `DRM connector:` line (design §5.3), and `test-tx` restores
 //! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.
 
 use std::alloc::{alloc, handle_alloc_error, Layout};

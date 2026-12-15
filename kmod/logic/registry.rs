@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Display registration in the module, for both backends (D24, design
+//! Display registration in the module, for both GPU access paths (D24, design
 //! `docs/reports/oo-design-76859d7.md` §4.7): [`DisplayRegistry`] decides, the kernel effects sit
 //! behind [`Registrar`].
 //!
@@ -48,8 +48,8 @@ pub(crate) trait Registrar {
     /// nvdpcec_shim_drm_find_connector (D11, F23): the one connector lookup in the project.
     fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup>;
     /// nvdpcec_shim_cec_add with the CEC caps derived from `cec_cap` (as drm_dp_cec_attach()).
-    /// `id` is fresh for every call. `gpu`: the engine's GPU index for the RM backend; None when
-    /// the facts came over the uapi. Err: a negative errno.
+    /// `id` is fresh for every call. `gpu`: the engine's GPU index with kernel GPU access; None
+    /// when the facts came over the uapi. Err: a negative errno.
     fn register(
         &mut self,
         id: AdapterId,
@@ -58,7 +58,7 @@ pub(crate) trait Registrar {
         name: &[u8; NAME_LEN],
         conn: Option<&Connector>,
     ) -> Result<Self::Adapter, i32>;
-    /// Unregister (no callback after it returns), then tell the backend's link: `idle` = the
+    /// Unregister (no callback after it returns), then tell the GPU access's link: `idle` = the
     /// display is still there, leave the hardware idle.
     fn unregister(&mut self, a: Self::Adapter, idle: bool);
     /// `cec_s_phys_addr()`; `pa` may be `CEC_PHYS_ADDR_INVALID`.
@@ -160,7 +160,7 @@ fn log_phys_addr<R: Registrar>(reg: &R, name: &[u8], pa: u16, edid: &[u8]) {
     );
 }
 
-/// The module's displays and their adapters, for one backend (module documentation).
+/// The module's displays and their adapters, for one GPU access path (module documentation).
 pub(crate) struct DisplayRegistry<R: Registrar> {
     reg: R,
     slots: [Option<RegSlot<R::Adapter>>; MAX_ADAPTERS],
@@ -491,8 +491,8 @@ impl<R: Registrar> DisplayRegistry<R> {
         }
     }
 
-    /// Unload: forgets every display and unregisters its adapter, with `idle` as the backend can
-    /// (RM: yes; helper: no helper any more).
+    /// Unload: forgets every display and unregisters its adapter, with `idle` as the GPU access
+    /// can (kernel: yes; userspace: no helper any more).
     pub(crate) fn clear(&mut self, idle: bool) {
         let Self { reg, slots, .. } = self;
         for entry in slots.iter_mut() {

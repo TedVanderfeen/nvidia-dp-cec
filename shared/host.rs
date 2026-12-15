@@ -37,12 +37,12 @@ pub(crate) enum Level {
     Debug,
 }
 
-/// Logging for the shared code. Kernel: `pr_*!`. Helper: stderr in log.c's format (`error: `,
-/// `warning: `, ``, `debug: `). Tests: a capturing log.
+/// Logging for the shared code. Kernel: `pr_*!`. Helper: stderr (`error: `, `warning: `, ``,
+/// `debug: `). Tests: a capturing log.
 pub(crate) trait Host: Clock {
     /// One message, without a trailing newline.
     fn log(&self, level: Level, msg: fmt::Arguments<'_>);
-    /// Callers skip formatting debug messages when false (log.c's log_debug rule).
+    /// Callers skip formatting debug messages when false.
     fn log_enabled(&self, level: Level) -> bool;
 }
 

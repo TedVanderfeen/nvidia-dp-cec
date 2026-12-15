@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! EDID parsing, ported from `src/edid.c`.
+//! EDID parsing.
 
 /// EDID block size.
 pub(crate) const EDID_BLOCK: usize = 128;

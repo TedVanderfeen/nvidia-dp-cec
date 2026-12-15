@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Fake DPCD behind a scripted AUX backend (tests/test_aux.c and
-//! tests/test_cec_tunnel.c fakes combined). `DP_CEC_TUNNELING_IRQ_FLAGS` is
+//! Fake DPCD behind a scripted AUX backend. `DP_CEC_TUNNELING_IRQ_FLAGS` is
 //! write-1-to-clear. Panics on any transaction that breaks AGENTS.md rules 1-2.
 //! Also [`FakeHost`], the platform services of the shared code.
 
@@ -56,7 +55,7 @@ pub(crate) struct Fake {
 }
 
 impl Fake {
-    /// Memory filled with a pattern (as test_aux.c).
+    /// Memory filled with a pattern.
     pub(crate) fn patterned() -> Self {
         let mut f = Self::zeroed();
         for (i, b) in f.mem.iter_mut().enumerate() {
@@ -65,7 +64,7 @@ impl Fake {
         f
     }
 
-    /// Zeroed memory (as test_cec_tunnel.c).
+    /// Zeroed memory.
     pub(crate) fn zeroed() -> Self {
         Fake {
             mem: vec![0; MEM_SIZE],
@@ -143,7 +142,6 @@ impl AuxBackend for Fake {
 
 /// `Clock` + `Host` for tests: a clock the test sets (sleeping records the time slept and does
 /// not advance it) and a log that keeps every message.
-#[allow(dead_code)] // Temporary (design §9 step 2): used by the step 3 tests.
 #[derive(Default)]
 pub(crate) struct FakeHost {
     pub(crate) now: Cell<u64>,
@@ -153,7 +151,6 @@ pub(crate) struct FakeHost {
     pub(crate) debug: bool,
 }
 
-#[allow(dead_code)] // Temporary (design §9 step 2): used by the step 3 tests.
 impl FakeHost {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -161,10 +158,6 @@ impl FakeHost {
 
     pub(crate) fn set_now(&self, ms: u64) {
         self.now.set(ms);
-    }
-
-    pub(crate) fn advance(&self, ms: u64) {
-        self.now.set(self.now.get() + ms);
     }
 
     /// Whether a message at `level` contains `text`.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The helper's platform services (`shared::host`): the monotonic clock since start,
-//! `thread::sleep`, and stderr logging in `src/log.c`'s format: `error: `, `warning: `, no
-//! prefix for information, `debug: ` only with `-v`.
+//! `thread::sleep`, and stderr logging: `error: `, `warning: `, no prefix for information,
+//! `debug: ` only with `-v`.
 
 use std::fmt;
 use std::io::Write;

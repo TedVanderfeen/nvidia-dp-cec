@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Port of tests/test_aux.c.
+//! AUX chunking, partial replies, DEFER/timeout retries and the rule-1 write
+//! window (`shared/aux.rs`) against the fake DPCD.
 
 use crate::fake::*;
 use crate::shared::aux::*;

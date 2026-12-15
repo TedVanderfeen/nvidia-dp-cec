@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Scheduling policy of the tunneling pump (tracker D17, F16), ported from the
-//! main loop of `src/service.c` as a plain state machine: no clock, no
-//! allocation, no I/O. The caller feeds it a monotonic `now_ms` and what
-//! happened; it answers what to do now and when to run next.
+//! Scheduling policy of the tunneling pump (tracker D17, F16), as a plain
+//! state machine: no clock, no allocation, no I/O. The caller feeds it a
+//! monotonic `now_ms` and what happened; it answers what to do now and when to
+//! run next.
 //!
 //! Rules:
 //! - DP IRQ events armed ([`Pump::new`]`(true)`): poll the enabled adapters when

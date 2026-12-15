@@ -3,7 +3,6 @@
 //! RM attaches GPUs, the SLI share, set-up and event-arming failures, teardown, display
 //! discovery with its RM-call counts per scan (E2d), the RM EDID cache (F10), the AUX packing
 //! with its rule-1/2 guards, and the system control ids per driver branch (§4.3.1, F64).
-//! Replaces `tests/test_discover.c`.
 
 use std::mem::MaybeUninit;
 

@@ -76,8 +76,7 @@ impl<R: RmClient> Gpu<R> {
     }
 
     /// False when this GPU shares its device and display objects with an earlier GPU of the same
-    /// RM device (SLI): its displays are already listed there (`same_display_object()` in
-    /// `src/discover.c`).
+    /// RM device (SLI): its displays are already listed there (`alloc_objects`).
     pub(crate) fn owns_display(&self) -> bool {
         self.owns_device
     }
@@ -126,9 +125,9 @@ impl<R: RmClient> Gpu<R> {
         Ok(cs.display_mask)
     }
 
-    /// Display ids (a mask) of the connected DisplayPort displays, as `src/discover.c` finds
-    /// them: supported displays, their cached connect state, then the output resource of each,
-    /// keeping SOR with protocol DP A/B. `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
+    /// Display ids (a mask) of the connected DisplayPort displays: supported displays, their
+    /// cached connect state, then the output resource of each, keeping SOR with protocol DP A/B.
+    /// `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
     /// and the `OR_GET_INFO`s come from `cache` while it holds them for this connect mask
     /// (`shared::scan`, E2d). Failed controls are logged through `host`; Err: the RM status of
     /// a failed `GET_SUPPORTED` or `GET_CONNECT_STATE`.
@@ -241,7 +240,7 @@ impl<R: RmClient> Gpu<R> {
     /// `Ok(false)`: no display (`NV04_DISPLAY_COMMON` refused). Err: logged.
     pub(super) fn alloc_objects<H: Host>(&mut self, earlier: &[Gpu<R>], host: &H) -> Result<bool, ()> {
         let h_client = self.call.h_client();
-        // GPUs linked into one RM device share its device and display objects (src/rm.c).
+        // GPUs linked into one RM device share its device and display objects.
         if let Some(other) = earlier.iter().find(|g| g.device_instance == self.device_instance) {
             self.h_device = other.h_device;
             self.h_disp = other.h_disp;

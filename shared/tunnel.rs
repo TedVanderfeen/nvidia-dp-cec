@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! CEC-Tunneling-over-AUX register access, ported from `src/cec_tunnel.c`
-//! (which mirrors Linux `drivers/gpu/drm/display/drm_dp_cec.c`), the F13 control
-//! sequence from `src/service.c`, and the per-display DPCD probe from
-//! `src/discover.c`.
+//! CEC-Tunneling-over-AUX register access (mirroring Linux
+//! `drivers/gpu/drm/display/drm_dp_cec.c`), the F13 control sequence, and the
+//! per-display DPCD probe.
 //!
 //! Pure DPCD I/O, no CEC protocol decisions (AGENTS.md rule 8). Writes only
 //! `0x3000`–`0x30FF` (rule 1). Interrupt state comes from
@@ -134,7 +133,7 @@ pub(crate) fn set_log_addr_mask<B: AuxBackend + ?Sized>(b: &mut B, mask: u16) ->
 }
 
 /// Write the control register, then (if enabled) the logical-address mask,
-/// which the CH7218 resets on enable (F13). `src/service.c` `apply_control()`.
+/// which the CH7218 resets on enable (F13).
 pub(crate) fn apply_control<B: AuxBackend + ?Sized>(b: &mut B, c: &Control) -> Result<(), AuxError> {
     enable(b, c.enabled, c.snoop)?;
     if c.enabled {
@@ -145,7 +144,7 @@ pub(crate) fn apply_control<B: AuxBackend + ?Sized>(b: &mut B, c: &Control) -> R
 
 /// Leave the adapter idle as `drm_dp_cec.c` does: tunneling off, mask
 /// broadcast-only (never `0x0000`, F11). Both writes are attempted; the first
-/// error is returned. `src/service.c` `shutdown_adapters()`.
+/// error is returned.
 pub(crate) fn idle<B: AuxBackend + ?Sized>(b: &mut B) -> Result<(), AuxError> {
     let ctl = enable(b, false, false);
     let mask = set_log_addr_mask(b, 0);
@@ -357,7 +356,7 @@ fn rearm<B: AuxBackend + ?Sized>(b: &mut B, c: &Control, ctl: u8) -> Result<(), 
     }
 }
 
-/// What [`probe`] reads from one display's DPCD (`src/discover.c` `probe_dpcd()`).
+/// What [`probe`] reads from one display's DPCD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Probe {
     /// Receiver capabilities, `DP_DPCD_REV` onwards.

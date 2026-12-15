@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! The driver version in `/proc/driver/nvidia/version` (`src/rm.c` `rm_parse_driver_version`).
+//! The driver version in `/proc/driver/nvidia/version`.
 //! Uses only `crate::shared` and `std`: the host tests include this file (design §3.1).
 
 use crate::shared::rm::parse_major;

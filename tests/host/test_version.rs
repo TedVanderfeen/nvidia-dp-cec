@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Port of tests/test_version.c: the driver version in `/proc/driver/nvidia/version`
+//! The driver version in `/proc/driver/nvidia/version`
 //! (`helper/src/version.rs`) and the system control ids its major selects (F64).
 
 use crate::shared::rm::abi::SystemCtrl;

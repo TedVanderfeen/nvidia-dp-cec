@@ -106,9 +106,9 @@ impl DisplayFacts {
     }
 }
 
-/// Tunnelling state the framework asked for and its timing; `src/service.c` `struct adapter`
-/// and kmod's `Io`, once. Shared by the pump run and inbound requests (kernel: behind the
-/// adapter mutex). `Default` is a new adapter: tunnelling off, nothing pending.
+/// Tunnelling state the framework asked for and its timing, one per adapter for both GPU access
+/// paths. Shared by the pump run and inbound requests (kernel: behind the adapter mutex).
+/// `Default` is a new adapter: tunnelling off, nothing pending.
 #[derive(Debug, Default)]
 pub(crate) struct AdapterIo {
     ctl: Control,

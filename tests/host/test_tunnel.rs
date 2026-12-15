@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Port of tests/test_cec_tunnel.c, plus the F13 control sequence and the
-//! discovery probe.
+//! CEC tunneling register access (`shared/tunnel.rs`), the F13 control
+//! sequence and the discovery probe.
 
 use crate::fake::*;
 use crate::shared::aux::AuxError;

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! Adapter names, physical addresses, the wait for the DRM connector and the
-//! unregister debounce of the RM backend's display scan.
+//! unregister debounce of the display registration.
 
 use crate::logic::discover::*;
 use Registration::{Pending, WithConnector, WithoutConnector};
 use crate::shared::edid::EDID_BLOCK;
 
 #[test]
-fn names_match_the_helper() {
+fn adapter_names() {
     assert_eq!(name_str(&adapter_name(Some(b"DP-1\0junk"), 0x200)), "NVIDIA DP-1");
     assert_eq!(name_str(&adapter_name(None, 0x200)), "NVIDIA DP 0x200");
     assert_eq!(name_str(&adapter_name(Some(b""), 0x800)), "NVIDIA DP 0x800");

@@ -17,15 +17,13 @@
 //!   `test.rs`).
 //! - The module's `W=1` build is the dead-code gate: everything here is used by the module.
 //!
-//! Ported from the helper (`src/`):
-//! - [`dpcd`]: DPCD register map (`src/dpcd.h`) and the rule-1 write window.
-//! - [`aux`]: chunked AUX reads/writes with retries over an [`aux::AuxBackend`]
-//!   (`src/aux.c`).
-//! - [`tunnel`]: CEC tunneling registers and the per-display DPCD probe
-//!   (`src/cec_tunnel.c`, `src/discover.c`).
-//! - [`edid`]: CEC physical address (`src/edid.c`).
-//! - [`pump`]: when to poll, re-check and rescan (`src/service.c`, D17), the
-//!   DP IRQ filter and when the pump work runs next.
+//! DisplayPort and CEC tunneling:
+//! - [`dpcd`]: DPCD register map and the rule-1 write window.
+//! - [`aux`]: chunked AUX reads/writes with retries over an [`aux::AuxBackend`].
+//! - [`tunnel`]: CEC tunneling registers and the per-display DPCD probe.
+//! - [`edid`]: CEC physical address.
+//! - [`pump`]: when to poll, re-check and rescan (D17), the DP IRQ filter and when the pump work
+//!   runs next.
 //! - [`scan`]: what the display scan remembers between scans (display list, probed displays).
 //! - [`attach`]: which GPUs are set up as RM attaches them, and the waiting state at boot (D21).
 //! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h`, the module ↔ helper interface.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! GPU attach bookkeeping and the waiting state of the in-kernel RM backend
-//! (tracker D21, boot ordering).
+//! GPU attach bookkeeping and the waiting state of the engine (tracker D21,
+//! boot ordering).
 
 use crate::shared::attach::*;
 

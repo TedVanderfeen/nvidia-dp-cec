@@ -7,8 +7,7 @@ use crate::logic::gpu_access::*;
 fn parameter_values() {
     assert_eq!(GpuAccess::parse(b"kernel"), Some(GpuAccess::Kernel));
     assert_eq!(GpuAccess::parse(b"userspace"), Some(GpuAccess::Userspace));
-    // The old `backend` values (no alias), the removed integer values and "auto" are errors, as
-    // is anything inexact.
+    // "rm", "helper", integers and "auto" are errors, as is anything inexact.
     for bad in [
         &b"rm"[..], b"helper", b"0", b"1", b"2", b"auto", b"", b"KERNEL", b"kernel\n", b" kernel",
         b"user", b"userspaces",

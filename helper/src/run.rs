@@ -70,9 +70,9 @@ pub(crate) fn run(host: &UserHost) -> u8 {
     };
     let session = boxed_session(rm);
     let mut engine = boxed_engine::<IoctlRm>();
-    // GPUs first, as src/service.c does: with none usable, exit 2 before touching
-    // /dev/nvidia-dp-cec, so systemd's restarts while the driver comes up don't churn the
-    // control device. `IoctlRm` lists GPUs once at open, so none can appear later.
+    // GPUs first: with none usable, exit 2 before touching /dev/nvidia-dp-cec, so systemd's
+    // restarts while the driver comes up don't churn the control device. `IoctlRm` lists GPUs
+    // once at open, so none can appear later.
     if engine.attach_gpus(&session, host) == 0 {
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
         return 2;

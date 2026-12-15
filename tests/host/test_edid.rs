@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Port of tests/test_edid.c.
+//! The CEC physical address from the EDID (`shared/edid.rs`).
 
 use crate::shared::edid::*;
 

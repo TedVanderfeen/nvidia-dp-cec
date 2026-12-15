@@ -113,8 +113,7 @@ extern "C" {
     fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
 }
 
-/// `ioctl(fd, req, arg)`, retried on `EINTR` (`src/rm.c` `nv_ioctl`). Returns its non-negative
-/// result.
+/// `ioctl(fd, req, arg)`, retried on `EINTR`. Returns its non-negative result.
 ///
 /// # Safety
 ///
@@ -179,8 +178,8 @@ extern "C" fn on_terminate_signal(_sig: c_int) {
 }
 
 /// Has SIGINT and SIGTERM set the flag [`terminated`] reads, with `sa_flags = 0`: no
-/// `SA_RESTART` (as `src/service.c`), so a blocking `poll`, `read` or `ioctl` returns `EINTR` and
-/// the loops see the flag.
+/// `SA_RESTART`, so a blocking `poll`, `read` or `ioctl` returns `EINTR` and the loops see the
+/// flag.
 pub(crate) fn on_terminate() -> io::Result<()> {
     let sa = SigAction { handler: on_terminate_signal as extern "C" fn(c_int) as usize, mask: [0; 16], flags: 0, restorer: 0 };
     for sig in [SIGINT, SIGTERM] {

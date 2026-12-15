@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The pump's timing rules (src/service.c, tracker D17; review E3a, E4a, E4b).
+//! The pump's timing rules (`shared/pump.rs`, tracker D17; review E3a, E4a, E4b).
 
 use crate::shared::pump::*;
 

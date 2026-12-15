@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! The bodies of the `probe` and `test-tx` commands over any [`RmClient`] (`src/main.c`): the
-//! same `Session`, `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the
+//! The bodies of the `probe` and `test-tx` commands over any [`RmClient`]: the same `Session`,
+//! `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the
 //! loops are helper code. Uses only `crate::shared` and `std`: the host tests run these against
 //! `FakeRm` (design §3.1; no GPU needed).
 
@@ -28,7 +28,7 @@ pub(crate) struct Card {
     pub(crate) device_id: u16,
 }
 
-/// The `strerror()` text of an AUX error's errno (glibc), as the C helper printed it.
+/// The `strerror()` text of an AUX error's errno (glibc).
 pub(crate) fn strerror(e: AuxError) -> &'static str {
     match e {
         AuxError::Io => "Input/output error",
@@ -61,7 +61,7 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
 }
 
 /// `probe`: every GPU, its connected DisplayPort displays, their adapters and CEC tunnelling,
-/// read-only. The C helper's output minus its `DRM connector:` line (design §5.3, D24).
+/// read-only. No `DRM connector:` line: the module looks up connectors (design §5.3, D24).
 pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,
@@ -212,7 +212,7 @@ pub(crate) fn test_tx<R: RmClient, H: Host, W: Write>(
         u16::from_le_bytes(mask)
     )?;
 
-    // The last adapter operation failed (the C helper's `ret`).
+    // The last adapter operation failed.
     let mut failed = false;
     let mut answered = false;
     let enabled = tunnel::enable(&mut a, true, false)

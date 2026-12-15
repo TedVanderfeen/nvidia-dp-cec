@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-//! NVIDIA RM through `/dev/nvidiactl` (`src/rm.c`): [`IoctlRm`], the helper's [`RmClient`], whose
+//! NVIDIA RM through `/dev/nvidiactl`: [`IoctlRm`], the helper's [`RmClient`], whose
 //! calls are `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE` ioctls (NVOS54/64/00, `shared::rm::abi`), plus the
 //! ioctl-only ABI: card info, the RM API version check, GPU attach, `/dev/nvidiaN` registration
 //! and OS events (AGENTS.md rule 4).
 //!
 //! Declarations mirror NVIDIA open-gpu-kernel-modules (MIT); paths are relative to that tree.
 //! Every struct here is byte-identical in tags 535.247.01, 550.163.01, 570.195.03, 580.105.08,
-//! 590.48.01 and 620.85.02 (tracker F3, D15; formerly `include/nvrm/nvrm.h`). `NVOS64_PARAMETERS`
-//! gained `paramsSize` in 535.43.02, so 535 is the minimum driver branch ([`MIN_DRIVER_MAJOR`]).
+//! 590.48.01 and 620.85.02 (tracker F3, D15). `NVOS64_PARAMETERS` gained `paramsSize` in
+//! 535.43.02, so 535 is the minimum driver branch ([`MIN_DRIVER_MAJOR`]).
 //! Layouts are LP64 (x86_64, aarch64); every struct has a size assertion.
 
 use std::fs::{File, OpenOptions};
@@ -247,9 +247,9 @@ impl Calls {
     }
 }
 
-/// An RM client on `/dev/nvidiactl` (`src/rm.c` `rm_open`): driver version, RM API version check,
-/// card info, every listed GPU attached to the fd (once per fd, nv.c 620.85.02), the client, and
-/// optionally OS events on the same fd.
+/// An RM client on `/dev/nvidiactl`: driver version, RM API version check, card info, every
+/// listed GPU attached to the fd (once per fd, nv.c 620.85.02), the client, and optionally OS
+/// events on the same fd.
 pub(crate) struct IoctlRm {
     ctl: File,
     h_client: u32,

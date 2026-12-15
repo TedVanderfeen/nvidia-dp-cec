@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Adapter bookkeeping of the in-kernel RM backend's display scan: the
-//! adapter name and physical address the helper derives (`src/service.c`
-//! `add_adapter()`, `rescan()`), when an adapter is registered relative to its
-//! DRM connector ([`Slot::seen`]), and when an adapter whose display went away
-//! is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`).
+//! Adapter bookkeeping of the display registration, for both GPU access
+//! paths: the adapter name and physical address, when an adapter is registered
+//! relative to its DRM connector ([`Slot::seen`]), and when an adapter whose
+//! display went away is unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`).
 //!
 //! # Connector info
 //!
@@ -40,7 +39,7 @@ pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
 pub(crate) const UNREGISTER_DELAY_MS: u64 = 1000;
 
 /// The CEC physical address in `edid`, or invalid if there is no EDID or no
-/// HDMI Vendor-Specific Data Block (`rescan()` in `src/service.c`).
+/// HDMI Vendor-Specific Data Block.
 pub(crate) fn phys_addr(edid: &[u8]) -> u16 {
     edid::phys_addr(edid).unwrap_or(PHYS_ADDR_INVALID)
 }

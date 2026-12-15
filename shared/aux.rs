@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Native DisplayPort AUX reads and writes of any length, ported from
-//! `src/aux.c`/`src/aux.h`.
+//! Native DisplayPort AUX reads and writes of any length.
 //!
 //! Built on an [`AuxBackend`] that performs single transactions of 1..=16
 //! bytes (one RM call each, AGENTS.md rule 2). Handles chunking, partial
 //! replies and DEFER/timeout retries; every transaction is independent, no
 //! state is held between them.
 //!
-//! On top of `src/aux.c`, [`write`] refuses anything outside the CEC tunneling
-//! block `0x3000`–`0x30FF` (AGENTS.md rule 1) with [`AuxError::Inval`].
+//! [`write`] refuses anything outside the CEC tunneling block `0x3000`–`0x30FF`
+//! (AGENTS.md rule 1) with [`AuxError::Inval`].
 
 use super::dpcd;
 use super::rm::abi::{
@@ -45,7 +44,7 @@ pub(crate) struct AuxReply {
     pub(crate) retry_ms: u32,
 }
 
-/// One AUX channel (one display). Mirrors `struct aux_ops` in `src/aux.h`.
+/// One AUX channel (one display).
 pub(crate) trait AuxBackend {
     /// One native AUX transaction, `data.len()` in 1..=16; reads fill `data`.
     /// `status` = RM status ([`NV_OK`] when the transaction ran), `reply_type`
@@ -68,7 +67,7 @@ pub(crate) enum AuxError {
 }
 
 impl AuxError {
-    /// The negative errno `src/aux.c` returns: `-EIO`, `-ETIMEDOUT`, `-EINVAL`.
+    /// The negative errno: `-EIO`, `-ETIMEDOUT`, `-EINVAL`.
     pub(crate) const fn to_errno(self) -> i32 {
         match self {
             AuxError::Io => -5,

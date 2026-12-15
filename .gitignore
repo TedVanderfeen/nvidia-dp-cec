@@ -1,7 +1,5 @@
 /build/
 *.o
-*.a
-*.so
 *.ko
 *.mod*
 .*.cmd

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0 OR MIT
 # nvidia-dp-cec.ko: C shim (shim.c) plus the Rust crate root nvidia_dp_cec.rs
-# with its submodules (logic/, rm/). Build through the Makefile next to this
+# with its submodules (logic/, rm/, ../shared/). Build through the Makefile next to this
 # file: Rust needs the exact rustc build of the target kernel (tracker F18).
 obj-m := nvidia-dp-cec.o
 nvidia-dp-cec-y := shim.o nvidia_dp_cec.o

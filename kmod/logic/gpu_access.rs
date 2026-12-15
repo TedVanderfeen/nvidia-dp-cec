@@ -21,8 +21,7 @@ pub(crate) enum GpuAccess {
 }
 
 impl GpuAccess {
-    /// Exactly `kernel` or `userspace`; `None` for anything else (no alias for the old
-    /// `backend` values).
+    /// Exactly `kernel` or `userspace`; `None` for anything else.
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
         match value {
             b"kernel" => Some(GpuAccess::Kernel),

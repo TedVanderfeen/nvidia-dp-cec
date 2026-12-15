@@ -7,8 +7,8 @@
 //!   Tests: `FakeRm`.
 //! - [`RmClient`]: an RM client, a call path for client-level controls plus GPU enumeration,
 //!   opening and how events reach its shell.
-//! - [`EventKind`], [`EventTarget`]: the two RM notifications the backends subscribe to and the
-//!   event object a client allocates for one.
+//! - [`EventKind`], [`EventTarget`]: the two RM notifications both GPU access paths subscribe to
+//!   and the event object a client allocates for one.
 //! - [`parse_major`]: the major of a driver version string.
 //! - [`abi`]: the RM structs and ids both call paths use.
 //! - [`gpu`]: one GPU over any client: display discovery, the RM EDID cache, the AUX channel
