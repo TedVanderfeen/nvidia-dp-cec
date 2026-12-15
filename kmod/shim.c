@@ -349,6 +349,10 @@ int nvdpcec_shim_drm_find_connector(u32 pci_domain, u32 pci_bus, u32 pci_devfn,
 	if (!minor)
 		return -ENODEV;
 	drm = minor->dev;
+	if (!edid_len) {
+		drm_dev_put(drm);
+		return -ENOENT;
+	}
 
 	/*
 	 * edid_blob_ptr is what the connector's sysfs "edid" file shows (as
