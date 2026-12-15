@@ -1,0 +1,143 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Usage: tools/kernel-rustc.sh KDIR
+#
+# Prints the path of a rustc that is the identical build the kernel in KDIR
+# (its headers, with .config) was built with: the kernel's Rust metadata only
+# loads with that exact build (tracker F18, AGENTS.md rule 7).
+#
+#  - If the system rustc reports exactly CONFIG_RUSTC_VERSION_TEXT, prints it.
+#  - For "(Arch Linux rust 1:X-N)" kernels, downloads the matching rust package
+#    (and, unless the system has the same LLVM, the llvm-libs package it was
+#    built against) from archive.archlinux.org, extracts it without installing
+#    into ${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/X-N and prints
+#    a wrapper there that sets LD_LIBRARY_PATH.
+#  - Fails otherwise.
+#
+# Needs: POSIX sh, curl, zstd, tar. Messages go to stderr; stdout is the path.
+
+set -eu
+
+ARCHIVE=https://archive.archlinux.org/packages
+ARCH=x86_64
+
+die() {
+	printf 'kernel-rustc: %s\n' "$*" >&2
+	exit 1
+}
+
+say() {
+	printf 'kernel-rustc: %s\n' "$*" >&2
+}
+
+[ $# -eq 1 ] || die "usage: $0 KDIR"
+kdir=$1
+config=$kdir/.config
+[ -r "$config" ] || die "$config not found (KDIR must be a configured kernel build or header tree)"
+
+# value of a CONFIG_ string or integer option, quotes removed
+config_value() {
+	sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$config"
+}
+
+want_text=$(config_value CONFIG_RUSTC_VERSION_TEXT)
+want_llvm=$(config_value CONFIG_RUSTC_LLVM_VERSION)
+[ -n "$want_text" ] || die "$config has no CONFIG_RUSTC_VERSION_TEXT: the kernel was built without Rust support (CONFIG_RUST)"
+
+# as the kernel Makefile computes RUSTC_VERSION_TEXT ('#' removed)
+version_text() {
+	"$1" --version 2>/dev/null | tr -d '#'
+}
+
+# as scripts/rustc-llvm-version.sh computes CONFIG_RUSTC_LLVM_VERSION
+llvm_version() {
+	"$1" --version --verbose 2>/dev/null |
+		sed -n 's/^LLVM version: \([0-9]*\)\.\([0-9]*\)\.\([0-9]*\).*/\1 \2 \3/p' |
+		{ read -r a b c && echo $((10000 * a + 100 * b + c)); }
+}
+
+if sys=$(command -v rustc) && [ "$(version_text "$sys")" = "$want_text" ]; then
+	printf '%s\n' "$sys"
+	exit 0
+fi
+
+# "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)" -> 1:1.100.1-1
+pkgver=$(printf '%s\n' "$want_text" | sed -n 's/^rustc .* (Arch Linux rust \([0-9][0-9.:]*-[0-9][0-9.]*\))$/\1/p')
+[ -n "$pkgver" ] || die "the kernel in $kdir was built with '$want_text';
+  only Arch Linux rustc builds can be fetched automatically. Install that exact
+  rustc build and pass its path as RUSTC=... (the kernel's Rust metadata does not
+  load with any other build, not even the same upstream version)."
+[ "$(uname -m)" = "$ARCH" ] || die "archive.archlinux.org only has $ARCH packages (this host: $(uname -m))"
+for tool in curl zstd tar; do
+	command -v "$tool" >/dev/null || die "$tool is required to fetch the kernel's rustc"
+done
+
+ver=${pkgver#*:}
+cache=${XDG_CACHE_HOME:-${HOME:?}/.cache}/nvidia-dp-cec/toolchains
+dir=$cache/$ver
+case $dir in
+*[!A-Za-z0-9/._+-]*) die "unsupported characters in toolchain path '$dir' (set XDG_CACHE_HOME)" ;;
+esac
+
+# fetch NAME FILE DEST MEMBERS...: download $ARCHIVE/<n>/NAME/FILE and extract
+# MEMBERS into DEST, atomically (DEST appears complete or not at all)
+fetch() {
+	name=$1 file=$2 dest=$3
+	shift 3
+	[ -d "$dest" ] && return 0
+	first=$(printf %.1s "$name")
+	url=$ARCHIVE/$first/$name/$(printf '%s' "$file" | sed 's/:/%3A/g')
+	tmp=$(mktemp -d "$dir/.tmp.XXXXXX")
+	say "fetching $url"
+	if ! curl -fL --retry 3 --proto '=https' -sS -o "$tmp/pkg.tar.zst" "$url"; then
+		rm -rf "$tmp"
+		die "download failed: $url"
+	fi
+	mkdir "$tmp/root"
+	if ! zstd -dcq "$tmp/pkg.tar.zst" | tar -xf - -C "$tmp/root" "$@"; then
+		rm -rf "$tmp"
+		die "extracting $file failed"
+	fi
+	# a concurrent run may have finished first; keep its copy
+	[ -d "$dest" ] || mv "$tmp/root" "$dest"
+	rm -rf "$tmp"
+}
+
+mkdir -p "$dir"
+fetch rust "rust-$pkgver-$ARCH.pkg.tar.zst" "$dir/rust" .BUILDINFO usr/bin/rustc usr/lib
+rustc=$dir/rust/usr/bin/rustc
+libpath=$dir/rust/usr/lib
+
+# The package links the system libLLVM; use the exact llvm-libs it was built
+# against (.BUILDINFO) unless the system has the same LLVM release.
+llvmver=$(sed -n "s/^installed = llvm-libs-\(.*\)-$ARCH\$/\1/p" "$dir/rust/.BUILDINFO")
+[ -n "$llvmver" ] || die "$dir/rust/.BUILDINFO does not name the llvm-libs build"
+llvm_canon=$(printf '%s\n' "${llvmver%-*}" | { IFS=. read -r a b c && echo $((10000 * a + 100 * b + c)); })
+[ -z "$want_llvm" ] || [ "$llvm_canon" = "$want_llvm" ] ||
+	die "rust $pkgver was built against llvm-libs $llvmver, but the kernel says LLVM $want_llvm"
+sysllvm=$(pacman -Q llvm-libs 2>/dev/null | sed -n 's/^llvm-libs \(.*\)-[^-]*$/\1/p')
+if [ "$sysllvm" != "${llvmver%-*}" ] || [ -d "$dir/llvm" ]; then
+	fetch llvm-libs "llvm-libs-$llvmver-$ARCH.pkg.tar.zst" "$dir/llvm" usr/lib
+	libpath=$libpath:$dir/llvm/usr/lib
+fi
+
+wrapper=$dir/rustc
+tmp=$(mktemp "$dir/.rustc.XXXXXX")
+cat >"$tmp" <<EOF
+#!/bin/sh
+# rustc $pkgver from the Arch Linux Archive, for kernels built with it
+# (generated by nvidia-dp-cec tools/kernel-rustc.sh)
+LD_LIBRARY_PATH=$libpath\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH
+exec $rustc "\$@"
+EOF
+chmod 755 "$tmp"
+mv -f "$tmp" "$wrapper"
+
+got=$(version_text "$wrapper")
+[ "$got" = "$want_text" ] || die "$wrapper reports '$got', expected '$want_text'"
+got=$(llvm_version "$wrapper") || got=none
+[ -z "$want_llvm" ] || [ "$got" = "$want_llvm" ] ||
+	die "$wrapper uses LLVM $got, the kernel expects $want_llvm"
+printf '%s\n' "$wrapper"
