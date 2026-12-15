@@ -45,21 +45,31 @@ Details: [`docs/development.md`](docs/development.md#architecture).
 
 ## Status
 
-**Migration in progress:** the code is moving to one shared Rust
-implementation for the module and the helper, a new module ↔ helper interface
-and one packaging pipeline, as approved in
-[`docs/reports/oo-design-76859d7.md`](docs/reports/oo-design-76859d7.md). The
-documentation describes the result.
+The current code (one shared Rust implementation for the module and the
+helper, uapi v2, one packaging pipeline) is partly re-verified on hardware.
 
 |Part|State|
 |---|---|
-|Kernel module, RM backend|Ran on the test rig (below) before the review's efficiency changes (one 15-byte register read per check, IRQ filtering and coalescing, no re-probing of known displays); those are host-tested only|
-|Kernel module, helper backend, and the helper|Ran on the test rig with the earlier C helper, before its efficiency changes. The Rust helper and the module's new helper interface are planned, not yet run on hardware|
-|SteamOS install|The earlier install script installed, updated in place, survived a reboot and uninstalled on the test rig. The package-based installer is planned, not yet run on hardware|
-|Arch packages|The earlier packages built and their DKMS build passed; never installed on a machine. The automatic in-place module swap on upgrade is planned|
+|Kernel module, kernel GPU access|Runs on the test rig (below). Not yet rechecked with the current code: standby and wake, TV power cycle, HDMI replug, remote keys, suspend/resume, unload and idle CPU|
+|Kernel module, userspace GPU access, and the helper|Not yet run on hardware with the current code: the Rust helper and the module's uapi v2 interface. The earlier C helper ran on the test rig (below)|
+|SteamOS install|The package-based installer upgraded the test rig's earlier install (below). Re-running it, switching the GPU access path, uninstalling and rebooting are not yet checked with it; the earlier install script did all of these|
+|Arch packages|The packages build and their tests pass; never installed on a machine, so the DKMS build from them and the in-place module swap on upgrade are untested|
 
 Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
-CH7218 adapter, TCL TV), with the RM backend unless noted:
+CH7218 adapter, TCL TV) with the current code and kernel GPU access:
+
+- The SteamOS installer replaced the earlier install: it removed the old
+  files, reloaded the module, and cecd and TV volume came back on their own.
+- `/dev/cec0` appears with the right DRM connector and physical address, and
+  the module loads without warnings.
+- `cec-ctl`: a logical address is claimed, monitor-all works, and queries to
+  the TV (power status, OSD name, CEC version) get answers in 19–53 ms.
+- Idle CPU: about 0.16 % of one CPU core in a 5 s sample; the full
+  measurement is still to do.
+
+Verified on the same rig with earlier builds (before the shared
+implementation and the review's efficiency changes), with kernel GPU access
+unless noted:
 
 - `/dev/cec0` appears with the right DRM connector and physical address; the
   kernel claims a logical address and answers the TV's queries.
@@ -74,19 +84,18 @@ CH7218 adapter, TCL TV), with the RM backend unless noted:
 - TV volume from Steam's slider, through `cec-audio-control` and the
   WirePlumber drop-in.
 - Replugging the HDMI cable: the adapter comes back with its DRM connector.
-- The helper backend, with the C helper: the same queries and remote keys
-  work; restarting the helper within 5 s keeps `/dev/cec0`.
-- Idle CPU: about 0.22 % of one CPU core on the RM backend, waking on
+- Userspace GPU access with the earlier C helper: the same queries and
+  remote keys work; restarting the helper within 5 s keeps `/dev/cec0`.
+- Idle CPU: about 0.22 % of one CPU core with kernel GPU access, waking on
   DisplayPort IRQ events (0.23 % with the C helper).
-- Installed with the SteamOS script, the module loads at boot and cecd picks
-  it up without any manual step.
+- Installed with the earlier SteamOS script, the module loads at boot and
+  cecd picks it up without any manual step.
 
-Not yet checked: the review's efficiency changes and everything the migration
-changes (the re-verification list in the design report, §12);
-`cec-compliance`; long-running use; link
-retraining; the closed driver; drivers 535–550; more than one GPU; the
-polling fallback for adapters without DisplayPort IRQ events; loading before
-nvidia-drm has opened the GPU; the rebuild after a SteamOS update.
+Not yet checked: the rest of the design report's re-verification list
+(§12); `cec-compliance`; long-running use; link retraining; the closed driver;
+drivers 535–550; more than one GPU; the polling fallback for adapters
+without DisplayPort IRQ events; loading before nvidia-drm has opened the
+GPU; the rebuild after a SteamOS update.
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
