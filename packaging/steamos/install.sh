@@ -160,8 +160,17 @@ say "backend: $BACKEND ($REASON)"
 depends=$(modinfo -F depends "$KO" | tr , ' ')
 softdeps=$(modinfo -F softdep "$KO" | softdep_pre)
 resolve_desktop_user
-if secure_boot_enabled && [ -z "$SIGN_KEY" ]; then
-	say "warning: Secure Boot is on and the module is unsigned; a kernel that enforces signatures refuses it (--sign-key/--sign-cert, docs/install.md)"
+signature_policy "$KVER" "$KDIR"
+if [ "$SIG_POLICY" = required ] && [ -n "$SIGN_KEY" ]; then
+	say "module signatures are required ($SIG_REASON): the kernel must trust $SIGN_CERT (mokutil --test-key)"
+elif [ "$SIG_POLICY" = required ]; then
+	msg="the kernel refuses unsigned modules ($SIG_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
+	if [ "$SIG_LIVE" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+		die "$msg"
+	fi
+	say "warning: $msg"
+elif [ "$SIG_POLICY" = taint ] && [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
+	say "the module is unsigned and loads with a kernel taint (E): $SIG_REASON"
 fi
 
 # --- install -----------------------------------------------------------------

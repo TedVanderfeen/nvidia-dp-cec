@@ -68,9 +68,10 @@ says the helper backend applies.
 Arch's dkms hooks build the module for every installed kernel with
 `CONFIG_RUST=y` and again on each kernel update (kernels without Rust are
 skipped). The build uses the kernel's exact rustc: `tools/kernel-rustc.sh`
-fetches it into `/var/cache/nvidia-dp-cec/toolchains/` (about 400 MB per
-rustc release), checks the package signatures against pacman's keyring, and
-deletes the toolchains no installed kernel needs any more.
+extracts it into `/var/cache/nvidia-dp-cec/toolchains/` (about 400 MB per
+rustc release) from pacman's package cache, or from the Arch Linux Archive
+when the cache lacks it, checks the package signatures against pacman's
+keyring, and deletes the toolchains no installed kernel needs any more.
 
 Remove with `sudo pacman -R nvidia-dp-cec-helper nvidia-dp-cec-dkms` (also
 deletes `/var/cache/nvidia-dp-cec`). The loaded module stays until reboot or
@@ -83,11 +84,18 @@ the exact rustc build that built the kernel, and the mainstream distributions
 do not provide both yet:
 
 - **Fedora, Bazzite:** `kernel-devel` ships no `rust/*.rmeta`, so
-  out-of-tree Rust modules cannot build (tracker F38); Bazzite also needs
-  Fedora's rustc fetched from Koji (F40).
-- **Debian, Ubuntu:** whether the headers packages carry the Rust metadata
-  and a matching versioned `rustc-X.Y` is installable is unchecked (the
-  review's K1 in `docs/reports/review-75bd5f9.md`).
+  out-of-tree Rust modules cannot build (tracker F38). `kernel-rustc.sh`
+  fetches the kernel's rustc from Fedora's Koji, but the metadata has to be
+  rebuilt from the kernel sources for every kernel (F39).
+- **Ubuntu:** 26.04's kernel (7.0) has Rust; `linux-lib-rust-<release>`
+  carries the metadata and `rustc-1.93` is the kernel's rustc
+  (`kernel-rustc.sh` finds it, or fetches it with `apt-get download`). The
+  module builds against `7.0.0-48-generic` that way, but has not been
+  loaded on Ubuntu, and there is no package yet: build it by hand
+  ([`building.md`](building.md)) with `linux-headers-$(uname -r)` and
+  `linux-lib-rust-$(uname -r)` installed. With Secure Boot, Ubuntu's kernel
+  requires signed modules (below).
+- **Debian:** unchecked.
 - **Kodi distributions (LibreELEC, CoreELEC, OSMC):** no Rust kernel (F43,
   F44).
 
@@ -186,14 +194,30 @@ Removing the package stops and disables it, which removes the drop-in.
 
 ## Secure Boot
 
-With Secure Boot, a kernel that enforces module signatures (lockdown in
-`integrity` mode, `module.sig_enforce=1` or `CONFIG_MODULE_SIG_FORCE`)
-refuses unsigned modules. Check with `mokutil --sb-state` and
-`cat /sys/kernel/security/lockdown`. Many distributions turn lockdown on
-with Secure Boot; Arch's and CachyOS's kernels do not. SteamOS's kernel
-(7.2.15-valve1) is built with `CONFIG_MODULE_SIG=y` but neither
-`CONFIG_MODULE_SIG_FORCE` nor lockdown (`CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y`),
-so it loads unsigned modules (and taints).
+A kernel either requires module signatures or loads unsigned modules and
+marks itself tainted (taint flag `E`, bit 13 of `/proc/sys/kernel/tainted`).
+It requires them, refusing unsigned modules and modules signed with a key
+it does not trust, when:
+
+- `module.sig_enforce` is on (`cat /sys/module/module/parameters/sig_enforce`
+  prints `Y`): kernels built with `CONFIG_MODULE_SIG_FORCE`, booted with
+  `module.sig_enforce=1`, or with Secure Boot on and an IMA architecture
+  policy (`CONFIG_IMA_ARCH_POLICY`: Bazzite, Ubuntu); or
+- kernel lockdown is in `integrity` or `confidentiality` mode
+  (`cat /sys/kernel/security/lockdown`). Kernels built with
+  `CONFIG_LOCK_DOWN_IN_SECURE_BOOT` (Ubuntu) turn it on with Secure Boot.
+
+Secure Boot alone (`mokutil --sb-state`) does not decide it: Arch's,
+CachyOS's and SteamOS's kernels have neither, so they load unsigned
+modules, tainting, with Secure Boot on. SteamOS's kernel (7.2.15-valve1)
+has `CONFIG_MODULE_SIG=y` but neither `CONFIG_MODULE_SIG_FORCE` nor lockdown
+(`CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y`).
+
+The SteamOS script and `nvidia-dp-cec-check` check this. For the running
+kernel they read the two files above; for another kernel they go by its
+`.config` and the Secure Boot state, which misses boot parameters. The
+SteamOS script stops before installing an unsigned module that the running
+kernel would refuse; `nvidia-dp-cec-check` warns about one.
 
 To sign, create a Machine Owner Key once and enroll it:
 

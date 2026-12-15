@@ -177,11 +177,6 @@ copy_sources() {
 		xargs -0 cp --parents -t "$dest")
 }
 
-secure_boot_enabled() {
-	local f=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
-	[ -r "$f" ] && [ "$(od -An -tu1 -j4 -N1 "$f" | tr -d ' ')" = 1 ]
-}
-
 # sign_hash KDIR: the kernel's module signature hash
 sign_hash() {
 	local hash
