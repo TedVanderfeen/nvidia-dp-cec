@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+
+//! In-kernel RM backend: the module does the DP AUX I/O itself through [`crate::rm`], with the
+//! helper's behaviour (`src/service.c`, `src/discover.c`) and `drm_dp_cec.c`'s CEC callbacks.
+//!
+//! # Discovery
+//!
+//! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`]: every connected DP
+//! display of every GPU is probed ([`tunnel::probe`]); a CEC-capable one gets an adapter, keyed
+//! by (GPU, display id) like the helper's key. Its DRM connector is looked up from the RM EDID
+//! when the adapter is registered; while the GPU has no DRM card yet (`ENODEV`) registration
+//! waits for a later scan. The physical address comes from the RM EDID and is invalid while the
+//! display is gone or has no EDID. An adapter whose display stays missing (disconnected, no
+//! longer CEC-capable, unreadable) for [`discover::UNREGISTER_DELAY_MS`] is unregistered; one
+//! whose CEC capabilities change is registered again (`drm_dp_cec_attach()`).
+//!
+//! # Event flow
+//!
+//! RM's DP IRQ and hotplug callbacks ([`EventSink`]) set an atomic flag and pull the pump work
+//! forward. The pump work ([`RmBackend::pump`]) runs [`Pump::begin`], then scans, polls every
+//! enabled adapter ([`tunnel::poll`]: received messages and transmit results go to the CEC
+//! framework), fails expired or aborted transmits, re-arms adapters that lost their state
+//! ([`tunnel::ensure_state`]), reports the poll to [`Pump::polled`] (fallback to polling) and
+//! schedules itself at [`Pump::next_wake`]. CEC callbacks that change the pump's activity
+//! (enable, transmit) pull it forward too.
+//!
+//! # Locking
+//!
+//! Lock order: `State` (pump work only) → [`Adapter::io`] → the GPU's RM stack mutex (inside
+//! [`crate::rm`]). The CEC framework calls the `nvdpcec_rs_adap_*` callbacks with its adapter
+//! lock held; they take only `io` (then the RM stack). Hence:
+//! - [`Cec`] methods (which take the framework's adapter lock) and dropping a [`Cec`] are called
+//!   with at most `State` held, never `io`;
+//! - the CEC callbacks never take `State`;
+//! - [`EventSink`] runs in RM's event dispatch with RM's GPU lock held, possibly on a thread
+//!   inside one of our own RM calls: it takes no lock at all, only atomics and
+//!   `mod_delayed_work()`.
+//!
+//! # Teardown
+//!
+//! [`RmBackend::stop`]: stop and cancel the pump work, unregister every adapter and idle it,
+//! drop the [`Rm`] (frees the RM client, after which no callback runs), cancel once more.
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
+use kernel::ffi::c_int;
+use kernel::new_mutex;
+use kernel::prelude::*;
+use kernel::sync::{Arc, Mutex};
+use kernel::time::{Instant, Monotonic};
+use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
+
+use crate::logic::discover::{self, name_str, Presence};
+use crate::logic::pump::{self, Activity, AdapterClock, Pump};
+use crate::logic::tunnel::{self, Control, Probe};
+use crate::logic::uapi::{
+    NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_TX_ERROR,
+};
+use crate::logic::{aux::AuxError, edid};
+use crate::rm::{EventSink, Gpu, OpenError, PciAddr, Rm};
+use crate::shim::{self, Cec, CecDesc};
+use crate::wq::{Borrowed, Queue};
+
+/// `0000:01:00.0`.
+struct Pci(PciAddr);
+
+impl core::fmt::Display for Pci {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let p = self.0;
+        write!(f, "{:04x}:{:02x}:{:02x}.{:x}", p.domain, p.bus, p.devfn >> 3, p.devfn & 7)
+    }
+}
+
+/// `2.0.0.0`.
+struct PhysAddr(u16);
+
+impl core::fmt::Display for PhysAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let p = self.0;
+        write!(f, "{:x}.{:x}.{:x}.{:x}", p >> 12, (p >> 8) & 0xf, (p >> 4) & 0xf, p & 0xf)
+    }
+}
+
+fn aux_err(e: AuxError) -> Error {
+    Error::from_errno(e.to_errno())
+}
+
+/// The backend: RM session, adapters and the pump work.
+#[pin_data]
+pub(crate) struct RmBackend {
+    #[pin]
+    work: DelayedWork<RmBackend>,
+    #[pin]
+    state: Mutex<State>,
+    /// Written only while no reader can exist: in [`RmBackend::start`] before `ready`, and in
+    /// [`RmBackend::stop`] after `stopping` is set, the work cancelled and every adapter
+    /// unregistered. Read by the pump work (after checking both flags) and by the CEC callbacks
+    /// of registered adapters.
+    rm: UnsafeCell<Option<Rm>>,
+    wq: Queue,
+    t0: Instant<Monotonic>,
+    irq: AtomicBool,
+    hotplug: AtomicBool,
+    ready: AtomicBool,
+    stopping: AtomicBool,
+}
+
+// SAFETY: `rm` is only written when no other thread can access it (see the field); every other
+// field is `Sync`.
+unsafe impl Sync for RmBackend {}
+// SAFETY: as above; `Rm` is `Send`.
+unsafe impl Send for RmBackend {}
+
+impl_has_delayed_work! {
+    impl HasDelayedWork<Self> for RmBackend { self.work }
+}
+
+impl WorkItem for RmBackend {
+    type Pointer = Borrowed<Self>;
+
+    fn run(this: Borrowed<Self>) {
+        this.pump();
+    }
+}
+
+impl EventSink for RmBackend {
+    fn dp_irq(&self, _gpu: usize, _display_id: u32) {
+        // The display id is only a hint: the pump polls every enabled adapter.
+        self.irq.store(true, Ordering::Release);
+        self.kick();
+    }
+
+    fn hotplug(&self, _gpu: usize) {
+        self.hotplug.store(true, Ordering::Release);
+        self.kick();
+    }
+}
+
+/// Pump state and adapters; owned by the pump work.
+struct State {
+    pump: Pump,
+    entries: KVec<Entry>,
+}
+
+/// A CEC-capable display, registered or waiting to be.
+struct Entry {
+    gpu: usize,
+    display_id: u32,
+    /// `NVDPCEC_CAP_*` of the registered adapter.
+    caps: u32,
+    reg: Option<Registered>,
+    /// Physical address last given to the framework.
+    pa: u16,
+    presence: Presence,
+    seen: bool,
+    /// Last registration error logged, so that a retry every scan logs it once.
+    last_err: Option<Error>,
+}
+
+struct Registered {
+    // Dropped first: the adapter is unregistered before its callback data is freed.
+    cec: Cec,
+    adapter: Pin<KBox<Adapter>>,
+}
+
+/// The `priv` of a registered adapter's CEC callbacks.
+#[pin_data]
+struct Adapter {
+    backend: NonNull<RmBackend>,
+    gpu: usize,
+    display_id: u32,
+    name: [u8; discover::NAME_LEN],
+    #[pin]
+    io: Mutex<Io>,
+}
+
+// SAFETY: `backend` outlives every adapter (they are unregistered in `RmBackend::stop` before the
+// backend is freed) and is only used through `&RmBackend`, which is `Sync`.
+unsafe impl Send for Adapter {}
+// SAFETY: as above; `io` is a mutex.
+unsafe impl Sync for Adapter {}
+
+/// Tunneling state the framework asked for, and its timing (`src/service.c` `struct adapter`).
+struct Io {
+    ctl: Control,
+    clock: AdapterClock,
+    /// Tunneling was disabled with a transmit pending: report it as failed (from the pump work,
+    /// since a callback must not report synchronously).
+    tx_abort: bool,
+    poll_errors: u32,
+}
+
+/// What one adapter's turn in the pump produced, delivered after `io` is released.
+struct Serviced {
+    rx: Option<tunnel::Event>,
+    tx: Option<u32>,
+    found: bool,
+}
+
+impl RmBackend {
+    /// Opens RM and starts the pump. Logs why if RM is unusable.
+    pub(crate) fn start() -> Result<Arc<Self>, OpenError> {
+        let wq = Queue::new().map_err(OpenError::Rm)?;
+        let this = Arc::pin_init(
+            pin_init!(RmBackend {
+                work <- new_delayed_work!("nvidia_dp_cec_pump"),
+                state <- new_mutex!(State { pump: Pump::new(false), entries: KVec::new() }),
+                rm: UnsafeCell::new(None),
+                wq,
+                t0: Instant::now(),
+                irq: AtomicBool::new(false),
+                hotplug: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                stopping: AtomicBool::new(false),
+            }),
+            GFP_KERNEL,
+        )
+        .map_err(OpenError::Rm)?;
+
+        let sink: Arc<dyn EventSink> = this.clone();
+        let rm = match Rm::open(sink) {
+            Ok(rm) => rm,
+            Err(e) => {
+                // Callbacks during the failed open may have queued the work (which returns early
+                // while not ready); RM is gone now, so nothing queues it again.
+                this.stopping.store(true, Ordering::SeqCst);
+                this.wq.cancel(&this.work);
+                return Err(e);
+            }
+        };
+
+        let (mut irq_all, mut hotplug_all) = (true, true);
+        for gpu in rm.gpus() {
+            let (irq, hotplug) = gpu.events_armed();
+            irq_all &= irq;
+            hotplug_all &= hotplug;
+            pr_info!(
+                "GPU {} (RM id {:#x}): DP IRQ events {}, hotplug events {}\n",
+                format_args!("{}", Pci(gpu.pci())),
+                gpu.gpu_id(),
+                if irq { "armed" } else { "unavailable" },
+                if hotplug { "armed" } else { "unavailable" }
+            );
+        }
+        {
+            let mut st = this.state.lock();
+            st.pump = Pump::new(irq_all);
+            pr_info!(
+                "using the in-kernel RM backend (NVIDIA driver {}, {} GPU(s)); {}{}\n",
+                rm.driver_version(),
+                rm.gpus().len(),
+                if st.pump.irq_mode() {
+                    "waking on DisplayPort IRQ events"
+                } else {
+                    "polling every 20 ms while tunneling is enabled"
+                },
+                if hotplug_all { "" } else { "; rescanning every 5 s" }
+            );
+        }
+        // SAFETY: not ready yet: the pump work returns before reading `rm`, and no adapter (so no
+        // CEC callback) exists.
+        unsafe { *this.rm.get() = Some(rm) };
+        this.ready.store(true, Ordering::Release);
+        this.kick();
+        Ok(this)
+    }
+
+    /// Stops the pump, unregisters every adapter and closes RM.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wq.cancel(&self.work);
+        let entries = core::mem::replace(&mut self.state.lock().entries, KVec::new());
+        if let Some(rm) = self.rm() {
+            for e in entries {
+                if let Some(reg) = e.reg {
+                    Self::unregister(rm, reg, true);
+                }
+            }
+        }
+        self.ready.store(false, Ordering::SeqCst);
+        // SAFETY: `stopping` is set and the work cancelled (a run queued since returns early), and
+        // no adapter is registered, so nothing else reads `rm`.
+        let rm = unsafe { (*self.rm.get()).take() };
+        // Frees the RM client: no event callback runs after this.
+        drop(rm);
+        self.wq.cancel(&self.work);
+    }
+
+    /// The RM session, while ready (see the `rm` field).
+    fn rm(&self) -> Option<&Rm> {
+        // SAFETY: callers are the pump work after its flag checks, CEC callbacks of registered
+        // adapters and `stop` before it takes `rm`; no write happens concurrently (see the field).
+        unsafe { (*self.rm.get()).as_ref() }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(0)
+    }
+
+    /// Runs the pump work now. Lock-free: safe from RM's callbacks and the CEC callbacks.
+    fn kick(&self) {
+        if !self.stopping.load(Ordering::Acquire) {
+            self.wq.modify(&self.work, 0);
+        }
+    }
+
+    /// The pump work (module documentation, "Event flow").
+    fn pump(&self) {
+        if self.stopping.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rm) = self.rm() else {
+            return;
+        };
+        let mut st = self.state.lock();
+        let now = self.now_ms();
+        if self.hotplug.swap(false, Ordering::AcqRel) {
+            st.pump.request_scan();
+        }
+        let irq = self.irq.swap(false, Ordering::AcqRel);
+        let act = activity(&st.entries);
+        let due = st.pump.begin(now, act, irq);
+        if due.scan {
+            self.scan(rm, &mut st, now);
+        }
+
+        let mut found = false;
+        for e in st.entries.iter() {
+            let Some(reg) = &e.reg else {
+                continue;
+            };
+            let out = reg.adapter.service(rm, now, due.poll, due.check);
+            found |= out.found;
+            // `io` is released: the framework's adapter lock may be taken now.
+            if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
+                reg.cec.received(msg);
+            }
+            if let Some(status) = out.tx {
+                reg.cec.tx_done(status);
+            }
+        }
+        if due.poll && st.pump.polled(found, self.irq.load(Ordering::Acquire)) {
+            pr_warn!(
+                "DisplayPort IRQ events are not arriving; polling every {} ms\n",
+                pump::POLL_MS
+            );
+        }
+        let wake = st.pump.next_wake(now, activity(&st.entries));
+        drop(st);
+        if !self.stopping.load(Ordering::Acquire) {
+            // Keeps an earlier run that a callback scheduled meanwhile.
+            self.wq.schedule(&self.work, wake - now);
+        }
+    }
+
+    /// Rescan (module documentation, "Discovery").
+    fn scan(&self, rm: &Rm, st: &mut State, now: u64) {
+        for e in st.entries.iter_mut() {
+            e.seen = false;
+        }
+        for (gi, gpu) in rm.gpus().iter().enumerate() {
+            if !gpu.owns_display() {
+                continue;
+            }
+            let Ok(ids) = gpu.connected_dp_displays() else {
+                continue;
+            };
+            for &display_id in ids.iter() {
+                let probe = match tunnel::probe(&mut gpu.aux(display_id)) {
+                    Ok(p) if p.cec_capable() => p,
+                    _ => continue,
+                };
+                let edid = gpu.edid(display_id).unwrap_or_else(|_| KVec::new());
+                let pa = discover::phys_addr(&edid);
+                let caps = probe.uapi_caps();
+
+                let i = match st
+                    .entries
+                    .iter()
+                    .position(|e| e.gpu == gi && e.display_id == display_id)
+                {
+                    Some(i) => i,
+                    None => {
+                        let e = Entry {
+                            gpu: gi,
+                            display_id,
+                            caps,
+                            reg: None,
+                            pa: NVDPCEC_PHYS_ADDR_INVALID,
+                            presence: Presence::default(),
+                            seen: false,
+                            last_err: None,
+                        };
+                        if st.entries.push(e, GFP_KERNEL).is_err() {
+                            continue;
+                        }
+                        st.entries.len() - 1
+                    }
+                };
+                let e = &mut st.entries[i];
+                e.seen = true;
+                e.presence.seen();
+                if e.caps != caps {
+                    if let Some(reg) = e.reg.take() {
+                        pr_info!(
+                            "{}: CEC capabilities changed, registering again\n",
+                            name_str(&reg.adapter.name)
+                        );
+                        Self::unregister(rm, reg, true);
+                    }
+                    e.caps = caps;
+                }
+                if e.reg.is_none() {
+                    e.reg = self.register(gpu, e, &probe, &edid);
+                    e.pa = NVDPCEC_PHYS_ADDR_INVALID;
+                }
+                if let Some(reg) = &e.reg {
+                    if e.pa != pa {
+                        reg.cec.set_phys_addr(pa);
+                        e.pa = pa;
+                        log_phys_addr(&reg.adapter, pa, &edid);
+                    }
+                }
+            }
+        }
+
+        let mut i = 0;
+        while i < st.entries.len() {
+            let e = &mut st.entries[i];
+            if e.seen {
+                i += 1;
+                continue;
+            }
+            if let Some(reg) = &e.reg {
+                if e.pa != NVDPCEC_PHYS_ADDR_INVALID {
+                    reg.cec.set_phys_addr(NVDPCEC_PHYS_ADDR_INVALID);
+                    e.pa = NVDPCEC_PHYS_ADDR_INVALID;
+                    log_phys_addr(&reg.adapter, NVDPCEC_PHYS_ADDR_INVALID, &[]);
+                }
+            }
+            if e.reg.is_some() && !e.presence.missing(now) {
+                i += 1;
+                continue;
+            }
+            if let Ok(e) = st.entries.remove(i) {
+                if let Some(reg) = e.reg {
+                    pr_info!(
+                        "{}: display gone, unregistering the adapter\n",
+                        name_str(&reg.adapter.name)
+                    );
+                    Self::unregister(rm, reg, false);
+                }
+            }
+        }
+    }
+
+    /// Registers the adapter of `e` (on `gpu`); `None` to retry at the next scan.
+    fn register(&self, gpu: &Gpu, e: &mut Entry, probe: &Probe, edid: &[u8]) -> Option<Registered> {
+        let pci = gpu.pci();
+        let conn = match shim::drm_find_connector(pci, edid) {
+            Ok(c) => Some(c),
+            Err(err) if err == ENODEV => {
+                if e.last_err != Some(err) {
+                    pr_info!(
+                        "GPU {} display {:#x}: no DRM device yet; registering at a later scan\n",
+                        format_args!("{}", Pci(pci)),
+                        e.display_id
+                    );
+                    e.last_err = Some(err);
+                }
+                return None;
+            }
+            Err(err) => {
+                if e.last_err != Some(err) {
+                    let why = if err == EEXIST {
+                        "several DRM connectors have its EDID"
+                    } else {
+                        "no DRM connector has its EDID"
+                    };
+                    pr_info!(
+                        "GPU {} display {:#x}: {}; registering without connector info\n",
+                        format_args!("{}", Pci(pci)),
+                        e.display_id,
+                        why
+                    );
+                    e.last_err = Some(err);
+                }
+                None
+            }
+        };
+        let name = discover::adapter_name(conn.as_ref().map(|c| &c.name[..]), e.display_id);
+        let (gpu_index, display_id) = (e.gpu, e.display_id);
+        let adapter = KBox::pin_init(
+            pin_init!(Adapter {
+                backend: NonNull::from(self),
+                gpu: gpu_index,
+                display_id,
+                name,
+                io <- new_mutex!(Io {
+                    ctl: Control::default(),
+                    clock: AdapterClock::default(),
+                    tx_abort: false,
+                    poll_errors: 0,
+                }),
+            }),
+            GFP_KERNEL,
+        )
+        .ok()?;
+        let desc = CecDesc {
+            name: adapter.name.as_ptr().cast(),
+            monitor_all: e.caps & NVDPCEC_CAP_SNOOPING != 0,
+            multiple_la: e.caps & NVDPCEC_CAP_MULTIPLE_LA != 0,
+            has_connector: conn.is_some(),
+            drm_card_no: conn.as_ref().map_or(0, |c| c.card_no),
+            drm_connector_id: conn.as_ref().map_or(0, |c| c.id),
+            has_pci: true,
+            pci_domain: pci.domain,
+            pci_bus: pci.bus,
+            pci_devfn: pci.devfn,
+        };
+        let priv_ = core::ptr::from_ref::<Adapter>(&adapter).cast::<c_void>();
+        // SAFETY: the adapter lives in `Registered` next to its `Cec`, which is dropped (and so
+        // unregistered) first; the callbacks read `priv_` as an `Adapter` (`adapter_from`).
+        let cec = match unsafe { Cec::add(&desc, priv_) } {
+            Ok(cec) => cec,
+            Err(err) => {
+                if e.last_err != Some(err) {
+                    pr_warn!(
+                        "GPU {} display {:#x}: registering the CEC adapter failed ({:?})\n",
+                        format_args!("{}", Pci(pci)),
+                        e.display_id,
+                        err
+                    );
+                    e.last_err = Some(err);
+                }
+                return None;
+            }
+        };
+        e.last_err = None;
+        let id = &probe.ident;
+        let rev = probe.caps[0];
+        match &conn {
+            Some(c) => pr_info!(
+                "{}: GPU {} display {:#x}, DRM card{} connector {}\n",
+                name_str(&name),
+                format_args!("{}", Pci(pci)),
+                e.display_id,
+                c.card_no,
+                c.id
+            ),
+            None => pr_info!(
+                "{}: GPU {} display {:#x}, DRM connector unknown\n",
+                name_str(&name),
+                format_args!("{}", Pci(pci)),
+                e.display_id
+            ),
+        }
+        pr_info!(
+            "{}: {} OUI {:02x}{:02x}{:02x} id \"{}\" hw {:#x} fw {:#x}.{:#x}, DPCD rev {:#x}, CEC caps {:#x}\n",
+            name_str(&name),
+            if probe.hdmi_branch() { "DP-HDMI branch" } else { "sink" },
+            id[0],
+            id[1],
+            id[2],
+            name_str(&id[3..9]),
+            id[9],
+            id[10],
+            id[11],
+            rev,
+            probe.cec_cap
+        );
+        Some(Registered { cec, adapter })
+    }
+
+    /// Unregisters an adapter, then (`idle`: its display is still there) leaves the hardware
+    /// idle as `drm_dp_cec.c` does; the framework does not disable an unregistered adapter.
+    fn unregister(rm: &Rm, reg: Registered, idle: bool) {
+        let Registered { cec, adapter } = reg;
+        drop(cec);
+        let io = adapter.io.lock();
+        if idle && io.ctl.enabled {
+            if let Some(gpu) = rm.gpus().get(adapter.gpu) {
+                let _ = tunnel::idle(&mut gpu.aux(adapter.display_id));
+            }
+        }
+    }
+}
+
+fn log_phys_addr(a: &Adapter, pa: u16, edid: &[u8]) {
+    if pa == NVDPCEC_PHYS_ADDR_INVALID {
+        pr_info!(
+            "{}: display disconnected or no physical address\n",
+            name_str(&a.name)
+        );
+        return;
+    }
+    let mfr = edid::manufacturer(edid).unwrap_or(*b"???");
+    pr_info!(
+        "{}: physical address {} ({})\n",
+        name_str(&a.name),
+        format_args!("{}", PhysAddr(pa)),
+        core::str::from_utf8(&mfr).unwrap_or("???")
+    );
+}
+
+/// [`Activity`] over all registered adapters.
+fn activity(entries: &[Entry]) -> Activity {
+    let mut act = Activity::default();
+    for reg in entries.iter().filter_map(|e| e.reg.as_ref()) {
+        let io = reg.adapter.io.lock();
+        act.any_enabled |= io.ctl.enabled;
+        act.any_tx |= io.ctl.enabled && io.clock.tx_pending();
+    }
+    act
+}
+
+impl Adapter {
+    fn backend(&self) -> &RmBackend {
+        // SAFETY: the backend outlives its adapters (see the `Send` impl).
+        unsafe { self.backend.as_ref() }
+    }
+
+    fn gpu<'a>(&self, rm: &'a Rm) -> Option<&'a Gpu> {
+        rm.gpus().get(self.gpu)
+    }
+
+    /// One adapter's turn in the pump, with `io` held: abort, poll, expiry, state check.
+    fn service(&self, rm: &Rm, now: u64, poll: bool, check: bool) -> Serviced {
+        let mut out = Serviced {
+            rx: None,
+            tx: None,
+            found: false,
+        };
+        let Some(gpu) = self.gpu(rm) else {
+            return out;
+        };
+        let mut aux = gpu.aux(self.display_id);
+        let mut io = self.io.lock();
+        if core::mem::take(&mut io.tx_abort) {
+            out.tx = Some(NVDPCEC_TX_ERROR);
+        }
+        if !io.ctl.enabled {
+            return out;
+        }
+        if poll {
+            match tunnel::poll(&mut aux) {
+                Ok(ev) => {
+                    if io.poll_errors != 0 {
+                        pr_info!(
+                            "{}: polling recovered after {} errors\n",
+                            name_str(&self.name),
+                            io.poll_errors
+                        );
+                        io.poll_errors = 0;
+                    }
+                    if ev.rx_overflow {
+                        pr_warn!(
+                            "{}: received message dropped (overflow)\n",
+                            name_str(&self.name)
+                        );
+                    }
+                    if let Some(status) = ev.tx.status() {
+                        if io.clock.tx_end() {
+                            out.tx = Some(status);
+                        }
+                    }
+                    out.found = ev.any();
+                    out.rx = Some(ev);
+                }
+                Err(e) => {
+                    if io.poll_errors == 0 {
+                        pr_warn!(
+                            "{}: poll failed ({:?})\n",
+                            name_str(&self.name),
+                            aux_err(e)
+                        );
+                    }
+                    io.poll_errors = io.poll_errors.saturating_add(1);
+                }
+            }
+        }
+        if io.clock.tx_expired(now) {
+            io.clock.tx_end();
+            pr_warn!(
+                "{}: no transmit result from the adapter\n",
+                name_str(&self.name)
+            );
+            out.tx = Some(NVDPCEC_TX_ERROR);
+        }
+        if check && io.clock.check_due(now) && tunnel::ensure_state(&mut aux, &io.ctl) == Ok(true) {
+            pr_info!(
+                "{}: adapter lost its CEC state, re-armed\n",
+                name_str(&self.name)
+            );
+        }
+        out
+    }
+
+    /// `adap_enable`: control register (and mask, F13) as `drm_dp_cec_adap_enable()`; errors only
+    /// matter when enabling.
+    fn enable(&self, enable: bool) -> c_int {
+        let backend = self.backend();
+        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+            return if enable { ENODEV.to_errno() } else { 0 };
+        };
+        let mut io = self.io.lock();
+        io.ctl.enabled = enable;
+        io.clock.state_written(backend.now_ms());
+        let res = tunnel::apply_control(&mut gpu.aux(self.display_id), &io.ctl);
+        if !enable && io.clock.tx_end() {
+            io.tx_abort = true;
+        }
+        drop(io);
+        backend.kick();
+        match res {
+            Err(e) if enable => aux_err(e).to_errno(),
+            _ => 0,
+        }
+    }
+
+    /// `adap_monitor_all_enable`: snooping, applied while tunneling is enabled.
+    fn monitor_all(&self, enable: bool) -> c_int {
+        let backend = self.backend();
+        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+            return if enable { ENODEV.to_errno() } else { 0 };
+        };
+        let mut io = self.io.lock();
+        io.ctl.snoop = enable;
+        io.clock.state_written(backend.now_ms());
+        let res = if io.ctl.enabled {
+            tunnel::apply_control(&mut gpu.aux(self.display_id), &io.ctl)
+        } else {
+            Ok(())
+        };
+        match res {
+            Err(e) if enable => aux_err(e).to_errno(),
+            _ => 0,
+        }
+    }
+
+    /// `adap_log_addr`: the logical-address mask (broadcast bit always set, F11).
+    fn log_addr(&self, mask: u16, addr_valid: bool) -> c_int {
+        let backend = self.backend();
+        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+            return if addr_valid { ENODEV.to_errno() } else { 0 };
+        };
+        let mut io = self.io.lock();
+        io.ctl.mask = mask;
+        io.clock.state_written(backend.now_ms());
+        match tunnel::set_log_addr_mask(&mut gpu.aux(self.display_id), mask) {
+            Err(e) if addr_valid => aux_err(e).to_errno(),
+            _ => 0,
+        }
+    }
+
+    /// `adap_transmit`: start the transmit; its result arrives through the pump.
+    fn transmit(&self, attempts: u8, msg: &[u8]) -> c_int {
+        let backend = self.backend();
+        let Some(gpu) = backend.rm().and_then(|rm| self.gpu(rm)) else {
+            return ENODEV.to_errno();
+        };
+        let mut io = self.io.lock();
+        // The framework transmits one message at a time: whatever was pending is over for it.
+        io.clock.tx_end();
+        io.tx_abort = false;
+        match tunnel::transmit(&mut gpu.aux(self.display_id), msg, u32::from(attempts.max(1))) {
+            Ok(()) => {
+                io.clock.tx_begin(backend.now_ms());
+                drop(io);
+                backend.kick();
+                0
+            }
+            Err(e) => aux_err(e).to_errno(),
+        }
+    }
+}
+
+/// # Safety
+///
+/// `priv_` is the `priv` an RM backend adapter was registered with, still registered.
+unsafe fn adapter_from<'a>(priv_: *mut c_void) -> &'a Adapter {
+    // SAFETY: the caller guarantees `priv_` points to a registered `Adapter`.
+    unsafe { &*priv_.cast::<Adapter>() }
+}
+
+/// `nvdpcec_rs_adap_enable` for this backend.
+///
+/// # Safety
+///
+/// See [`adapter_from`].
+pub(crate) unsafe fn adap_enable(priv_: *mut c_void, enable: bool) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { adapter_from(priv_) }.enable(enable)
+}
+
+/// `nvdpcec_rs_adap_monitor_all` for this backend.
+///
+/// # Safety
+///
+/// See [`adapter_from`].
+pub(crate) unsafe fn adap_monitor_all(priv_: *mut c_void, enable: bool) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { adapter_from(priv_) }.monitor_all(enable)
+}
+
+/// `nvdpcec_rs_adap_log_addr` for this backend.
+///
+/// # Safety
+///
+/// See [`adapter_from`].
+pub(crate) unsafe fn adap_log_addr(priv_: *mut c_void, mask: u16, addr_valid: bool) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { adapter_from(priv_) }.log_addr(mask, addr_valid)
+}
+
+/// `nvdpcec_rs_adap_transmit` for this backend.
+///
+/// # Safety
+///
+/// See [`adapter_from`].
+pub(crate) unsafe fn adap_transmit(priv_: *mut c_void, attempts: u8, msg: &[u8]) -> c_int {
+    // SAFETY: forwarded from the caller.
+    unsafe { adapter_from(priv_) }.transmit(attempts, msg)
+}

@@ -44,20 +44,6 @@ pub(crate) const fn gpu_ref_takes_reset_aware(major: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// C shim (kmod/shim.h)
-
-/// `nvdpcec_get_rm_ops_fn`: nvidia.ko's `NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *)`.
-pub(crate) type GetRmOpsFn = unsafe extern "C" fn(rm_ops: *mut c_void) -> u32;
-
-unsafe extern "C" {
-    /// `symbol_get(nvidia_get_rm_ops)`; `None` with `*err` = `-EPERM` (proprietary taint) or
-    /// `-ENOENT` (not loaded, or not GPL-only: drivers before 565).
-    pub(crate) fn nvdpcec_shim_rm_get(err: *mut c_int) -> Option<GetRmOpsFn>;
-    /// Drops the reference taken by a successful [`nvdpcec_shim_rm_get`].
-    pub(crate) fn nvdpcec_shim_rm_put();
-}
-
-// ---------------------------------------------------------------------------------------------
 // Status codes: src/common/sdk/nvidia/inc/nvstatuscodes.h
 
 pub(crate) const NV_OK: u32 = 0x0000_0000;

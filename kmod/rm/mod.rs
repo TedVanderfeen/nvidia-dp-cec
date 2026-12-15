@@ -435,6 +435,13 @@ impl Gpu {
         self.pci
     }
 
+    /// False when this GPU shares its device and display objects with an earlier GPU of the same
+    /// RM device (SLI): its displays are already listed there (`same_display_object()` in
+    /// `src/discover.c`).
+    pub(crate) fn owns_display(&self) -> bool {
+        self.owns_device
+    }
+
     /// Whether the DP IRQ and hotplug callbacks are armed. Without DP IRQ the caller has to poll
     /// (D17); without hotplug, rescan periodically.
     pub(crate) fn events_armed(&self) -> (bool, bool) {

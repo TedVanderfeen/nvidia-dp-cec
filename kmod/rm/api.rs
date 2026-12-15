@@ -11,16 +11,17 @@ use kernel::ffi::c_int;
 use kernel::prelude::*;
 
 use super::abi::{self, NvStack, NvidiaKernelRmapiOps, RmParams};
+use crate::shim::{nvdpcec_shim_rm_get, nvdpcec_shim_rm_put, GetRmOpsFn};
 
 /// Keeps nvidia.ko referenced; dropping it calls `nvdpcec_shim_rm_put()`.
 pub(crate) struct ModuleRef(());
 
 impl ModuleRef {
     /// `nvdpcec_shim_rm_get()`: the reference and nvidia.ko's `nvidia_get_rm_ops`.
-    pub(crate) fn get() -> Result<(Self, abi::GetRmOpsFn)> {
+    pub(crate) fn get() -> Result<(Self, GetRmOpsFn)> {
         let mut err: c_int = 0;
         // SAFETY: `err` is a valid out-pointer for the duration of the call.
-        match unsafe { abi::nvdpcec_shim_rm_get(&mut err) } {
+        match unsafe { nvdpcec_shim_rm_get(&mut err) } {
             Some(f) => Ok((Self(()), f)),
             None => Err(Error::from_errno(err)),
         }
@@ -30,7 +31,7 @@ impl ModuleRef {
 impl Drop for ModuleRef {
     fn drop(&mut self) {
         // SAFETY: `self` exists only after a successful `nvdpcec_shim_rm_get()`.
-        unsafe { abi::nvdpcec_shim_rm_put() };
+        unsafe { nvdpcec_shim_rm_put() };
     }
 }
 
