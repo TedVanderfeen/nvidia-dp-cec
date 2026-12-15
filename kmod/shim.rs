@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
 //! Rust side of the C shim (`shim.h`): every `nvdpcec_shim_*` declaration, and thin safe
-//! wrappers. The `nvdpcec_rs_*` functions the shim calls are defined in the crate root (CEC
+//! wrappers. The `nvdpcec_rs_*` functions the shim calls are defined in [`crate::registry`] (CEC
 //! adapter callbacks) and in [`crate::helper`] (control device).
 
 use core::ffi::c_void;

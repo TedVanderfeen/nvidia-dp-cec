@@ -15,14 +15,14 @@
 //! with an error that names the cause. RM without an attached GPU is not such a case: the
 //! backend stays loaded and waits for one ([`shared::attach`]).
 //!
+//! Both backends register their adapters with the same callback data ([`registry::KAdapter`]);
+//! the CEC callbacks dispatch on it in [`registry`].
+//!
 //! Modules: [`shim`] (the C shim's ABI), [`wq`] (workqueue and work items), [`shared`] (pure
 //! logic shared with the helper, `shared/`) and [`logic`] (pure logic of the module alone), both
 //! host-tested in `tests/host`.
 
-use core::ffi::c_void;
 use core::fmt;
-use core::sync::atomic::{AtomicU8, Ordering};
-use kernel::ffi::c_int;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 
@@ -30,6 +30,7 @@ use logic::backend::Param;
 
 mod helper;
 mod logic;
+mod registry;
 mod rm;
 mod rm_backend;
 #[path = "../shared/mod.rs"]
@@ -44,13 +45,6 @@ module! {
     description: "HDMI-CEC over DisplayPort CEC-Tunneling-over-AUX for NVIDIA GPUs",
     license: "Dual MIT/GPL",
 }
-
-/// Which backend registers adapters, for the `nvdpcec_rs_adap_*` dispatch. Set before the
-/// backend starts, cleared after it stopped (when no adapter is left).
-static ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_NONE);
-const ACTIVE_NONE: u8 = 0;
-const ACTIVE_RM: u8 = 1;
-const ACTIVE_HELPER: u8 = 2;
 
 enum Backend {
     Rm(Arc<rm_backend::RmBackend>),
@@ -112,22 +106,7 @@ fn start_rm() -> Result<Arc<rm_backend::RmBackend>, RmUnusable> {
     if shim::kcfi() {
         return Err(RmUnusable::Kcfi);
     }
-    ACTIVE.store(ACTIVE_RM, Ordering::Release);
-    rm_backend::RmBackend::start().map_err(|e| {
-        ACTIVE.store(ACTIVE_NONE, Ordering::Release);
-        RmUnusable::Open(e)
-    })
-}
-
-fn start_helper() -> Result<Backend> {
-    ACTIVE.store(ACTIVE_HELPER, Ordering::Release);
-    match helper::Helper::start() {
-        Ok((h, dev)) => Ok(Backend::Helper(h, dev)),
-        Err(e) => {
-            ACTIVE.store(ACTIVE_NONE, Ordering::Release);
-            Err(e)
-        }
-    }
+    rm_backend::RmBackend::start().map_err(RmUnusable::Open)
 }
 
 impl kernel::Module for NvidiaDpCec {
@@ -155,7 +134,10 @@ impl kernel::Module for NvidiaDpCec {
                     return Err(why.errno());
                 }
             },
-            Param::Helper => start_helper()?,
+            Param::Helper => {
+                let (h, dev) = helper::Helper::start()?;
+                Backend::Helper(h, dev)
+            }
         };
         Ok(NvidiaDpCec {
             backend: Some(backend),
@@ -170,71 +152,6 @@ impl Drop for NvidiaDpCec {
             Some(Backend::Rm(rm)) => rm.stop(),
             Some(Backend::Helper(h, dev)) => h.stop(dev),
             None => {}
-        }
-        ACTIVE.store(ACTIVE_NONE, Ordering::Release);
-    }
-}
-
-// --------------------------------------------------------------- CEC adapter callbacks (shim.h)
-//
-// The shim's cec_adap_ops call these with the framework's adapter lock held, in process context.
-// `priv_` is what the active backend registered the adapter with; it stays valid until
-// `nvdpcec_shim_cec_remove()` for the adapter returns, after which no call happens.
-
-#[no_mangle]
-extern "C" fn nvdpcec_rs_adap_enable(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: `priv_` belongs to the active backend (see above).
-    unsafe {
-        match ACTIVE.load(Ordering::Acquire) {
-            ACTIVE_RM => rm_backend::adap_enable(priv_, enable),
-            ACTIVE_HELPER => helper::adap_enable(priv_, enable),
-            _ => ENODEV.to_errno(),
-        }
-    }
-}
-
-#[no_mangle]
-extern "C" fn nvdpcec_rs_adap_monitor_all(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: `priv_` belongs to the active backend (see above).
-    unsafe {
-        match ACTIVE.load(Ordering::Acquire) {
-            ACTIVE_RM => rm_backend::adap_monitor_all(priv_, enable),
-            ACTIVE_HELPER => helper::adap_monitor_all(priv_, enable),
-            _ => ENODEV.to_errno(),
-        }
-    }
-}
-
-#[no_mangle]
-extern "C" fn nvdpcec_rs_adap_log_addr(priv_: *mut c_void, mask: u16, addr_valid: bool) -> c_int {
-    // SAFETY: `priv_` belongs to the active backend (see above).
-    unsafe {
-        match ACTIVE.load(Ordering::Acquire) {
-            ACTIVE_RM => rm_backend::adap_log_addr(priv_, mask, addr_valid),
-            ACTIVE_HELPER => helper::adap_log_addr(priv_, mask, addr_valid),
-            _ => ENODEV.to_errno(),
-        }
-    }
-}
-
-#[no_mangle]
-extern "C" fn nvdpcec_rs_adap_transmit(
-    priv_: *mut c_void,
-    attempts: u8,
-    msg: *const u8,
-    len: u8,
-) -> c_int {
-    if msg.is_null() || len == 0 || usize::from(len) > shared::uapi::NVDPCEC_MAX_MSG {
-        return EINVAL.to_errno();
-    }
-    // SAFETY: the shim passes the framework's message buffer, `len` bytes long.
-    let msg = unsafe { core::slice::from_raw_parts(msg, usize::from(len)) };
-    // SAFETY: `priv_` belongs to the active backend (see above).
-    unsafe {
-        match ACTIVE.load(Ordering::Acquire) {
-            ACTIVE_RM => rm_backend::adap_transmit(priv_, attempts, msg),
-            ACTIVE_HELPER => helper::adap_transmit(priv_, attempts, msg),
-            _ => ENODEV.to_errno(),
         }
     }
 }

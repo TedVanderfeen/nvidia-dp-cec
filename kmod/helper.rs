@@ -31,8 +31,10 @@ use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, Wo
 use kernel::{new_mutex, new_spinlock};
 
 use crate::logic::ctl::{self, Event, RequestQueue};
+use crate::registry::{KAdapter, Link, ShimAdapter};
+use crate::shared::engine::Request;
 use crate::shared::uapi::*;
-use crate::shim::{self, Cec, CecDesc, CtlDevice, EPROTO, EPROTONOSUPPORT};
+use crate::shim::{self, CecDesc, CtlDevice, EPROTO, EPROTONOSUPPORT};
 use crate::wq::{Borrowed, Queue};
 
 /// The running helper backend, for the `nvdpcec_rs_ctl_*` entry points and the CEC callbacks.
@@ -82,17 +84,27 @@ struct HState {
 }
 
 struct HEntry {
-    // Dropped first: the adapter is unregistered before its callback data is freed.
-    cec: Cec,
-    adapter: KBox<HAdapter>,
+    /// Its callback data is a [`Link::Userspace`] (step 5: the registry's `ShimAdapter`).
+    adapter: ShimAdapter,
     id: u32,
     key: [u8; 64],
     /// The helper closed the device; removed unless re-added within the grace period.
     orphaned: bool,
 }
 
-/// The `priv` of a helper adapter's CEC callbacks: what the framework last asked for.
-struct HAdapter {
+impl HEntry {
+    /// The adapter's [`Link::Userspace`] payload; this backend registers no other.
+    fn hadapter(&self) -> Option<&HAdapter> {
+        match self.adapter.link() {
+            Link::Userspace(a) => Some(a),
+            Link::Kernel(_) => None,
+        }
+    }
+}
+
+/// What a helper adapter's CEC callbacks drive ([`Link::Userspace`]; step 5: `UserspaceLink`):
+/// what the framework last asked for.
+pub(crate) struct HAdapter {
     id: u32,
     /// Set together with queueing a transmit (under `queue`), cleared by its TX_DONE.
     tx_pending: AtomicBool,
@@ -184,14 +196,15 @@ impl Helper {
             // last asked for.
             e.orphaned = false;
             add.id = e.id;
-            let a = &e.adapter;
-            for req in ctl::replay(
-                e.id,
-                a.enabled.load(Ordering::Acquire),
-                a.monitor_all.load(Ordering::Acquire),
-                a.log_addr_mask.load(Ordering::Acquire),
-            ) {
-                self.queue_request(&req, None);
+            if let Some(a) = e.hadapter() {
+                for req in ctl::replay(
+                    e.id,
+                    a.enabled.load(Ordering::Acquire),
+                    a.monitor_all.load(Ordering::Acquire),
+                    a.log_addr_mask.load(Ordering::Acquire),
+                ) {
+                    self.queue_request(&req, None);
+                }
             }
             return 0;
         }
@@ -201,16 +214,8 @@ impl Helper {
         st.next_id = st.next_id.wrapping_add(1);
         let id = st.next_id;
         let name = ctl::add_name(add);
-        let Ok(adapter) = KBox::new(
-            HAdapter {
-                id,
-                tx_pending: AtomicBool::new(false),
-                enabled: AtomicBool::new(false),
-                monitor_all: AtomicBool::new(false),
-                log_addr_mask: AtomicU16::new(0),
-            },
-            GFP_KERNEL,
-        ) else {
+        let link = Link::Userspace(HAdapter::new(id));
+        let Ok(adapter) = KBox::new(KAdapter::new(link, name), GFP_KERNEL) else {
             return ENOMEM.to_errno();
         };
         let desc = CecDesc {
@@ -225,15 +230,11 @@ impl Helper {
             pci_bus: add.pci_bus,
             pci_devfn: add.pci_devfn,
         };
-        let priv_ = ptr::from_ref::<HAdapter>(&adapter).cast::<c_void>();
-        // SAFETY: the box lives in `HEntry` next to its `Cec`, which is dropped (unregistered)
-        // first; the callbacks read `priv_` as an `HAdapter` (`adapter_from`).
-        let cec = match unsafe { Cec::add(&desc, priv_) } {
-            Ok(cec) => cec,
+        let adapter = match ShimAdapter::add(&desc, adapter) {
+            Ok(adapter) => adapter,
             Err(e) => return e.to_errno(),
         };
         let entry = HEntry {
-            cec,
             adapter,
             id,
             key: stored_key,
@@ -249,80 +250,52 @@ impl Helper {
 
 // ------------------------------------------------------------------------- CEC callbacks
 
-/// # Safety
-///
-/// `priv_` is the `priv` a helper adapter was registered with, still registered.
-unsafe fn adapter_from<'a>(priv_: *mut c_void) -> &'a HAdapter {
-    // SAFETY: the caller guarantees `priv_` points to a registered `HAdapter`.
-    unsafe { &*priv_.cast::<HAdapter>() }
-}
-
-fn queue(req: &NvdpcecRequest, tx: Option<&AtomicBool>) -> c_int {
-    helper().map_or(ENODEV.to_errno(), |h| h.queue_request(req, tx))
-}
-
-/// `nvdpcec_rs_adap_enable` for this backend; disabling without a helper is fine.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_enable(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    let a = unsafe { adapter_from(priv_) };
-    a.enabled.store(enable, Ordering::Release);
-    let ret = queue(&ctl::request(NVDPCEC_REQ_ENABLE, a.id, u32::from(enable)), None);
-    if enable {
-        ret
-    } else {
-        0
+/// Queues `req` for the running helper; `ENODEV` without one (or without a helper attached),
+/// `EBUSY` when the queue is full.
+fn queue(req: &NvdpcecRequest, tx: Option<&AtomicBool>) -> Result {
+    let Some(h) = helper() else {
+        return Err(ENODEV);
+    };
+    match h.queue_request(req, tx) {
+        0 => Ok(()),
+        e => Err(Error::from_errno(e)),
     }
 }
 
-/// `nvdpcec_rs_adap_monitor_all` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_monitor_all(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    let a = unsafe { adapter_from(priv_) };
-    a.monitor_all.store(enable, Ordering::Release);
-    let ret = queue(&ctl::request(NVDPCEC_REQ_MONITOR_ALL, a.id, u32::from(enable)), None);
-    if enable {
-        ret
-    } else {
-        0
+impl HAdapter {
+    /// A new adapter with uapi v1 id `id`: nothing asked for yet.
+    pub(crate) fn new(id: u32) -> Self {
+        HAdapter {
+            id,
+            tx_pending: AtomicBool::new(false),
+            enabled: AtomicBool::new(false),
+            monitor_all: AtomicBool::new(false),
+            log_addr_mask: AtomicU16::new(0),
+        }
     }
-}
 
-/// `nvdpcec_rs_adap_log_addr` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_log_addr(priv_: *mut c_void, mask: u16, addr_valid: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    let a = unsafe { adapter_from(priv_) };
-    a.log_addr_mask.store(mask, Ordering::Release);
-    let ret = queue(&ctl::request(NVDPCEC_REQ_LOG_ADDR_MASK, a.id, u32::from(mask)), None);
-    if addr_valid {
-        ret
-    } else {
-        0
-    }
-}
-
-/// `nvdpcec_rs_adap_transmit` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_transmit(priv_: *mut c_void, attempts: u8, msg: &[u8]) -> c_int {
-    // SAFETY: forwarded from the caller.
-    let a = unsafe { adapter_from(priv_) };
-    match ctl::transmit(a.id, attempts, msg) {
-        Some(req) => queue(&req, Some(&a.tx_pending)),
-        None => EINVAL.to_errno(),
+    /// One request of the CEC framework ([`Link::Userspace`]): remember it for a replay and
+    /// queue it for the helper. The dispatch in [`crate::registry`] decides which errors the
+    /// framework sees (disabling without a helper is fine).
+    pub(crate) fn request(&self, req: Request<'_>) -> Result {
+        match req {
+            Request::Enable(on) => {
+                self.enabled.store(on, Ordering::Release);
+                queue(&ctl::request(NVDPCEC_REQ_ENABLE, self.id, u32::from(on)), None)
+            }
+            Request::MonitorAll(on) => {
+                self.monitor_all.store(on, Ordering::Release);
+                queue(&ctl::request(NVDPCEC_REQ_MONITOR_ALL, self.id, u32::from(on)), None)
+            }
+            Request::LogAddrMask(mask) => {
+                self.log_addr_mask.store(mask, Ordering::Release);
+                queue(&ctl::request(NVDPCEC_REQ_LOG_ADDR_MASK, self.id, u32::from(mask)), None)
+            }
+            Request::Transmit { attempts, msg } => match ctl::transmit(self.id, attempts, msg) {
+                Some(req) => queue(&req, Some(&self.tx_pending)),
+                None => Err(EINVAL),
+            },
+        }
     }
 }
 
@@ -354,8 +327,8 @@ extern "C" fn nvdpcec_rs_ctl_release() {
     h.queued.store(0, Ordering::Release);
     for e in st.entries.iter_mut() {
         e.orphaned = true;
-        if e.adapter.tx_pending.swap(false, Ordering::AcqRel) {
-            e.cec.tx_done(NVDPCEC_TX_ERROR);
+        if e.hadapter().is_some_and(|a| a.tx_pending.swap(false, Ordering::AcqRel)) {
+            e.adapter.cec().tx_done(NVDPCEC_TX_ERROR);
         }
     }
     st.open = false;
@@ -400,10 +373,10 @@ extern "C" fn nvdpcec_rs_ctl_event(ev: *const NvdpcecEvent) -> c_int {
         return 0;
     };
     match ctl::event(ev) {
-        Event::Rx(msg) => e.cec.received(msg),
+        Event::Rx(msg) => e.adapter.cec().received(msg),
         Event::TxDone(status) => {
-            if e.adapter.tx_pending.swap(false, Ordering::AcqRel) {
-                e.cec.tx_done(status);
+            if e.hadapter().is_some_and(|a| a.tx_pending.swap(false, Ordering::AcqRel)) {
+                e.adapter.cec().tx_done(status);
             }
         }
         Event::Ignored => {}
@@ -454,7 +427,7 @@ extern "C" fn nvdpcec_rs_ctl_ioctl(cmd: u32, arg: *mut c_void) -> c_long {
             let pa = unsafe { &*arg.cast::<NvdpcecPhysAddr>() };
             match st.entries.iter().find(|e| e.id == pa.id) {
                 Some(e) => {
-                    e.cec.set_phys_addr(pa.phys_addr);
+                    e.adapter.cec().set_phys_addr(pa.phys_addr);
                     0
                 }
                 None => ENOENT.to_errno(),

@@ -56,20 +56,20 @@
 //! drop the [`Session`] (frees the RM client, after which no callback runs), cancel once more.
 
 use core::cell::UnsafeCell;
-use core::ffi::c_void;
 use core::fmt;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel::ffi::c_int;
 use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{Arc, Mutex};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
-use crate::logic::discover::{self, name_str, Action, Connector, Lookup, Registration, Slot};
+use crate::logic::discover::{self, name_str, Action, Connector, Registration, Slot};
+use crate::registry::{self, KAdapter, Link, ShimAdapter};
 use crate::rm::{KernelRm, OpenError};
 use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::shared::engine::Request;
 use crate::shared::host::{Clock, Host, Level, PhysAddr};
 use crate::shared::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
 use crate::shared::rm::gpu::Gpu;
@@ -83,7 +83,7 @@ use crate::shared::uapi::{
     NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_TX_ERROR,
 };
 use crate::shared::{aux::AuxError, edid};
-use crate::shim::{self, Cec, CecDesc};
+use crate::shim::{self, CecDesc};
 use crate::wq::{Borrowed, Queue};
 
 fn aux_err(e: AuxError) -> Error {
@@ -209,20 +209,28 @@ impl Entry {
 }
 
 struct Registered {
-    // Dropped first: the adapter is unregistered before its callback data is freed.
-    cec: Cec,
-    adapter: Pin<KBox<Adapter>>,
+    /// Its callback data is a [`Link::Kernel`] (step 4b: the registry's `ShimAdapter`).
+    adapter: ShimAdapter,
     /// Registered with DRM connector info.
     connector: bool,
 }
 
-/// The `priv` of a registered adapter's CEC callbacks.
+impl Registered {
+    /// The adapter's [`Link::Kernel`] payload; this backend registers no other.
+    fn rm(&self) -> Option<&Adapter> {
+        match self.adapter.link() {
+            Link::Kernel(a) => Some(a),
+            Link::Userspace(_) => None,
+        }
+    }
+}
+
+/// What a registered adapter's CEC callbacks drive ([`Link::Kernel`]; step 4b: `KernelLink`).
 #[pin_data]
-struct Adapter {
+pub(crate) struct Adapter {
     backend: NonNull<RmBackend>,
     gpu: usize,
     display_id: u32,
-    name: [u8; discover::NAME_LEN],
     #[pin]
     io: Mutex<Io>,
 }
@@ -325,11 +333,9 @@ impl RmBackend {
         self.stopping.store(true, Ordering::SeqCst);
         self.wq.cancel(&self.work);
         let entries = core::mem::replace(&mut self.state.lock().entries, KVec::new());
-        if let Some(s) = self.session() {
-            for e in entries {
-                if let Some(reg) = e.reg {
-                    self.unregister(s, reg, true);
-                }
+        for e in entries {
+            if let Some(reg) = e.reg {
+                reg.adapter.unregister(true);
             }
         }
         self.ready.store(false, Ordering::SeqCst);
@@ -400,22 +406,22 @@ impl RmBackend {
         let (mut found, mut misrouted) = (false, false);
         let State { pump, entries, .. } = st;
         for e in entries.iter_mut() {
-            let Some(reg) = &e.reg else {
+            let Some((reg, a)) = e.reg.as_ref().and_then(|r| Some((r, r.rm()?))) else {
                 continue;
             };
             let signalled = irqs.is_some_and(|i| i.names(e.gpu, e.display_id));
             let poll = pump.polls(due, signalled, &mut e.irq);
-            let out = reg.adapter.service(s, now, poll, due.check);
+            let out = a.service(s, name_str(reg.adapter.name()), now, poll, due.check);
             if poll {
                 misrouted |= pump.adapter_polled(signalled, out.found, &mut e.irq);
             }
             found |= out.found;
             // `io` is released: the framework's adapter lock may be taken now.
             if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
-                reg.cec.received(msg);
+                reg.adapter.cec().received(msg);
             }
             if let Some(status) = out.tx {
-                reg.cec.tx_done(status);
+                reg.adapter.cec().tx_done(status);
             }
         }
         if due.poll {
@@ -561,9 +567,9 @@ impl RmBackend {
                     if let Some(reg) = e.reg.take() {
                         pr_info!(
                             "{}: CEC capabilities changed, registering again\n",
-                            name_str(&reg.adapter.name)
+                            name_str(reg.adapter.name())
                         );
-                        self.unregister(s, reg, true);
+                        reg.adapter.unregister(true);
                     }
                     e.caps = caps;
                 }
@@ -575,9 +581,7 @@ impl RmBackend {
                     found = shim::drm_find_connector(pci, edid);
                     match &found {
                         Ok(c) => Ok(*c),
-                        Err(err) if *err == ENODEV => Err(Lookup::NoDevice),
-                        Err(err) if *err == EEXIST => Err(Lookup::Ambiguous),
-                        Err(_) => Err(Lookup::NotFound),
+                        Err(err) => Err(registry::lookup(*err)),
                     }
                 });
                 match action {
@@ -608,9 +612,9 @@ impl RmBackend {
                         if let Some(reg) = e.reg.take() {
                             pr_info!(
                                 "{}: DRM connector found, registering again with connector info\n",
-                                name_str(&reg.adapter.name)
+                                name_str(reg.adapter.name())
                             );
-                            self.unregister(s, reg, true);
+                            reg.adapter.unregister(true);
                         }
                         e.reg = self.register(gpu, e, found);
                         e.pa = NVDPCEC_PHYS_ADDR_INVALID;
@@ -618,9 +622,9 @@ impl RmBackend {
                 }
                 if let Some(reg) = &e.reg {
                     if e.pa != pa {
-                        reg.cec.set_phys_addr(pa);
+                        reg.adapter.cec().set_phys_addr(pa);
                         e.pa = pa;
-                        log_phys_addr(&reg.adapter, pa, edid);
+                        log_phys_addr(reg.adapter.name(), pa, edid);
                     }
                 }
             }
@@ -635,9 +639,9 @@ impl RmBackend {
             }
             if let Some(reg) = &e.reg {
                 if e.pa != NVDPCEC_PHYS_ADDR_INVALID {
-                    reg.cec.set_phys_addr(NVDPCEC_PHYS_ADDR_INVALID);
+                    reg.adapter.cec().set_phys_addr(NVDPCEC_PHYS_ADDR_INVALID);
                     e.pa = NVDPCEC_PHYS_ADDR_INVALID;
-                    log_phys_addr(&reg.adapter, NVDPCEC_PHYS_ADDR_INVALID, &[]);
+                    log_phys_addr(reg.adapter.name(), NVDPCEC_PHYS_ADDR_INVALID, &[]);
                 }
             }
             let reg = e.registration();
@@ -649,9 +653,9 @@ impl RmBackend {
                 if let Some(reg) = e.reg {
                     pr_info!(
                         "{}: display gone, unregistering the adapter\n",
-                        name_str(&reg.adapter.name)
+                        name_str(reg.adapter.name())
                     );
-                    self.unregister(s, reg, false);
+                    reg.adapter.unregister(false);
                 }
             }
         }
@@ -676,26 +680,10 @@ impl RmBackend {
             Err(_) => (None, "no DRM connector has its EDID"),
         };
         let name = discover::adapter_name(conn.as_ref().map(|c| &c.name[..]), e.display_id);
-        let (gpu_index, display_id) = (e.gpu, e.display_id);
-        let adapter = KBox::pin_init(
-            pin_init!(Adapter {
-                backend: NonNull::from(self),
-                gpu: gpu_index,
-                display_id,
-                name,
-                io <- new_mutex!(Io {
-                    ctl: Control::default(),
-                    clock: AdapterClock::default(),
-                    block: BlockReads::default(),
-                    tx_abort: false,
-                    poll_errors: 0,
-                }),
-            }),
-            GFP_KERNEL,
-        )
-        .ok()?;
+        let link = Link::Kernel(Adapter::new(NonNull::from(self), e.gpu, e.display_id).ok()?);
+        let adapter = KBox::new(KAdapter::new(link, name), GFP_KERNEL).ok()?;
         let desc = CecDesc {
-            name: adapter.name.as_ptr().cast(),
+            name: name.as_ptr().cast(),
             monitor_all: e.caps & NVDPCEC_CAP_SNOOPING != 0,
             multiple_la: e.caps & NVDPCEC_CAP_MULTIPLE_LA != 0,
             has_connector: conn.is_some(),
@@ -706,11 +694,8 @@ impl RmBackend {
             pci_bus: pci.bus,
             pci_devfn: pci.devfn,
         };
-        let priv_ = core::ptr::from_ref::<Adapter>(&adapter).cast::<c_void>();
-        // SAFETY: the adapter lives in `Registered` next to its `Cec`, which is dropped (and so
-        // unregistered) first; the callbacks read `priv_` as an `Adapter` (`adapter_from`).
-        let cec = match unsafe { Cec::add(&desc, priv_) } {
-            Ok(cec) => cec,
+        let adapter = match ShimAdapter::add(&desc, adapter) {
+            Ok(adapter) => adapter,
             Err(err) => {
                 if e.last_err != Some(err) {
                     pr_warn!(
@@ -759,35 +744,22 @@ impl RmBackend {
             probe.cec_cap
         );
         let connector = conn.is_some();
-        Some(Registered { cec, adapter, connector })
-    }
-
-    /// Unregisters an adapter, then (`idle`: its display is still there) leaves the hardware
-    /// idle as `drm_dp_cec.c` does; the framework does not disable an unregistered adapter.
-    fn unregister(&self, s: &Session<KernelRm>, reg: Registered, idle: bool) {
-        let Registered { cec, adapter, .. } = reg;
-        drop(cec);
-        let io = adapter.io.lock();
-        if idle && io.ctl.enabled {
-            if let Some(gpu) = s.gpus().get(adapter.gpu) {
-                let _ = tunnel::idle(&mut gpu.aux(adapter.display_id, self));
-            }
-        }
+        Some(Registered { adapter, connector })
     }
 }
 
-fn log_phys_addr(a: &Adapter, pa: u16, edid: &[u8]) {
+fn log_phys_addr(name: &[u8], pa: u16, edid: &[u8]) {
     if pa == NVDPCEC_PHYS_ADDR_INVALID {
         pr_info!(
             "{}: display disconnected or no physical address\n",
-            name_str(&a.name)
+            name_str(name)
         );
         return;
     }
     let mfr = edid::manufacturer(edid).unwrap_or(*b"???");
     pr_info!(
         "{}: physical address {} ({})\n",
-        name_str(&a.name),
+        name_str(name),
         format_args!("{}", PhysAddr(pa)),
         core::str::from_utf8(&mfr).unwrap_or("???")
     );
@@ -796,8 +768,8 @@ fn log_phys_addr(a: &Adapter, pa: u16, edid: &[u8]) {
 /// [`Activity`] over all registered adapters.
 fn activity(entries: &[Entry]) -> Activity {
     let mut act = Activity::default();
-    for reg in entries.iter().filter_map(|e| e.reg.as_ref()) {
-        let io = reg.adapter.io.lock();
+    for a in entries.iter().filter_map(|e| e.reg.as_ref()?.rm()) {
+        let io = a.io.lock();
         if io.ctl.enabled {
             act.any_enabled = true;
             if let Some(t) = io.clock.tx_since() {
@@ -809,6 +781,30 @@ fn activity(entries: &[Entry]) -> Activity {
 }
 
 impl Adapter {
+    /// A new adapter of display `display_id` on GPU index `gpu`: tunneling off, nothing pending.
+    /// `backend` outlives it.
+    pub(crate) fn new(
+        backend: NonNull<RmBackend>,
+        gpu: usize,
+        display_id: u32,
+    ) -> Result<Pin<KBox<Self>>> {
+        KBox::pin_init(
+            pin_init!(Adapter {
+                backend,
+                gpu,
+                display_id,
+                io <- new_mutex!(Io {
+                    ctl: Control::default(),
+                    clock: AdapterClock::default(),
+                    block: BlockReads::default(),
+                    tx_abort: false,
+                    poll_errors: 0,
+                }),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
     fn backend(&self) -> &RmBackend {
         // SAFETY: the backend outlives its adapters (see the `Send` impl).
         unsafe { self.backend.as_ref() }
@@ -819,8 +815,15 @@ impl Adapter {
     }
 
     /// One adapter's turn in the pump, with `io` held: abort, poll with the state check,
-    /// expiry.
-    fn service(&self, s: &Session<KernelRm>, now: u64, poll: bool, check: bool) -> Serviced {
+    /// expiry. `name` is the adapter's, for the log.
+    fn service(
+        &self,
+        s: &Session<KernelRm>,
+        name: &str,
+        now: u64,
+        poll: bool,
+        check: bool,
+    ) -> Serviced {
         let mut out = Serviced {
             rx: None,
             tx: None,
@@ -846,19 +849,19 @@ impl Adapter {
                         Some(BlockOff::Refused) => pr_warn!(
                             "{}: the adapter refuses one-transaction reads of 0x3001..0x300f; \
                              using single-register reads\n",
-                            name_str(&self.name)
+                            name
                         ),
                         Some(BlockOff::Inconsistent) => pr_warn!(
                             "{}: one-transaction reads of 0x3001..0x300f disagree with \
                              single-register reads; using single-register reads\n",
-                            name_str(&self.name)
+                            name
                         ),
                         None => {}
                     }
                     if s.rearmed {
                         pr_info!(
                             "{}: adapter lost its CEC state, re-armed\n",
-                            name_str(&self.name)
+                            name
                         );
                         // The guard against stale readback applies to our own writes too.
                         io.clock.state_written(now);
@@ -867,7 +870,7 @@ impl Adapter {
                     if io.poll_errors != 0 {
                         pr_info!(
                             "{}: polling recovered after {} errors\n",
-                            name_str(&self.name),
+                            name,
                             io.poll_errors
                         );
                         io.poll_errors = 0;
@@ -875,7 +878,7 @@ impl Adapter {
                     if ev.rx_overflow {
                         pr_warn!(
                             "{}: received message dropped (overflow)\n",
-                            name_str(&self.name)
+                            name
                         );
                     }
                     if let Some(status) = ev.tx.status() {
@@ -890,7 +893,7 @@ impl Adapter {
                     if io.poll_errors == 0 {
                         pr_warn!(
                             "{}: poll failed ({:?})\n",
-                            name_str(&self.name),
+                            name,
                             aux_err(e)
                         );
                     }
@@ -902,7 +905,7 @@ impl Adapter {
             io.clock.tx_end();
             pr_warn!(
                 "{}: no transmit result from the adapter\n",
-                name_str(&self.name)
+                name
             );
             out.tx = Some(NVDPCEC_TX_ERROR);
         }
@@ -910,11 +913,35 @@ impl Adapter {
     }
 
     /// `adap_enable`: control register (and mask, F13) as `drm_dp_cec_adap_enable()`; errors only
-    /// matter when enabling.
-    fn enable(&self, enable: bool) -> c_int {
+    /// One request of the CEC framework ([`Link::Kernel`]); the dispatch in [`crate::registry`]
+    /// decides which errors the framework sees. `ENODEV` once the session is gone.
+    pub(crate) fn request(&self, req: Request<'_>) -> Result {
+        match req {
+            Request::Enable(on) => self.enable(on),
+            Request::MonitorAll(on) => self.monitor_all(on),
+            Request::LogAddrMask(mask) => self.log_addr(mask),
+            Request::Transmit { attempts, msg } => self.transmit(attempts, msg),
+        }
+    }
+
+    /// The adapter was unregistered: with `idle` (its display is still there) leave the
+    /// hardware idle as `drm_dp_cec.c` does; the framework does not disable an unregistered
+    /// adapter.
+    pub(crate) fn release(&self, idle: bool) {
+        let backend = self.backend();
+        let io = self.io.lock();
+        if idle && io.ctl.enabled {
+            if let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) {
+                let _ = tunnel::idle(&mut gpu.aux(self.display_id, backend));
+            }
+        }
+    }
+
+    /// `adap_enable`: control register (and mask, F13) as `drm_dp_cec_adap_enable()`.
+    fn enable(&self, enable: bool) -> Result {
         let backend = self.backend();
         let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
-            return if enable { ENODEV.to_errno() } else { 0 };
+            return Err(ENODEV);
         };
         let mut io = self.io.lock();
         io.ctl.enabled = enable;
@@ -925,113 +952,52 @@ impl Adapter {
         }
         drop(io);
         backend.kick();
-        match res {
-            Err(e) if enable => aux_err(e).to_errno(),
-            _ => 0,
-        }
+        res.map_err(aux_err)
     }
 
     /// `adap_monitor_all_enable`: snooping, applied while tunneling is enabled.
-    fn monitor_all(&self, enable: bool) -> c_int {
+    fn monitor_all(&self, enable: bool) -> Result {
         let backend = self.backend();
         let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
-            return if enable { ENODEV.to_errno() } else { 0 };
+            return Err(ENODEV);
         };
         let mut io = self.io.lock();
         io.ctl.snoop = enable;
         io.clock.state_written(backend.now_ms());
-        let res = if io.ctl.enabled {
-            tunnel::apply_control(&mut gpu.aux(self.display_id, backend), &io.ctl)
+        if io.ctl.enabled {
+            tunnel::apply_control(&mut gpu.aux(self.display_id, backend), &io.ctl).map_err(aux_err)
         } else {
             Ok(())
-        };
-        match res {
-            Err(e) if enable => aux_err(e).to_errno(),
-            _ => 0,
         }
     }
 
     /// `adap_log_addr`: the logical-address mask (broadcast bit always set, F11).
-    fn log_addr(&self, mask: u16, addr_valid: bool) -> c_int {
+    fn log_addr(&self, mask: u16) -> Result {
         let backend = self.backend();
         let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
-            return if addr_valid { ENODEV.to_errno() } else { 0 };
+            return Err(ENODEV);
         };
         let mut io = self.io.lock();
         io.ctl.mask = mask;
         io.clock.state_written(backend.now_ms());
-        match tunnel::set_log_addr_mask(&mut gpu.aux(self.display_id, backend), mask) {
-            Err(e) if addr_valid => aux_err(e).to_errno(),
-            _ => 0,
-        }
+        tunnel::set_log_addr_mask(&mut gpu.aux(self.display_id, backend), mask).map_err(aux_err)
     }
 
     /// `adap_transmit`: start the transmit; its result arrives through the pump.
-    fn transmit(&self, attempts: u8, msg: &[u8]) -> c_int {
+    fn transmit(&self, attempts: u8, msg: &[u8]) -> Result {
         let backend = self.backend();
         let Some(gpu) = backend.session().and_then(|s| self.gpu(s)) else {
-            return ENODEV.to_errno();
+            return Err(ENODEV);
         };
         let mut io = self.io.lock();
         // The framework transmits one message at a time: whatever was pending is over for it.
         io.clock.tx_end();
         io.tx_abort = false;
-        match tunnel::transmit(&mut gpu.aux(self.display_id, backend), msg, u32::from(attempts.max(1))) {
-            Ok(()) => {
-                io.clock.tx_begin(backend.now_ms());
-                drop(io);
-                backend.kick();
-                0
-            }
-            Err(e) => aux_err(e).to_errno(),
-        }
+        tunnel::transmit(&mut gpu.aux(self.display_id, backend), msg, u32::from(attempts.max(1)))
+            .map_err(aux_err)?;
+        io.clock.tx_begin(backend.now_ms());
+        drop(io);
+        backend.kick();
+        Ok(())
     }
-}
-
-/// # Safety
-///
-/// `priv_` is the `priv` an RM backend adapter was registered with, still registered.
-unsafe fn adapter_from<'a>(priv_: *mut c_void) -> &'a Adapter {
-    // SAFETY: the caller guarantees `priv_` points to a registered `Adapter`.
-    unsafe { &*priv_.cast::<Adapter>() }
-}
-
-/// `nvdpcec_rs_adap_enable` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_enable(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    unsafe { adapter_from(priv_) }.enable(enable)
-}
-
-/// `nvdpcec_rs_adap_monitor_all` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_monitor_all(priv_: *mut c_void, enable: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    unsafe { adapter_from(priv_) }.monitor_all(enable)
-}
-
-/// `nvdpcec_rs_adap_log_addr` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_log_addr(priv_: *mut c_void, mask: u16, addr_valid: bool) -> c_int {
-    // SAFETY: forwarded from the caller.
-    unsafe { adapter_from(priv_) }.log_addr(mask, addr_valid)
-}
-
-/// `nvdpcec_rs_adap_transmit` for this backend.
-///
-/// # Safety
-///
-/// See [`adapter_from`].
-pub(crate) unsafe fn adap_transmit(priv_: *mut c_void, attempts: u8, msg: &[u8]) -> c_int {
-    // SAFETY: forwarded from the caller.
-    unsafe { adapter_from(priv_) }.transmit(attempts, msg)
 }
