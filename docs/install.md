@@ -1,107 +1,54 @@
 # Installing
 
-|System|How|Module build|
-|---|---|---|
-|Arch Linux and derivatives (CachyOS, EndeavourOS, …)|Packages built with `makepkg` in `packaging/arch`|DKMS, for every installed kernel and every kernel update|
-|SteamOS|`packaging/steamos/install.sh` (as `deck`, no sudo; `--dry-run` shows every change first)|Valve's headers package plus a podman container; module under `/home`|
-|Fedora, Bazzite, Debian, Ubuntu, others|Not yet (below)||
+Requirements (kernel, driver, adapter, toolchain) are in the
+[README](../README.md#requirements). How the parts fit together, and building
+by hand: [`development.md`](development.md).
 
-Kernel and driver requirements are in the README. Building by hand and the
-toolchain details: [`building.md`](building.md).
+## Check your adapter
+
+Many DisplayPort→HDMI adapters don't pass CEC through. The helper's `probe`
+command reports, read-only, whether yours does; it needs root, because the
+NVIDIA driver allows AUX access only to administrators:
+
+```bash
+make
+sudo ./build/nvidia-dp-cec-helper probe
+```
+
+```
+NVIDIA driver 620.85.02
+GPU 0000:01:00.0 [10de:2d05]
+  DP display 0x00000200: DPCD 1.2, adapter CH7218 (OUI 2b02f0, HW 4.4, FW 112.40 / 0x70.0x28) -> HDMI
+    CEC tunneling: yes, snooping, multiple logical addresses
+    EDID: 512 bytes, manufacturer TCL, CEC physical address 2.0.0.0
+1 CEC-capable adapter found
+```
+
+`CEC tunneling: yes` means the adapter works. Without a Rust toolchain,
+`sudo python3 tools/nvaux-probe.py` shows the raw registers instead.
 
 ## The backend
 
-The module has two backends, and each machine uses exactly one, chosen once;
-the module never switches at run time ([`architecture.md`](architecture.md)):
+Each machine uses one of the module's two backends, chosen once at install
+time from the driver and the kernel (the rule is in the README's
+requirements); the module never switches by itself. The helper backend adds
+the helper and its systemd service.
 
-- **RM backend** (module only, `backend=rm`, the default): the open NVIDIA
-  kernel modules on a branch the module supports
-  (`modinfo -F nvidia_branches nvidia_dp_cec`), on a kernel without kernel
-  CFI (`CONFIG_CFI`).
-- **Helper backend** (module plus the root helper and its systemd unit,
-  `backend=helper`): the closed driver, an older or newer branch, or a kCFI
-  kernel.
+- **Arch:** `nvidia-dp-cec-check` prints the decision for every installed
+  kernel and whether the installed packages match:
 
-The decision reads the driver with `modinfo -F license nvidia` (`Dual
-MIT/GPL` is the open driver) and `modinfo -F version nvidia`, and the
-kernel's `.config`. On Arch, `nvidia-dp-cec-check` prints it for every
-installed kernel and says whether the installed packages match:
+  ```
+  7.3.7-2-cachyos: backend=rm: open NVIDIA driver 620.85.02, branch 620 supported, no kernel CFI
+  Configured: backend=rm, as needed.
+  ```
 
-```
-7.3.7-2-cachyos: backend=rm: open NVIDIA driver 620.85.02, branch 620 supported, no kernel CFI
-Configured: backend=rm, as needed.
-```
-
-A pacman hook runs it after every install or upgrade of the packages and
-after every change to an `nvidia*` package, so switching between the open and
-the closed driver, or to another driver branch, tells you what to change. The
-SteamOS script decides when it runs and prints the same reason (`--backend rm`
-or `--backend helper` overrides it); run it again after a driver change.
-With `backend=rm` and an unusable driver the module refuses to load and its
-log line (`journalctl -k -g nvidia_dp_cec`) says why.
-
-## Arch Linux
-
-Needs `base-devel`, `git`, `dkms` and the headers package of every kernel
-you boot (`linux-headers`, `linux-lts-headers`, `linux-cachyos-headers`, …).
-The PKGBUILD builds two packages from the checkout's committed `HEAD`
-(uncommitted changes are left out):
-
-|Package|Contents|
-|---|---|
-|`nvidia-dp-cec-dkms`|The module's source in `/usr/src/nvidia-dp-cec-<version>/` for DKMS, `/usr/lib/modules-load.d/nvidia-dp-cec.conf` (loads it at boot; its softdep loads `nvidia` and `nvidia-drm` first), `nvidia-dp-cec-check` and its pacman hook, `nvidia-dp-cec-volume@.service` (TV volume, below)|
-|`nvidia-dp-cec-helper`|The helper backend: `/usr/bin/nvidia-dp-cec-helper`, its hardened unit, a udev rule that starts it when the module's control device appears, and `/usr/lib/modprobe.d/nvidia-dp-cec-helper.conf` (`options nvidia_dp_cec backend=helper`). Install it only where `nvidia-dp-cec-check` says so|
-
-```bash
-git clone https://github.com/TedVanderfeen/nvidia-dp-cec
-cd nvidia-dp-cec/packaging/arch
-makepkg -s                                                  # builds both packages
-sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-dkms-)"
-# only if nvidia-dp-cec-check (printed by pacman) says so:
-sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-helper-)"
-sudo modprobe nvidia_dp_cec                                 # or reboot
-```
-
-`makepkg -si` installs both packages at once, which is right where the check
-says the helper backend applies.
-
-Arch's dkms hooks build the module for every installed kernel with
-`CONFIG_RUST=y` and again on each kernel update (kernels without Rust are
-skipped). The build uses the kernel's exact rustc: `tools/kernel-rustc.sh`
-extracts it into `/var/cache/nvidia-dp-cec/toolchains/` (about 400 MB per
-rustc release) from pacman's package cache, or from the Arch Linux Archive
-when the cache lacks it, checks the package signatures against pacman's
-keyring, and deletes the toolchains no installed kernel needs any more.
-
-Remove with `sudo pacman -R nvidia-dp-cec-helper nvidia-dp-cec-dkms` (also
-deletes `/var/cache/nvidia-dp-cec`). The loaded module stays until reboot or
-`sudo modprobe -r nvidia_dp_cec`.
-
-## Other distributions
-
-Not yet. The module needs kernel headers with the kernel's Rust metadata and
-the exact rustc build that built the kernel, and the mainstream distributions
-do not provide both yet:
-
-- **Fedora, Bazzite:** `kernel-devel` ships no `rust/*.rmeta`, so
-  out-of-tree Rust modules cannot build (tracker F38). `kernel-rustc.sh`
-  fetches the kernel's rustc from Fedora's Koji, but the metadata has to be
-  rebuilt from the kernel sources for every kernel (F39).
-- **Ubuntu:** 26.04's kernel (7.0) has Rust; `linux-lib-rust-<release>`
-  carries the metadata and `rustc-1.93` is the kernel's rustc
-  (`kernel-rustc.sh` finds it, or fetches it with `apt-get download`). The
-  module builds against `7.0.0-48-generic` that way, but has not been
-  loaded on Ubuntu, and there is no package yet: build it by hand
-  ([`building.md`](building.md)) with `linux-headers-$(uname -r)` and
-  `linux-lib-rust-$(uname -r)` installed. With Secure Boot, Ubuntu's kernel
-  requires signed modules (below).
-- **Debian:** unchecked.
-- **Kodi distributions (LibreELEC, CoreELEC, OSMC):** no Rust kernel (F43,
-  F44).
-
-Packages for them follow once their kernels can build the module. Until
-then, [`building.md`](building.md) describes building and loading it by hand
-on any kernel that qualifies.
+  A pacman hook runs it after DKMS builds the module and after every change
+  to an `nvidia*` package, so switching between the open and the closed
+  driver, or to another branch, tells you whether to install or remove
+  `nvidia-dp-cec-helper`.
+- **SteamOS:** the install script decides each time it runs and prints the
+  same reason; `--backend rm` or `--backend helper` overrides it. Run it
+  again after a driver change.
 
 ## SteamOS
 
@@ -114,128 +61,143 @@ packaging/steamos/install.sh
 
 Run it as `deck`; it asks for sudo for the install steps (set a password
 with `passwd` first if you have none). It needs network access and about
-1 GB in `~/.cache` and `~/.local/share/containers`.
+1 GB in `~/.cache` and `~/.local/share/containers`. `--dry-run` builds,
+then prints the package's files, the backend and every change, and changes
+nothing.
 
-SteamOS has no kernel headers and no supported toolchain, its root
-filesystem is replaced on every update, and only an allowlist of `/etc`
-survives an update (`/usr/lib/rauc/atomic-update-keep.conf`, shipped in
-`steamos-customizations-jupiter`). The script works with that:
+SteamOS has no kernel headers or toolchain, replaces its root filesystem on
+every update, and keeps only an allowlist of `/etc`. The script:
 
-- It looks up the kernel package that owns `/usr/lib/modules/$(uname -r)`
-  in SteamOS's package database (`/usr/lib/holo/pacmandb/local`), downloads
-  the matching `linux-neptune-*-headers` package from Valve's repository
-  (the `[jupiter-*]` repository and the mirror from `/etc/pacman.conf`, e.g.
-  `https://steamdeck-packages.steamos.cloud/archlinux-mirror/jupiter-3.9/os/x86_64/linux-neptune-72-headers-7.2.15.valve1nofrl-1-x86_64.pkg.tar.zst`)
-  and extracts it under `~/.cache/nvidia-dp-cec/steamos`.
-- It builds the module and the static helper in a rootless podman
-  container (Arch Linux, `packaging/steamos/Containerfile`); Valve builds
-  its kernels with Arch's gcc and rust.
-- The module goes to `/home/.nvidia-dp-cec/modules/<release>/` (root-owned;
-  `/home` survives updates). `nvidia-dp-cec-load.service` in
-  `/etc/systemd/system` loads the one for the running kernel with `insmod`
-  and the chosen backend: SteamOS keeps `/etc/systemd/system/*.service` and
-  `*.wants/` across updates, but not `/etc/modules-load.d` or
-  `/etc/modprobe.d`, and `modprobe` only finds modules under `/usr`.
-- Helper backend: the helper is `/home/.nvidia-dp-cec/nvidia-dp-cec-helper`,
-  its unit `/etc/systemd/system/nvidia-dp-cec-helper.service`.
-- It keeps the module of one older kernel too, for the boot menu's previous
-  SteamOS version.
+- downloads Valve's `linux-neptune-*-headers` package for the running kernel
+  (`--kver` and `--headers` build for another kernel);
+- builds the module and a static helper in a rootless podman container, with
+  the same recipe as the Arch packages (`--refresh-image` rebuilds the
+  container from a newer Arch Linux image, for when a build fails months
+  after the first one);
+- installs them under `/home/.nvidia-dp-cec` (which survives updates),
+  keeping the module of one older kernel for the boot menu's previous
+  SteamOS version, and its units in `/etc/systemd/system`:
+  `nvidia-dp-cec-load.service` loads the module at boot with the chosen
+  backend, `nvidia-dp-cec-helper.service` runs the helper (helper backend
+  only), and `nvidia-dp-cec-volume@deck.service` handles
+  [TV volume](#tv-volume);
+- if an older version is running, stops cecd, cec-audio-control and the
+  helper, swaps the module, and starts them again.
+
+To update, pull the new version and run `packaging/steamos/install.sh`
+again.
 
 **After a SteamOS update that brings a new kernel, run
 `packaging/steamos/install.sh` again.** Until then the module does not load
-(`systemctl status nvidia-dp-cec-load` shows the failed assertion), CEC is
-off and TV volume stays with the PC. The script downloads the new headers and
-rebuilds; it also picks the backend again, in case the update changed the
-NVIDIA driver.
+(`systemctl status nvidia-dp-cec-load` shows a failed assertion), CEC is off
+and the volume stays with the PC. The script downloads the new headers,
+rebuilds, and picks the backend again in case the update changed the NVIDIA
+driver. Doing this automatically during the SteamOS update is a future item.
 
-Remove everything with `packaging/steamos/uninstall.sh`.
+## Arch Linux
 
-## TV volume (SteamOS's cec-audio-control)
+Needs `base-devel`, `git`, `dkms` and the headers package of every kernel
+you boot (`linux-headers`, `linux-lts-headers`, `linux-cachyos-headers`, …).
+`makepkg -s` installs the rest of the build dependencies (`rust`). It builds
+two packages from the checkout's committed `HEAD` (uncommitted changes are
+left out):
 
-SteamOS turns on CEC volume only for AMD's HDMI audio card. For the NVIDIA
-HDMI audio card a WirePlumber drop-in does the same
-(`90-nvidia-dp-cec-volume.conf`, tracker F48). It only matters with
-`cec-audio-control` installed (SteamOS, or Valve's packages elsewhere):
+|Package|Install|Contents|
+|---|---|---|
+|`nvidia-dp-cec-dkms`|Always|The module's source for DKMS, which builds it for every installed kernel with `CONFIG_RUST=y` and again on every kernel update; loading at boot (`modules-load.d`); `nvidia-dp-cec-check` and its pacman hook; the swap hook; the TV volume unit|
+|`nvidia-dp-cec-helper`|Only where `nvidia-dp-cec-check` says so|The helper, its hardened service and a udev rule that starts it, and `backend=helper` for the module. It requires the `nvidia-dp-cec-dkms` built with it|
 
-- It is system-wide, in `/etc/wireplumber/wireplumber.conf.d/` (on SteamOS
-  that is `/run/wireplumber/wireplumber.conf.d/`: `/etc/wireplumber` links to
-  `/run/wireplumber`, which SteamOS rebuilds at every boot).
-- A unit writes it at boot only if the module is loaded, removes it
-  otherwise and when stopped, and uninstalling removes it. It must not stay
-  without the module: it hands the volume to the TV
-  (`device.routes.default-sink-volume = 1.0`), which only works over CEC.
-- Like Valve's own profile it points at the cec-audio-control socket of one
-  user, `/run/user/<uid>/cec-audio-control/…`.
+```bash
+git clone https://github.com/TedVanderfeen/nvidia-dp-cec
+cd nvidia-dp-cec/packaging
+makepkg -s                                                  # builds both packages
+sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-dkms-)"
+# only if nvidia-dp-cec-check (printed by pacman) says so:
+sudo pacman -U "$(makepkg --packagelist | grep /nvidia-dp-cec-helper-)"
+sudo modprobe nvidia_dp_cec                                 # or reboot
+```
 
-SteamOS: the install script sets it up for the desktop user (`deck`, or
-`--user NAME`) as `nvidia-dp-cec-volume.service` and restarts WirePlumber.
+The DKMS build uses the kernel's exact rustc, extracted into
+`/var/cache/nvidia-dp-cec/toolchains/` (about 400 MB per rustc release)
+from pacman's package cache, or from the Arch Linux Archive when the cache
+lacks it, after checking the package signatures against pacman's keyring.
+Toolchains no installed kernel needs are deleted.
 
-Arch: `nvidia-dp-cec-dkms` ships it as a template unit, enabled for one user
-(the package does not know which):
+To update, `git pull`, then `makepkg -s` and `pacman -U` the same packages
+as before. When the module is loaded and has changed (a new version, or the
+helper package installed or removed), a pacman hook swaps it in place,
+stopping cecd and cec-audio-control while it does and starting them again.
+
+## TV volume
+
+SteamOS turns on CEC volume (`cec-audio-control`) only for AMD's HDMI audio
+card. For the NVIDIA HDMI audio card a WirePlumber drop-in does the same. It
+matters only with `cec-audio-control` installed (SteamOS, or Valve's
+packages elsewhere).
+
+- The drop-in hands the volume to the TV, which only works over CEC, so it
+  must not outlive the module. A unit writes it at boot only if the module
+  is loaded, removes it otherwise and when stopped, and restarts
+  WirePlumber, which reads drop-ins only when it starts.
+- It is system-wide, `/etc/wireplumber/wireplumber.conf.d/90-nvidia-dp-cec-volume.conf`
+  (on SteamOS under `/run/wireplumber`, which SteamOS rebuilds at every
+  boot).
+- Like Valve's own profile, it names one user's cec-audio-control socket, so
+  the unit is a template instance per user; enable one.
+
+SteamOS: the install script enables it for `deck` (`--user NAME` for
+another desktop user). Arch: enable it yourself:
 
 ```bash
 sudo systemctl enable --now nvidia-dp-cec-volume@USER.service
 ```
 
-Removing the package stops and disables it, which removes the drop-in.
+Uninstalling stops and disables every instance, which removes the drop-in.
 
-## Updating
+## TV off suspends the PC
 
-- **Arch:** `git pull`, then `makepkg -s` and `pacman -U` the same packages
-  as before. The new module loads at the next boot, or after stopping cecd
-  and cec-audio-control (an open `/dev/cecN` keeps the module loaded) and
-  `sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec`.
-- **SteamOS:** pull the new version and run the install script again. It
-  builds first, then stops cecd and cec-audio-control in every user session
-  and the helper, unloads the old module, installs and loads the new one,
-  and starts them again. `--refresh-image` also rebuilds the build
-  container from a newer Arch Linux image, for when a build fails months
-  after the first one.
+With cecd running (SteamOS), turning the TV off with its own remote makes the
+TV broadcast standby, and cecd suspends the PC; the controller wakes it.
+That is SteamOS's behaviour, not the module's: cecd's `allow_standby`
+option, which Steam writes from its HDMI-CEC settings. To keep the PC
+running when the TV goes off, turn that HDMI-CEC option off in Steam's
+settings. Without Steam (cecd alone), set `allow_standby` to false in a file
+under `~/.config/cecd/config.d/`.
 
 ## Secure Boot
 
-A kernel either requires module signatures or loads unsigned modules and
-marks itself tainted (taint flag `E`, bit 13 of `/proc/sys/kernel/tainted`).
-It requires them, refusing unsigned modules and modules signed with a key
-it does not trust, when:
+A kernel either requires module signatures, refusing unsigned modules and
+modules signed with a key it doesn't trust, or loads unsigned modules and
+marks itself tainted (taint flag `E`). It requires them when:
 
 - `module.sig_enforce` is on (`cat /sys/module/module/parameters/sig_enforce`
   prints `Y`): kernels built with `CONFIG_MODULE_SIG_FORCE`, booted with
   `module.sig_enforce=1`, or with Secure Boot on and an IMA architecture
-  policy (`CONFIG_IMA_ARCH_POLICY`: Bazzite, Ubuntu); or
+  policy (Bazzite, Ubuntu); or
 - kernel lockdown is in `integrity` or `confidentiality` mode
-  (`cat /sys/kernel/security/lockdown`). Kernels built with
-  `CONFIG_LOCK_DOWN_IN_SECURE_BOOT` (Ubuntu) turn it on with Secure Boot.
+  (`cat /sys/kernel/security/lockdown`), which some kernels (Ubuntu) turn on
+  with Secure Boot.
 
-Secure Boot alone (`mokutil --sb-state`) does not decide it: Arch's,
-CachyOS's and SteamOS's kernels have neither, so they load unsigned
-modules, tainting, with Secure Boot on. SteamOS's kernel (7.2.15-valve1)
-has `CONFIG_MODULE_SIG=y` but neither `CONFIG_MODULE_SIG_FORCE` nor lockdown
-(`CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y`).
+Secure Boot alone (`mokutil --sb-state`) doesn't decide it: Arch's,
+CachyOS's and SteamOS's kernels load unsigned modules, tainting, with Secure
+Boot on. Where unsigned modules load, the install only says that the module
+taints the kernel.
 
-For another kernel than the running one, the scripts go by its `.config`:
-`CONFIG_MODULE_SIG_FORCE`, lockdown forced by
-`CONFIG_LOCK_DOWN_KERNEL_FORCE_*`, or `CONFIG_LOCK_DOWN_IN_SECURE_BOOT` with
-Secure Boot on; boot parameters are unknown there.
-
-When Secure Boot is on, a kernel the module is built for does not accept
-unsigned modules, and there is no enrolled signing key to sign the module
-with, the SteamOS script and the Arch package build (`makepkg`) stop before
-changing anything, and `nvidia-dp-cec-check` exits with status 3:
+When Secure Boot is on, a kernel the module is built for refuses unsigned
+modules, and there is no enrolled key to sign it with, the SteamOS script
+and the Arch package build stop before changing anything, and
+`nvidia-dp-cec-check` exits with status 3:
 
 ```text
 Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing.
 ```
-
-Where unsigned modules load anyway (Secure Boot on but not enforced, as on
-SteamOS and CachyOS), they only say that the module loads with a taint.
 
 ### Generating and enrolling a signing key
 
 These steps use a Machine Owner Key (MOK), which shim and MokManager load.
 Machines that boot with their own Secure Boot keys instead of shim (for
 example set up with `sbctl`) don't use the MOK list; there the key has to be
-trusted another way, and the steps below don't apply as written.
+trusted another way.
 
 1. Generate a key and a certificate (DER, which `mokutil` needs), once:
 
@@ -244,7 +206,7 @@ trusted another way, and the steps below don't apply as written.
        -subj "/CN=nvidia-dp-cec module signing/" -keyout MOK.priv -outform DER -out MOK.der
    ```
 
-   Keep `MOK.priv` private (readable by root only on Arch).
+   Keep `MOK.priv` private.
 2. Enroll the certificate:
 
    ```bash
@@ -253,7 +215,7 @@ trusted another way, and the steps below don't apply as written.
 
    Reboot. MokManager starts before the system: choose *Enroll MOK*,
    *Continue*, *Yes*, enter that password, and reboot.
-3. Check that it is enrolled; the scripts run the same check:
+3. Check that it is enrolled; the install runs the same check:
 
    ```bash
    mokutil --test-key MOK.der       # "MOK.der is already enrolled"
@@ -261,11 +223,8 @@ trusted another way, and the steps below don't apply as written.
 
 4. Point the build at the key:
    - **SteamOS:** pass it on every install:
-     `--sign-key MOK.priv --sign-cert MOK.der`. The script signs with the
-     kernel's `scripts/sign-file` and the kernel's hash
-     (`CONFIG_MODULE_SIG_HASH`).
-   - **Arch (DKMS):** DKMS signs every module it builds with
-     `mok_signing_key` and `mok_certificate`, by default its own
+     `packaging/steamos/install.sh --sign-key MOK.priv --sign-cert MOK.der`.
+   - **Arch:** DKMS signs every module it builds, by default with its own
      `/var/lib/dkms/mok.key` and `mok.pub` (created on its first build).
      Point it at your key:
 
@@ -278,18 +237,79 @@ trusted another way, and the steps below don't apply as written.
      ```
 
      Or enroll DKMS's own certificate instead
-     (`sudo mokutil --import /var/lib/dkms/mok.pub`). Then build and
-     install the packages as above.
+     (`sudo mokutil --import /var/lib/dkms/mok.pub`). Then build and install
+     the packages.
 
 The NVIDIA driver's own modules need the same treatment on such kernels.
 
-## Checks
+## Uninstalling
+
+- **SteamOS:** `packaging/steamos/uninstall.sh` (`--dry-run` shows what it
+  would do). It stops cecd, cec-audio-control and the helper, unloads the
+  module, disables the volume instances (removing the drop-in) and the
+  units, and deletes `/home/.nvidia-dp-cec`, the units in
+  `/etc/systemd/system`, the build cache in `~/.cache/nvidia-dp-cec` and the
+  build container image.
+- **Arch:** `sudo pacman -R nvidia-dp-cec-helper nvidia-dp-cec-dkms`. DKMS
+  removes the built modules, the volume instances are disabled (removing the
+  drop-in), and `/var/cache/nvidia-dp-cec` is deleted. The loaded module
+  stays until reboot or `sudo modprobe -r nvidia_dp_cec`. Removing only
+  `nvidia-dp-cec-helper` switches to the RM backend.
+
+## Troubleshooting
+
+Where to look:
 
 ```bash
-journalctl -k -g nvidia_dp_cec      # backend, GPUs, adapters
-cec-ctl -d0                         # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
-nvidia-dp-cec-check                 # Arch: backend decision, packages as needed?
-dkms status nvidia-dp-cec           # Arch: built for which kernels
-systemctl status nvidia-dp-cec-helper            # helper backend
-systemctl status nvidia-dp-cec-load nvidia-dp-cec-volume   # SteamOS
+journalctl -k -g nvidia_dp_cec                 # the module: backend, GPUs, adapters, refusals
+cec-ctl -d0                                    # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
+journalctl -u nvidia-dp-cec-helper             # the helper (helper backend)
+systemctl status nvidia-dp-cec-load            # SteamOS: loading at boot
+systemctl status 'nvidia-dp-cec-volume@*'      # TV volume drop-in
+nvidia-dp-cec-check                            # Arch: backend decision, packages as needed?
+dkms status nvidia-dp-cec                      # Arch: built for which kernels
 ```
+
+Common failures:
+
+|Symptom|Cause and fix|
+|---|---|
+|SteamOS: `nvidia-dp-cec-load` failed its assertion|A new kernel from a SteamOS update: run `packaging/steamos/install.sh` again|
+|The module refuses to load: `EPERM` (proprietary taint), `ENOENT` (NVIDIA driver not loaded or too old), `EOPNOTSUPP` (driver branch not supported, or a kCFI kernel)|The RM backend can't be used on this driver or kernel; the log line names the cause. SteamOS: run the install script again. Arch: run `nvidia-dp-cec-check` and install `nvidia-dp-cec-helper` if it says so|
+|The module refuses to load for its signature|See [Secure Boot](#secure-boot)|
+|No `/dev/cecN`, and the log says it waits for a GPU|At boot the module can load before nvidia-drm has opened the GPU; it checks again every 5 s and sets the GPU up when it appears|
+|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or, on the helper backend, the helper isn't running (`journalctl -u nvidia-dp-cec-helper`)|
+|The helper exits with status 2 and restarts every 5 s|No usable NVIDIA GPU yet, or the module isn't loaded with `backend=helper`|
+|The module refuses the helper's interface version|Module and helper come from different builds: install both again from the same checkout|
+|`/dev/cecN` without DRM connector info|A newly connected display gets 10 s for nvidia-drm to show its EDID; after that it registers without the connector and registers again once the connector appears|
+|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open: stop them first (the install scripts and the swap hook do this). Unload `nvidia_dp_cec` before the NVIDIA driver|
+|No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
+|The TV doesn't come on after a wake request|Some TVs (the test rig's TCL) get stuck powering on when told to wake while still going into standby (seen 8 and 13 s after standby, fine from 15 s); a second wake request brings it on|
+
+`nvidia-dp-cec-check` exit status:
+
+|Status|Meaning|
+|---|---|
+|0|Installed as needed|
+|1|A package change is needed (it says which)|
+|2|Nothing to decide: the module isn't built, or no NVIDIA driver is installed|
+|3|The module won't load: Secure Boot without an enrolled signing key|
+
+## Other distributions
+
+No packages yet. The module needs kernel headers with the kernel's Rust
+metadata and the exact rustc build that built the kernel:
+
+- **Ubuntu:** possible, untested. 26.04's kernel (7.0) has Rust;
+  `linux-lib-rust-<release>` carries the metadata and `rustc-1.93` is the
+  kernel's rustc. The module builds against `7.0.0-48-generic` that way but
+  has not been loaded on Ubuntu. Build it by hand
+  ([`development.md`](development.md#building)) with
+  `linux-headers-$(uname -r)` and `linux-lib-rust-$(uname -r)` installed;
+  with Secure Boot, Ubuntu's kernel requires signed modules.
+- **Fedora, Bazzite:** blocked: `kernel-devel` ships no `rust/*.rmeta`, so
+  out-of-tree Rust modules can't build. The metadata would have to be
+  rebuilt from the kernel sources for every kernel.
+- **Debian:** unchecked.
+- **Kodi distributions:** LibreELEC has no Rust kernel, so its stock images
+  can't load the module; CoreELEC's and OSMC's kernels are too old for Rust.
