@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 CC      ?= cc
 CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Iinclude -Isrc
+CFLAGS  += -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Iinclude -Iinclude/uapi -Isrc
 LDFLAGS ?=
 
 BUILD   := build
 HELPER  := $(BUILD)/nvidia-dp-cec-helper
 
-HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c
+HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c src/service.c
 TESTS       := $(BUILD)/test_aux $(BUILD)/test_cec_tunnel $(BUILD)/test_drm $(BUILD)/test_edid $(BUILD)/test_version
 
 .PHONY: all test static clean

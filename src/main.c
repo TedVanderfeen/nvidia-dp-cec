@@ -15,6 +15,7 @@
 #include "edid.h"
 #include "log.h"
 #include "rm.h"
+#include "service.h"
 
 static void usage(FILE *f)
 {
@@ -23,6 +24,8 @@ static void usage(FILE *f)
 	      "Commands:\n"
 	      "  probe   List connected DisplayPort displays and their CEC tunneling\n"
 	      "          support (read-only; default)\n"
+	      "  run     Service: register CEC adapters with nvidia-dp-cec.ko and relay\n"
+	      "          CEC traffic until SIGTERM\n"
 	      "  test-tx Debug: on the first CEC-capable adapter, temporarily enable\n"
 	      "          tunneling as logical address 4, ask the TV for its power status\n"
 	      "          and print the reply, then restore the adapter's previous state\n"
@@ -301,6 +304,8 @@ int main(int argc, char **argv)
 		return cmd_probe();
 	if (strcmp(cmd, "test-tx") == 0)
 		return cmd_test_tx();
+	if (strcmp(cmd, "run") == 0)
+		return service_run();
 	log_err("unknown command '%s'", cmd);
 	usage(stderr);
 	return 2;
