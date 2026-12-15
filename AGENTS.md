@@ -109,9 +109,11 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
      major (F17: the `NVOS21`/`NVOS64` alloc change in 575, `open_gpu` in
      595; F64: `GET_SUPPORTED`/`GET_CONNECT_STATE` before 555,
      `SystemCtrl::for_major`).
-   - Kernel GPU access runs only on driver branches in its allowlist.
-     Nothing checks sizes on that path, so a wrong layout corrupts kernel
-     memory.
+   - Kernel GPU access runs only on driver branches in its allowlist. RM
+     checks each control's `paramsSize` against its control table on both
+     paths (`rs_resource.c`), but on the in-kernel path nothing checks the
+     top-level `NVOS*` structs, the ops table layout, or controls whose
+     table size is 0, so a wrong layout there corrupts kernel memory.
 5. **The NVIDIA boundary.**
    - The module never links against NVIDIA symbols. It reaches RM only
      through `symbol_get("nvidia_get_rm_ops")` at runtime.
