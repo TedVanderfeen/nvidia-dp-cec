@@ -1,8 +1,8 @@
 # Building
 
-There are no packages yet: DKMS, a systemd unit and a SteamOS installer are
-planned (tracker milestone M4). Until then, build from source with the
-commands below.
+Building by hand, for development. To install, use the install scripts
+([`install.md`](install.md)): they build the module the same way (DKMS on
+distributions that have it, a container on SteamOS) and pick the backend.
 
 ## Tests
 
@@ -60,6 +60,8 @@ release, or the same release from rustup, fails. The kmod Makefile runs
   the system LLVM differs, downloaded from archive.archlinux.org and
   extracted into `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`.
   Nothing is installed system-wide. This needs `curl`, `zstd` and `tar`.
+  DKMS and `packaging/install.sh` build with `XDG_CACHE_HOME=/var/cache`,
+  so root's toolchains live in `/var/cache/nvidia-dp-cec/toolchains/`.
 
 On other kernels it stops with an error; install the matching rustc and pass
 it with `RUSTC=/path/to/rustc`.
@@ -76,13 +78,18 @@ build machine, as `KDIR`.
 ## Loading by hand
 
 `insmod` does not load dependencies: load the modules listed by
-`modinfo -F depends kmod/nvidia-dp-cec.ko` with `modprobe` first. With Secure
-Boot enforcing module signatures, sign the module with your own key (MOK)
-before loading it.
+`modinfo -F depends kmod/nvidia-dp-cec.ko` with `modprobe` first, and the
+NVIDIA driver (`nvidia`, `nvidia-drm`) for the RM backend. With Secure
+Boot enforcing module signatures, sign the module with your own key (MOK,
+[`install.md`](install.md#secure-boot)) before loading it.
+
+The `backend` parameter is `rm` (the default) or `helper`; the module never
+falls back from one to the other, and the installer chooses it from the
+driver ([`install.md`](install.md#the-backend)).
 
 ```bash
-sudo insmod kmod/nvidia-dp-cec.ko               # backend=0: auto
-sudo insmod kmod/nvidia-dp-cec.ko backend=2     # force the helper backend
+sudo insmod kmod/nvidia-dp-cec.ko               # backend=rm: in-kernel RM
+sudo insmod kmod/nvidia-dp-cec.ko backend=helper
 sudo ./build/nvidia-dp-cec-helper run           # helper backend only
 ```
 

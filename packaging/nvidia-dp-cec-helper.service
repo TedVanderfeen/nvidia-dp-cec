@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec helper backend: DisplayPort AUX I/O for nvidia-dp-cec.ko.
+# Installed by packaging/install.sh or packaging/steamos/install.sh only when
+# the module is configured for the helper backend, with the helper's path.
+#
+# The helper needs root with CAP_SYS_ADMIN only: the AUX control
+# (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA
+# driver grants that per ioctl through capable(CAP_SYS_ADMIN). It opens
+# /proc/driver/nvidia/version, /dev/nvidiactl, /dev/nvidiaN (major 195:
+# "nvidia" in /proc/devices, "nvidia-frontend" in older drivers such as 535)
+# and /dev/nvidia-dp-cec, and reads /sys/class/drm/*/{edid,connector_id}.
+# Nothing else.
+
+[Unit]
+Description=nvidia-dp-cec helper (DisplayPort CEC tunneling for the NVIDIA driver)
+After=systemd-modules-load.service nvidia-dp-cec-load.service nvidia-persistenced.service
+# No module, no work: skip instead of failing in a loop (e.g. on SteamOS
+# after an OS update, until the module is rebuilt)
+ConditionPathExists=/dev/nvidia-dp-cec
+
+[Service]
+Type=exec
+ExecStart=@HELPER@ run
+Restart=on-failure
+RestartSec=2
+
+User=root
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidia-frontend rw
+DeviceAllow=/dev/nvidia-dp-cec rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

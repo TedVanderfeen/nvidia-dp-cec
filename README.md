@@ -15,7 +15,7 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
   resume, standby on suspend, TV remote as input, TV/AVR volume). SteamOS's CEC
   stack (cecd, steamos-manager, cec-audio-control) works unchanged once
   `/dev/cecN` exists; TV volume also needs a WirePlumber drop-in for the
-  NVIDIA HDMI audio card (below).
+  NVIDIA HDMI audio card, which the installer adds.
 - **Everywhere:** `cec-ctl`, libcec and the applications built on it, such as
   Kodi.
 
@@ -62,8 +62,9 @@ framework, with its DRM connector and the TV's physical address from the
 EDID. The framework handles the CEC protocol; the module only moves messages
 between the framework and the adapter registers.
 
-The module reaches the registers in one of two ways, picked at load time from
-the driver (see Requirements):
+The module reaches the registers in one of two ways, chosen once by the
+installer from the driver and the kernel (see Requirements); the module
+never switches at run time:
 
 - **RM backend:** the module calls the NVIDIA driver's Resource Manager
   itself. Nothing runs in userspace.
@@ -79,7 +80,7 @@ Details, including how the module stays out of the NVIDIA driver's way:
 |---|---|
 |Helper (`src/`)|Done (below)|
 |Kernel module (Rust, both backends)|Runs on the test rig with both backends; checks still open (below)|
-|Packaging (DKMS, systemd unit, SteamOS install)|Not started|
+|Packaging (install scripts with DKMS, SteamOS install)|Written and dry-run tested; not yet run on the test rig|
 
 Verified on the test rig (RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
 CH7218 adapter, TCL TV) with the Rust module, using the in-kernel RM backend
@@ -99,8 +100,8 @@ unless noted:
   controller wake turn the TV off and on.
 - TV volume from Steam's slider (Quick Access shows a "TV volume" row),
   through `cec-audio-control`. This needs a WirePlumber drop-in, because
-  SteamOS enables CEC volume only for AMD's HDMI audio card; the packaging
-  will install it together with the module.
+  SteamOS enables CEC volume only for AMD's HDMI audio card; the installer
+  adds it together with the module.
 - Replugging the HDMI cable: the adapter comes back with its DRM connector.
 - The helper backend, with the existing helper: the same queries and remote
   keys work; restarting the helper within 5 s keeps `/dev/cec0`.
@@ -118,6 +119,30 @@ are well outside that window.
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
 
+## Installing
+
+There are no distribution packages yet; the install scripts build the
+module for your kernel, pick the backend and set everything up. Each takes
+`--dry-run` to show its decision and changes first.
+
+SteamOS, as the `deck` user (it asks for sudo; run it again after each
+SteamOS update that brings a new kernel):
+
+```bash
+packaging/steamos/install.sh
+packaging/steamos/uninstall.sh      # remove
+```
+
+Other distributions (DKMS when installed):
+
+```bash
+sudo packaging/install.sh
+sudo packaging/uninstall.sh         # remove
+```
+
+What goes where, updating, TV volume and Secure Boot (MOK signing):
+[`docs/install.md`](docs/install.md).
+
 ## Building
 
 ```bash
@@ -126,9 +151,8 @@ make static           # helper: build/nvidia-dp-cec-helper, static
 make -C kmod W=1      # module: kmod/nvidia-dp-cec.ko, for the running kernel
 ```
 
-No packages or install script exist yet. Toolchain details, building for
-another kernel (such as SteamOS's) and loading the module by hand:
-[`docs/building.md`](docs/building.md).
+Toolchain details, building for another kernel (such as SteamOS's) and
+loading the module by hand: [`docs/building.md`](docs/building.md).
 
 ## Further reading
 
