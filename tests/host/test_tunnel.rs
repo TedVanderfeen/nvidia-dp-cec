@@ -3,8 +3,9 @@
 //! sequence and the discovery probe.
 
 use crate::fake::*;
-use crate::shared::aux::{AuxError, MAX_RETRIES};
+use crate::shared::aux::{AuxError, MAX_REPLY_TIMEOUTS, MAX_RETRIES};
 use crate::shared::dpcd::*;
+use crate::shared::rm::abi::{NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, NV_OK};
 use crate::shared::tunnel::*;
 use crate::shared::uapi::*;
 
@@ -12,6 +13,9 @@ const CTL: u32 = DP_CEC_TUNNELING_CONTROL;
 const FLAGS: u32 = DP_CEC_TUNNELING_IRQ_FLAGS;
 const EIO: i32 = -5;
 const ETIMEDOUT: i32 = -110;
+
+/// A reply TIMEOUT: the sink did not answer within the AUX timeout.
+const TIMEOUT: Step = Step { status: NV_OK, reply_type: NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, done: Some(0), retry_ms: 0 };
 
 /// The errno of a failed call: the failure kind, without the diagnostics.
 fn errno<T: core::fmt::Debug>(r: Result<T, AuxError>) -> i32 {
@@ -440,6 +444,8 @@ fn service_link_down_never_disables_block_reads() {
     // DEFER/timeouts exhausted in both reads: not counted either
     f.script(&[DEFER; 2 * (MAX_RETRIES as usize + 1)]);
     assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), ETIMEDOUT);
+    f.script(&[TIMEOUT; 2 * MAX_REPLY_TIMEOUTS as usize]);
+    assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), ETIMEDOUT);
     // one real refusal is not enough
     f.script(&[NACK]);
     assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, None);
@@ -459,10 +465,28 @@ fn service_block_timeouts_fall_back_after_two_checks() {
     let s = service(&mut f, &mut blk, &on(), true).unwrap();
     assert_eq!((s.ev.tx, s.block_off), (TxResult::Ok, None));
     assert_eq!(&f.reads[f.reads.len() - 3..], [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
-    f.script(&[DEFER; MAX_RETRIES as usize + 1]);
+    // reply TIMEOUTs count the same
+    f.script(&[TIMEOUT; MAX_REPLY_TIMEOUTS as usize]);
     assert_eq!(service(&mut f, &mut blk, &on(), true).unwrap().block_off, Some(BlockOff::Refused));
     f.reads.clear();
     service(&mut f, &mut blk, &on(), true).unwrap();
     assert_eq!(f.reads, [(FLAGS, 1), (CTL, 1), (MASK, 2)]);
 }
 
+#[test]
+fn service_dead_link_fails_in_three_plus_three_attempts() {
+    // a silent sink: the block read and the IRQ_FLAGS read each stop at the
+    // reply-TIMEOUT cap, and the failure is not counted as a refusal
+    let mut f = armed();
+    let mut blk = BlockReads::default();
+    for _ in 0..3 {
+        f.calls = 0;
+        f.script(&[TIMEOUT; 64]);
+        assert_eq!(errno(service(&mut f, &mut blk, &on(), true)), ETIMEDOUT);
+        assert_eq!(f.calls, 2 * MAX_REPLY_TIMEOUTS);
+    }
+    f.script(&[]);
+    f.reads.clear();
+    service(&mut f, &mut blk, &on(), true).unwrap();
+    assert_eq!(f.reads, [(CTL, 15)]);
+}

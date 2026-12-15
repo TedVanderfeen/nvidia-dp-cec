@@ -8,9 +8,10 @@
 //! state is held between them.
 //!
 //! Retries, per chunk unless noted:
-//! - DEFER, reply TIMEOUT, an ACK without data, and RM's
-//!   `NV_ERR_TIMEOUT(_RETRY)` (as NVIDIA's DP library): [`MAX_RETRIES`],
-//!   [`RETRY_SLEEP_US`] apart.
+//! - DEFER, an ACK without data, and RM's `NV_ERR_TIMEOUT(_RETRY)` (as
+//!   NVIDIA's DP library): [`MAX_RETRIES`], [`RETRY_SLEEP_US`] apart.
+//! - Reply TIMEOUT: the transfer fails at the [`MAX_REPLY_TIMEOUTS`]th, unless
+//!   a DEFER came first in this chunk; then it counts as a DEFER.
 //! - Any failing RM status with a retry hint: the hint, capped at
 //!   [`MAX_RM_RETRY_MS`], [`MAX_RM_RETRIES`] times per transfer.
 //! - NACK, an I2C reply type, or any other failing RM status: no retry.
@@ -33,7 +34,13 @@ use super::rm::abi::{
 pub(crate) const MAX_CHUNK: usize = NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE;
 /// DEFER-like retries tolerated per chunk (module documentation).
 pub(crate) const MAX_RETRIES: u32 = 16;
-/// Sleep between DEFER/timeout retries.
+/// Reply TIMEOUTs per chunk that end the transfer when no DEFER came first in
+/// that chunk: the sink is silent or gone. The 3 attempts of DP 1.4 §2.8.2, as
+/// AMD DC's `dce_aux_transfer_with_retries()`; after a DEFER the sink is alive
+/// but busy, as there.
+pub(crate) const MAX_REPLY_TIMEOUTS: u32 = 3;
+/// Sleep between DEFER/timeout retries. More than the spec's 400 µs, which
+/// the AUX hardware already waited after a reply TIMEOUT.
 pub(crate) const RETRY_SLEEP_US: u32 = 500;
 /// RM "retry after `retry_ms`" statuses tolerated per transfer.
 pub(crate) const MAX_RM_RETRIES: u32 = 3;
@@ -189,7 +196,11 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
 
     let mut diag = AuxDiag::default();
     let mut faulted = false;
+    // Per chunk: DEFER-like retries, reply TIMEOUTs counted against
+    // MAX_REPLY_TIMEOUTS, and whether a DEFER came.
     let mut retries = 0u32;
+    let mut timeouts = 0u32;
+    let mut deferred = false;
     let mut off = 0usize;
     while off < len {
         let chunk = (len - off).min(MAX_CHUNK);
@@ -209,6 +220,8 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
                 }
                 off += done;
                 retries = 0;
+                timeouts = 0;
+                deferred = false;
                 continue;
             }
         }
@@ -229,11 +242,13 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
             b.sleep_us(us);
             continue;
         }
+        let mut timeout = false;
         if r.status == NV_OK {
             match r.reply_type {
                 // No progress, or a nonsensical count: retry.
                 NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK => {}
-                NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER | NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT => {}
+                NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER => deferred = true,
+                NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT => timeout = !deferred,
                 NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK => return Err(AuxError::Io(diag)),
                 // I2C reply types on a native transaction: as bad as a NACK.
                 _ => return Err(AuxError::Io(diag)),
@@ -245,7 +260,8 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
         }
 
         retries += 1;
-        if retries > MAX_RETRIES {
+        timeouts += u32::from(timeout);
+        if retries > MAX_RETRIES || timeouts >= MAX_REPLY_TIMEOUTS {
             return Err(AuxError::TimedOut(diag));
         }
         diag.slept_us = diag.slept_us.saturating_add(RETRY_SLEEP_US);

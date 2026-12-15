@@ -91,7 +91,7 @@ shared;`). Every behaviour is implemented once:
 |File|Contents|
 |---|---|
 |`dpcd.rs`|The register map and `writable()`, the rule-1 window|
-|`aux.rs`|Chunked AUX (≤16 bytes per transaction) with DEFER and RM retries, over the `AuxBackend` trait|
+|`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept, and the first poll error of a run logs them|
 |`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm when the adapter lost its state, idle, and the capability probe|
 |`edid.rs`|Physical address and manufacturer from the EDID|
 |`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll and state check, a 5 s rescan, a 2 s transmit timeout, IRQ filtering and coalescing|

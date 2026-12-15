@@ -103,6 +103,64 @@ fn endless_defer_gives_up() {
 }
 
 #[test]
+fn reply_timeouts_give_up_after_three_attempts() {
+    // a silent or vanished sink (DP 1.4 §2.8.2)
+    let mut f = Fake::patterned();
+    f.script(&[TIMEOUT; 64]);
+    let mut buf = [0u8; 1];
+    let timeout = reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT);
+    let want = diag(timeout, MAX_REPLY_TIMEOUTS, 0, 2 * RETRY_SLEEP_US);
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::TimedOut(want)));
+    assert_eq!(f.calls, 3);
+    assert_eq!(f.slept_us, 2 * u64::from(RETRY_SLEEP_US));
+}
+
+#[test]
+fn fewer_reply_timeouts_are_retried() {
+    let mut f = Fake::patterned();
+    f.script(&[TIMEOUT, TIMEOUT, ACK_ALL]);
+    let mut buf = [0u8; 1];
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Ok(()));
+    assert_eq!(f.calls, 3);
+}
+
+#[test]
+fn reply_timeout_count_resets_after_progress() {
+    let mut f = Fake::patterned();
+    f.script(&[TIMEOUT, TIMEOUT, ack(16), TIMEOUT, TIMEOUT, ACK_ALL]);
+    let mut buf = [0u8; 20];
+    assert_eq!(read(&mut f, 0, &mut buf), Ok(()));
+    assert_eq!(buf[..], f.mem[..20]);
+}
+
+#[test]
+fn reply_timeouts_after_a_defer_use_the_defer_budget() {
+    // the sink is alive but busy
+    let mut f = Fake::patterned();
+    let mut s = vec![DEFER];
+    s.extend([TIMEOUT; MAX_RETRIES as usize - 1]);
+    s.push(ACK_ALL);
+    f.script(&s);
+    let mut buf = [0u8; 1];
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Ok(()));
+    assert_eq!(f.calls, MAX_RETRIES + 1);
+
+    let mut f = Fake::patterned();
+    let mut s = vec![DEFER];
+    s.extend([TIMEOUT; 64]);
+    f.script(&s);
+    let want = AuxDiag {
+        first: reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER),
+        last: reply(NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT),
+        attempts: MAX_RETRIES + 1,
+        rm_retries: 0,
+        slept_us: MAX_RETRIES * RETRY_SLEEP_US,
+    };
+    assert_eq!(read(&mut f, 0x3000, &mut buf), Err(AuxError::TimedOut(want)));
+    assert_eq!(f.calls, MAX_RETRIES + 1);
+}
+
+#[test]
 fn rm_timeout_statuses_use_the_defer_budget() {
     let mut f = Fake::patterned();
     f.script(&[rm(NV_ERR_TIMEOUT, 0); 64]);
@@ -228,7 +286,7 @@ fn diagnostics_name_the_rm_status() {
 
 #[test]
 fn diagnostics_name_a_reply_timeout() {
-    assert_eq!(failure_text(&[TIMEOUT; 17]), "ETIMEDOUT: reply TIMEOUT; 17 attempts, 0 RM retry hints, 8.0 ms slept");
+    assert_eq!(failure_text(&[TIMEOUT; 3]), "ETIMEDOUT: reply TIMEOUT; 3 attempts, 0 RM retry hints, 1.0 ms slept");
 }
 
 #[test]
