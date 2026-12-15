@@ -12,13 +12,16 @@
 #    a branch the module supports, on a kernel without kernel CFI;
 #  - backend=helper, also nvidia-dp-cec-helper: otherwise. If the kernels
 #    disagree, the helper backend, which works on all of them.
-# It also says whether each kernel requires module signatures (Secure Boot
-# with lockdown or module.sig_enforce) and whether the module is signed.
+# It also says whether each kernel accepts unsigned modules and whether the
+# module is signed. With Secure Boot on, a kernel that refuses unsigned
+# modules and no enrolled DKMS signing key (docs/install.md, Secure Boot), it
+# fails with exit status 3.
 # A pacman hook runs it after DKMS builds the module and after every change
 # of an nvidia* package.
 #
 # Exit status: 0 as configured, 1 a package change is needed, 2 nothing to
-# decide (module not built, no NVIDIA driver).
+# decide (module not built, no NVIDIA driver), 3 the module will not load:
+# Secure Boot without an enrolled signing key.
 set -euo pipefail
 
 PROG=nvidia-dp-cec-check
@@ -68,19 +71,37 @@ for kver in "${kvers[@]}"; do
 		decide_backend "$ko" "$kver" "$MODULES/$kver/build"
 		printf '%s: backend=%s: %s\n' "$kver" "$BACKEND" "$REASON"
 		if [ "$BACKEND" = rm ]; then rm+=("$kver"); else helper+=("$kver"); fi
-		signature_policy "$kver" "$MODULES/$kver/build"
 		signer=$(modinfo -F signer "$ko" 2>/dev/null) || signer=
-		case $SIG_POLICY/${signer:+signed} in
-		required/signed)
-			printf '  module signatures required (%s); signed by "%s": the kernel must trust that key (mokutil --test-key, docs/install.md)\n' "$SIG_REASON" "$signer" ;;
-		required/)
-			printf '  warning: module signatures required (%s), but the module is unsigned: it will not load (docs/install.md, Secure Boot)\n' "$SIG_REASON" ;;
-		taint/*)
-			printf '  module signatures not enforced: %s; a module the kernel cannot verify loads and taints it (E)\n' "$SIG_REASON" ;;
-		esac
+		if unsigned_modules_allowed "$kver" "$MODULES/$kver/build"; then
+			printf '  unsigned modules load (%s), tainting the kernel (E)\n' "$UNSIGNED_REASON"
+		elif [ -n "$signer" ]; then
+			printf '  unsigned modules refused (%s); the module is signed by "%s"\n' "$UNSIGNED_REASON" "$signer"
+		else
+			printf '  warning: unsigned modules refused (%s), and the module is unsigned\n' "$UNSIGNED_REASON"
+		fi
 	fi
 done
-[ ${#rm[@]} -gt 0 ] || [ ${#helper[@]} -gt 0 ] || die "no kernel to decide for"
+
+# Secure Boot: DKMS must sign with an enrolled key if a kernel refuses
+# unsigned modules
+targets=()
+for kver in "${kvers[@]}"; do
+	[ ! -r "$MODULES/$kver/build/.config" ] || targets+=("$kver" "$MODULES/$kver/build")
+done
+dkms_signing_key
+sb_abort=0
+if [ ${#targets[@]} -gt 0 ] && secure_boot_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
+	sb_abort=1
+fi
+abort_secure_boot() {
+	echo "$SECURE_BOOT_ABORT"
+	[ -z "$KEY_NOTE" ] || echo "$KEY_NOTE"
+	exit 3
+}
+[ ${#rm[@]} -gt 0 ] || [ ${#helper[@]} -gt 0 ] || {
+	[ "$sb_abort" = 0 ] || abort_secure_boot
+	die "no kernel to decide for"
+}
 
 need="rm"
 if [ ${#helper[@]} -gt 0 ]; then
@@ -107,4 +128,5 @@ loaded=$(cat /sys/module/nvidia_dp_cec/parameters/backend 2>/dev/null) || loaded
 if [ -n "$loaded" ] && [ "$loaded" != "$configured" ]; then
 	echo "The loaded module runs backend=$loaded; reboot, or stop cecd and cec-audio-control and run: sudo modprobe -r nvidia_dp_cec && sudo modprobe nvidia_dp_cec"
 fi
+[ "$sb_abort" = 0 ] || abort_secure_boot
 exit "$status"

@@ -213,32 +213,73 @@ modules, tainting, with Secure Boot on. SteamOS's kernel (7.2.15-valve1)
 has `CONFIG_MODULE_SIG=y` but neither `CONFIG_MODULE_SIG_FORCE` nor lockdown
 (`CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y`).
 
-The SteamOS script and `nvidia-dp-cec-check` check this. For the running
-kernel they read the two files above; for another kernel they go by its
-`.config` and the Secure Boot state, which misses boot parameters. The
-SteamOS script stops before installing an unsigned module that the running
-kernel would refuse; `nvidia-dp-cec-check` warns about one.
+For another kernel than the running one, the scripts go by its `.config`:
+`CONFIG_MODULE_SIG_FORCE`, lockdown forced by
+`CONFIG_LOCK_DOWN_KERNEL_FORCE_*`, or `CONFIG_LOCK_DOWN_IN_SECURE_BOOT` with
+Secure Boot on; boot parameters are unknown there.
 
-To sign, create a Machine Owner Key once and enroll it:
+When Secure Boot is on, a kernel the module is built for does not accept
+unsigned modules, and there is no enrolled signing key to sign the module
+with, the SteamOS script and the Arch package build (`makepkg`) stop before
+changing anything, and `nvidia-dp-cec-check` exits with status 3:
 
-```bash
-openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 \
-    -subj "/CN=nvidia-dp-cec module signing/" -keyout MOK.priv -outform DER -out MOK.der
-sudo mokutil --import MOK.der    # asks for a one-time password
-# reboot; in MokManager: Enroll MOK, enter that password
+```text
+Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing.
 ```
 
-Then:
+Where unsigned modules load anyway (Secure Boot on but not enforced, as on
+SteamOS and CachyOS), they only say that the module loads with a taint.
 
-- **SteamOS:** pass the key on every install:
-  `--sign-key MOK.priv --sign-cert MOK.der`. The script signs with the
-  kernel's `scripts/sign-file` and the kernel's hash
-  (`CONFIG_MODULE_SIG_HASH`).
-- **Arch (DKMS):** DKMS signs every module it builds with its own key,
-  `/var/lib/dkms/mok.key` / `mok.pub`, created on the first build; enroll
-  that one instead (`sudo mokutil --import /var/lib/dkms/mok.pub`), or point
-  DKMS at your key with `mok_signing_key=` and `mok_certificate=` in
-  `/etc/dkms/framework.conf.d/*.conf`.
+### Generating and enrolling a signing key
+
+These steps use a Machine Owner Key (MOK), which shim and MokManager load.
+Machines that boot with their own Secure Boot keys instead of shim (for
+example set up with `sbctl`) don't use the MOK list; there the key has to be
+trusted another way, and the steps below don't apply as written.
+
+1. Generate a key and a certificate (DER, which `mokutil` needs), once:
+
+   ```bash
+   openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 \
+       -subj "/CN=nvidia-dp-cec module signing/" -keyout MOK.priv -outform DER -out MOK.der
+   ```
+
+   Keep `MOK.priv` private (readable by root only on Arch).
+2. Enroll the certificate:
+
+   ```bash
+   sudo mokutil --import MOK.der    # asks for a one-time password
+   ```
+
+   Reboot. MokManager starts before the system: choose *Enroll MOK*,
+   *Continue*, *Yes*, enter that password, and reboot.
+3. Check that it is enrolled; the scripts run the same check:
+
+   ```bash
+   mokutil --test-key MOK.der       # "MOK.der is already enrolled"
+   ```
+
+4. Point the build at the key:
+   - **SteamOS:** pass it on every install:
+     `--sign-key MOK.priv --sign-cert MOK.der`. The script signs with the
+     kernel's `scripts/sign-file` and the kernel's hash
+     (`CONFIG_MODULE_SIG_HASH`).
+   - **Arch (DKMS):** DKMS signs every module it builds with
+     `mok_signing_key` and `mok_certificate`, by default its own
+     `/var/lib/dkms/mok.key` and `mok.pub` (created on its first build).
+     Point it at your key:
+
+     ```bash
+     sudo install -Dm 0600 MOK.priv /etc/dkms/nvidia-dp-cec.key
+     sudo install -Dm 0644 MOK.der /etc/dkms/nvidia-dp-cec.der
+     sudo install -d /etc/dkms/framework.conf.d
+     printf 'mok_signing_key=/etc/dkms/nvidia-dp-cec.key\nmok_certificate=/etc/dkms/nvidia-dp-cec.der\n' |
+         sudo tee /etc/dkms/framework.conf.d/nvidia-dp-cec.conf
+     ```
+
+     Or enroll DKMS's own certificate instead
+     (`sudo mokutil --import /var/lib/dkms/mok.pub`). Then build and
+     install the packages as above.
 
 The NVIDIA driver's own modules need the same treatment on such kernels.
 

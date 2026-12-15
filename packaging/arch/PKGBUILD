@@ -40,6 +40,24 @@ prepare() {
 
 build() {
 	cd "$pkgbase"
+	# Secure Boot: stop here, on the machine the packages are for, when a
+	# kernel DKMS will build for refuses unsigned modules and DKMS has no
+	# enrolled signing key (docs/install.md). pacman cannot abort the install
+	# from the package's own scriptlets or hooks.
+	local k targets=()
+	for k in /usr/lib/modules/*/build/.config; do
+		grep -qs '^CONFIG_RUST=y' "$k" || continue
+		k=${k%/build/.config}
+		targets+=("${k##*/}" "$k/build")
+	done
+	# shellcheck source=packaging/backend.sh
+	. packaging/backend.sh
+	dkms_signing_key
+	if [ ${#targets[@]} -gt 0 ] && secure_boot_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
+		error "$SECURE_BOOT_ABORT"
+		[ -z "$KEY_NOTE" ] || plain "$KEY_NOTE"
+		return 1
+	fi
 	# dynamic: Arch has the C library the helper links (tracker P1)
 	make
 }

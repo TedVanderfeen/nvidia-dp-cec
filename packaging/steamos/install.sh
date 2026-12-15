@@ -124,6 +124,24 @@ softdep_pre() {
 # --- build -------------------------------------------------------------------
 [ -n "$KDIR" ] || fetch_headers
 check_kdir "$KDIR"
+
+# Module signatures (docs/install.md, Secure Boot), before anything else
+if secure_boot_abort "$SIGN_KEY" "$SIGN_CERT" "$KVER" "$KDIR"; then
+	die "$SECURE_BOOT_ABORT${KEY_NOTE:+
+  $KEY_NOTE}"
+fi
+if unsigned_modules_allowed "$KVER" "$KDIR"; then
+	if [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
+		say "the module is unsigned and loads with a kernel taint (E): Secure Boot is on, but $UNSIGNED_REASON"
+	fi
+elif [ -n "$SIGN_KEY" ]; then
+	say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
+elif [ "$KVER" = "$(uname -r)" ]; then
+	# Secure Boot is off here (secure_boot_abort covers it on)
+	die "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
+else
+	say "warning: kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
+fi
 say "building in a container ($ENGINE, image $IMAGE)"
 "$ENGINE" build -q "${BUILD_OPTS[@]}" -t "$IMAGE" -f "$PACKAGING/steamos/Containerfile" "$PACKAGING/steamos" >/dev/null
 copy_sources "$WORK/src"
@@ -160,18 +178,6 @@ say "backend: $BACKEND ($REASON)"
 depends=$(modinfo -F depends "$KO" | tr , ' ')
 softdeps=$(modinfo -F softdep "$KO" | softdep_pre)
 resolve_desktop_user
-signature_policy "$KVER" "$KDIR"
-if [ "$SIG_POLICY" = required ] && [ -n "$SIGN_KEY" ]; then
-	say "module signatures are required ($SIG_REASON): the kernel must trust $SIGN_CERT (mokutil --test-key)"
-elif [ "$SIG_POLICY" = required ]; then
-	msg="the kernel refuses unsigned modules ($SIG_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
-	if [ "$SIG_LIVE" = 1 ] && [ "$DRY_RUN" = 0 ]; then
-		die "$msg"
-	fi
-	say "warning: $msg"
-elif [ "$SIG_POLICY" = taint ] && [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
-	say "the module is unsigned and loads with a kernel taint (E): $SIG_REASON"
-fi
 
 # --- install -----------------------------------------------------------------
 need_root

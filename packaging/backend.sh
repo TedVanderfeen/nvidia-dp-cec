@@ -53,60 +53,118 @@ decide_backend() {
 	fi
 }
 
+# Kernel and firmware state the signature checks read (tests point these at
+# stubs)
+SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+SIG_ENFORCE=/sys/module/module/parameters/sig_enforce
+LOCKDOWN=/sys/kernel/security/lockdown
+DKMS_FRAMEWORK=/etc/dkms/framework.conf
+
+SECURE_BOOT_ABORT="Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing."
+
 # secure_boot_enabled: the firmware booted with Secure Boot (EFI variable)
 secure_boot_enabled() {
-	local f=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
-	[ -r "$f" ] && [ "$(od -An -tu1 -j4 -N1 "$f" | tr -d ' ')" = 1 ]
+	[ -r "$SECURE_BOOT_VAR" ] && [ "$(od -An -tu1 -j4 -N1 "$SECURE_BOOT_VAR" | tr -d ' ')" = 1 ]
 }
 
-# signature_policy KVER KDIR: whether kernel KVER loads unsigned modules.
-# Sets SIG_POLICY: required (it refuses unsigned modules, and modules signed
-# with a key it does not trust), taint (it loads them and taints itself, E)
-# or none (no signature checking); SIG_REASON says why, and SIG_LIVE=1 when
-# that comes from the running kernel's state rather than from KDIR/.config.
-# - module.sig_enforce (/sys/module/module/parameters/sig_enforce) is set by
-#   CONFIG_MODULE_SIG_FORCE, the module.sig_enforce=1 boot parameter and the
-#   IMA architecture policy under Secure Boot (CONFIG_IMA_ARCH_POLICY,
-#   tracker F42).
-# - Kernel lockdown (/sys/kernel/security/lockdown) in integrity or
-#   confidentiality mode refuses unsigned modules too; kernels with
-#   CONFIG_LOCK_DOWN_IN_SECURE_BOOT turn it on with Secure Boot.
-# For a kernel that is not running, boot parameters are unknown.
-signature_policy() {
-	local kver=$1 cfg=$2/.config enforce='' lockdown='' sb=''
-	secure_boot_enabled && sb=1
-	SIG_POLICY=required SIG_LIVE=0
-	if ! grep -q '^CONFIG_MODULE_SIG=y' "$cfg"; then
-		SIG_POLICY=none
-		SIG_REASON="kernel $kver does not check module signatures (no CONFIG_MODULE_SIG)"
-		return
-	fi
+# unsigned_modules_allowed KVER KDIR: whether kernel KVER loads unsigned
+# modules (marking itself tainted, E). Sets UNSIGNED_REASON either way. It
+# refuses them, and modules signed with a key it does not trust:
+# - the running kernel: when module.sig_enforce is on ($SIG_ENFORCE is Y:
+#   CONFIG_MODULE_SIG_FORCE, module.sig_enforce=1, or the IMA policy under
+#   Secure Boot, tracker F42) or lockdown is in integrity or confidentiality
+#   mode ($LOCKDOWN);
+# - another kernel, from KDIR/.config: CONFIG_MODULE_SIG_FORCE, lockdown
+#   forced by CONFIG_LOCK_DOWN_KERNEL_FORCE_*, or CONFIG_LOCK_DOWN_IN_SECURE_BOOT
+#   with Secure Boot on. Boot parameters are unknown there.
+unsigned_modules_allowed() {
+	local kver=$1 cfg=$2/.config enforce lockdown
 	if [ "$kver" = "$(uname -r)" ]; then
-		enforce=$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null) || enforce=''
-		lockdown=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' /sys/kernel/security/lockdown 2>/dev/null) || lockdown=''
-	fi
-	if [ "$enforce" = Y ]; then
-		SIG_LIVE=1
-		SIG_REASON="module.sig_enforce is on (CONFIG_MODULE_SIG_FORCE, module.sig_enforce=1, or the IMA policy for Secure Boot)"
-	elif [ -n "$lockdown" ] && [ "$lockdown" != none ]; then
-		SIG_LIVE=1
-		SIG_REASON="kernel lockdown is in $lockdown mode"
-	elif [ -z "$enforce" ] && grep -q '^CONFIG_MODULE_SIG_FORCE=y' "$cfg"; then
-		SIG_REASON="kernel $kver is built with CONFIG_MODULE_SIG_FORCE"
-	elif [ -z "$lockdown" ] && grep -Eq '^CONFIG_LOCK_DOWN_KERNEL_FORCE_(INTEGRITY|CONFIDENTIALITY)=y' "$cfg"; then
-		SIG_REASON="kernel $kver always runs in lockdown"
-	elif [ -z "$lockdown" ] && [ -n "$sb" ] && grep -q '^CONFIG_LOCK_DOWN_IN_SECURE_BOOT=y' "$cfg"; then
-		SIG_REASON="Secure Boot is on, and kernel $kver turns on lockdown with it"
-	elif [ -z "$enforce" ] && [ -n "$sb" ] && grep -q '^CONFIG_IMA_ARCH_POLICY=y' "$cfg"; then
-		SIG_REASON="Secure Boot is on, and kernel $kver's IMA policy enforces module signatures with it"
-	else
-		SIG_POLICY=taint
-		if [ -n "$enforce" ]; then
-			SIG_LIVE=1
-			SIG_REASON="module.sig_enforce is off and lockdown is ${lockdown:-not enabled}"
+		enforce=$(cat "$SIG_ENFORCE" 2>/dev/null) || enforce=''
+		lockdown=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$LOCKDOWN" 2>/dev/null) || lockdown=''
+		if [ -z "$enforce" ]; then
+			UNSIGNED_REASON="kernel $kver does not check module signatures"
+		elif [ "$enforce" = Y ]; then
+			UNSIGNED_REASON="module.sig_enforce is on"
+			return 1
+		elif [ "$lockdown" = integrity ] || [ "$lockdown" = confidentiality ]; then
+			UNSIGNED_REASON="kernel lockdown is in $lockdown mode"
+			return 1
 		else
-			SIG_REASON="kernel $kver does not enforce module signatures by itself (unless booted with module.sig_enforce=1 or lockdown=integrity)"
+			UNSIGNED_REASON="module.sig_enforce is off and lockdown is ${lockdown:-not enabled}"
 		fi
-		[ -z "$sb" ] || SIG_REASON="Secure Boot is on, but $SIG_REASON"
+		return 0
 	fi
+	if ! grep -q '^CONFIG_MODULE_SIG=y' "$cfg" 2>/dev/null; then
+		UNSIGNED_REASON="kernel $kver does not check module signatures"
+	elif grep -q '^CONFIG_MODULE_SIG_FORCE=y' "$cfg"; then
+		UNSIGNED_REASON="kernel $kver is built with CONFIG_MODULE_SIG_FORCE"
+		return 1
+	elif grep -Eq '^CONFIG_LOCK_DOWN_KERNEL_FORCE_(INTEGRITY|CONFIDENTIALITY)=y' "$cfg"; then
+		UNSIGNED_REASON="kernel $kver always runs in lockdown"
+		return 1
+	elif secure_boot_enabled && grep -q '^CONFIG_LOCK_DOWN_IN_SECURE_BOOT=y' "$cfg"; then
+		UNSIGNED_REASON="kernel $kver turns on lockdown with Secure Boot"
+		return 1
+	else
+		UNSIGNED_REASON="kernel $kver does not enforce module signatures by itself (unless booted with module.sig_enforce=1 or lockdown=integrity)"
+	fi
+	return 0
+}
+
+# dkms_signing_key: sets DKMS_KEY and DKMS_CERT, the key DKMS signs modules
+# with: mok_signing_key and mok_certificate from /etc/dkms/framework.conf and
+# framework.conf.d/*.conf (the last one wins), else DKMS's own
+# /var/lib/dkms/mok.key and mok.pub
+dkms_signing_key() {
+	local f v
+	DKMS_KEY=/var/lib/dkms/mok.key DKMS_CERT=/var/lib/dkms/mok.pub
+	for f in "$DKMS_FRAMEWORK" "$DKMS_FRAMEWORK".d/*.conf; do
+		[ -r "$f" ] || continue
+		v=$(sed -n "s/^[[:space:]]*mok_signing_key=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}[[:space:]]*\$/\1/p" "$f" | tail -n 1)
+		[ -z "$v" ] || DKMS_KEY=$v
+		v=$(sed -n "s/^[[:space:]]*mok_certificate=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}[[:space:]]*\$/\1/p" "$f" | tail -n 1)
+		[ -z "$v" ] || DKMS_CERT=$v
+	done
+}
+
+# signing_key_enrolled KEY CERT: the build can sign with KEY and its
+# certificate CERT (DER) is enrolled as a Machine Owner Key (mokutil
+# --test-key). Sets KEY_NOTE when that cannot be checked or the enrollment
+# is still pending.
+signing_key_enrolled() {
+	local out
+	KEY_NOTE=''
+	[ -n "$1" ] && [ -e "$1" ] && [ -r "$2" ] || return 1
+	if ! command -v mokutil >/dev/null; then
+		KEY_NOTE="mokutil is needed to check that $2 is enrolled; install it and try again."
+		return 1
+	fi
+	out=$(mokutil --test-key "$2" 2>&1) || true
+	case $out in
+	*"is already enrolled"*) return 0 ;;
+	*"is already in the enrollment request"*)
+		KEY_NOTE="$2 is waiting to be enrolled: reboot and enroll it in MokManager."
+		;;
+	esac
+	return 1
+}
+
+# secure_boot_abort KEY CERT KVER KDIR [KVER KDIR]...: whether installing
+# for these kernels must stop: Secure Boot is on, one of the kernels does not
+# accept unsigned modules (unsigned_modules_allowed), and KEY/CERT is not an
+# enrolled signing key. The caller prints $SECURE_BOOT_ABORT and $KEY_NOTE;
+# UNSIGNED_REASON is that of a kernel that refuses them, if any.
+secure_boot_abort() {
+	local key=$1 cert=$2 refused=''
+	shift 2
+	KEY_NOTE=''
+	secure_boot_enabled || return 1
+	while [ $# -ge 2 ]; do
+		unsigned_modules_allowed "$1" "$2" || refused=$UNSIGNED_REASON
+		shift 2
+	done
+	[ -n "$refused" ] || return 1
+	UNSIGNED_REASON=$refused
+	! signing_key_enrolled "$key" "$cert"
 }
