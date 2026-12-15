@@ -70,7 +70,7 @@ impl AdapterId {
 }
 
 /// What the scan knows about a CEC-capable display: the facts the display registry names and
-/// registers its adapter from (uapi v3 `struct nvdpcec_adapter_add`).
+/// registers its adapter from (uapi 0.3 `struct nvdpcec_adapter_add`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayFacts {
     /// The GPU, from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`.
@@ -132,7 +132,7 @@ pub(crate) enum Request<'a> {
 }
 
 /// Where the engine reports displays and CEC traffic: the display registry. Helper: `HelperPort`
-/// (helper/src/port.rs, over the registry and the uapi v3 control device). Tests: FakePort,
+/// (helper/src/port.rs, over the registry and the uapi 0.3 control device). Tests: FakePort,
 /// RegistryPort.
 pub(crate) trait CecPort {
     /// The adapter's tunnelling state while the engine works on it (the helper: a borrow).

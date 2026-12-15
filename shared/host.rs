@@ -47,7 +47,7 @@ pub(crate) trait Host: Clock {
 }
 
 /// PCI address of a GPU, as the helper's DRM connector lookup matches it (the `device` link of
-/// `/sys/class/drm/cardN`) and as uapi v3's `struct nvdpcec_adapter_add` carries it.
+/// `/sys/class/drm/cardN`) and as uapi 0.3's `struct nvdpcec_adapter_add` carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PciAddr {
     pub(crate) domain: u32,

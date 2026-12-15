@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Fake `Registrar`: records every effect of registration in order, answers the DRM connector
-//! lookup from a table, and fails registrations on request.
+//! lookup from a table, holds the module's orphaned connector-less adapters for re-attach, and
+//! fails registrations and re-attaches on request.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::discover::{Connector, Lookup, NAME_LEN, UNREGISTER_DELAY_MS};
+use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::registry::{DisplayRegistry, Registrar};
 use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts};
 use crate::shared::host::{Level, PciAddr};
@@ -36,6 +38,8 @@ pub(crate) fn registry_with_delay(delay: Option<u64>) -> Box<DisplayRegistry<Fak
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     Register { id: AdapterId, serial: u32, gpu: usize, facts: DisplayFacts, name: String, conn: Option<Connector> },
+    /// An orphan without connector info was taken over (`NVDPCEC_ADD_REATTACH_ONLY`).
+    Reattach { id: AdapterId, serial: u32, gpu: usize, name: String },
     /// Registration failed with this errno.
     RegisterFailed { id: AdapterId, err: i32 },
     Unregister { id: AdapterId, serial: u32, idle: bool },
@@ -56,6 +60,13 @@ pub(crate) struct FakeRegistrar {
     pub(crate) no_device: Vec<PciAddr>,
     /// `register` fails with this negative errno while set.
     pub(crate) register_err: Option<i32>,
+    /// The module's orphaned adapters without connector info, by the facts they were registered
+    /// with; `reattach` takes one whose PCI address, display id and CEC caps match.
+    pub(crate) orphans: Vec<DisplayFacts>,
+    /// `reattach` fails with this negative errno while set.
+    pub(crate) reattach_err: Option<i32>,
+    /// Number of `reattach` calls.
+    pub(crate) reattaches: std::cell::Cell<u32>,
     /// Number of `find_connector` calls.
     pub(crate) lookups: std::cell::Cell<u32>,
     /// Log messages so far.
@@ -115,6 +126,27 @@ impl Registrar for FakeRegistrar {
         self.live.insert(id.0.get(), self.serial);
         self.effects.push(Effect::Register { id, serial: self.serial, gpu, facts: *d, name, conn: conn.copied() });
         Ok(FakeAdapter { id, serial: self.serial, io: RefCell::default() })
+    }
+
+    fn reattach(&mut self, id: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN]) -> Result<Option<FakeAdapter>, i32> {
+        self.reattaches.set(self.reattaches.get() + 1);
+        if let Some(err) = self.reattach_err {
+            return Err(err);
+        }
+        // As the module: the key (PCI, display id) and the caps it registers from (snooping,
+        // multiple LA) must be equal; the identity only reaches the status text.
+        let caps = |f: &DisplayFacts| f.cec_cap & (DP_CEC_SNOOPING_CAPABLE | DP_CEC_MULTIPLE_LA_CAPABLE);
+        let Some(i) = self.orphans.iter().position(|o| o.pci == d.pci && o.display_id == d.display_id && caps(o) == caps(d)) else {
+            return Ok(None);
+        };
+        self.orphans.remove(i);
+        assert!(!self.live.contains_key(&id.0.get()), "adapter {} registered twice", id.0.get());
+        self.serial += 1;
+        let end = name.iter().position(|&b| b == 0).expect("name is NUL-terminated");
+        let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
+        self.live.insert(id.0.get(), self.serial);
+        self.effects.push(Effect::Reattach { id, serial: self.serial, gpu, name });
+        Ok(Some(FakeAdapter { id, serial: self.serial, io: RefCell::default() }))
     }
 
     fn unregister(&mut self, a: FakeAdapter, idle: bool) {

@@ -4,7 +4,7 @@
 //! and physical address, when an adapter is registered relative to its DRM
 //! connector ([`Slot::seen`]), when an adapter whose display went away is
 //! unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`, [`Slot::missing`]),
-//! the adapter's debugfs status ([`adapter_status`]) and the uapi v3 record
+//! the adapter's debugfs status ([`adapter_status`]) and the uapi 0.3 record
 //! that registers it ([`adapter_add`]).
 //!
 //! # Connector info
@@ -19,6 +19,11 @@
 //! - a new display's adapter waits up to [`CONNECTOR_WAIT_MS`] for a DRM
 //!   connector with its EDID (the scan runs every [`CONNECTOR_RESCAN_MS`]
 //!   meanwhile), then is registered without connector info;
+//! - except when the module still holds the adapter a stopped helper
+//!   registered without connector info: when the wait starts, the helper
+//!   takes that one over at once ([`Action::TryReattach`], uapi
+//!   `NVDPCEC_ADD_REATTACH_ONLY`), because the module's orphan grace is no
+//!   longer than the wait;
 //! - an adapter registered without connector info is registered again, with
 //!   it, as soon as a later scan finds the connector;
 //! - while the GPU has no DRM card at all, registration waits for it;
@@ -32,8 +37,8 @@ use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::edid;
 use crate::shared::engine::DisplayFacts;
 use crate::shared::uapi::{
-    NvdpcecAdapterAdd, NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_KEY_LEN,
-    NVDPCEC_NAME_LEN, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_STATUS_LEN,
+    NvdpcecAdapterAdd, NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_ADD_REATTACH_ONLY, NVDPCEC_CAP_MULTIPLE_LA,
+    NVDPCEC_CAP_SNOOPING, NVDPCEC_KEY_LEN, NVDPCEC_NAME_LEN, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_STATUS_LEN,
 };
 
 /// Size of a CEC adapter name buffer, NUL included (`struct cec_adapter`
@@ -151,7 +156,7 @@ pub(crate) fn adapter_status(d: &DisplayFacts, out: &mut [u8]) -> usize {
     w.len
 }
 
-/// The uapi v3 key of a display's adapter: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI
+/// The uapi 0.3 key of a display's adapter: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI
 /// address, RM display id), NUL-terminated. The module re-attaches a closed
 /// helper's adapter by it.
 pub(crate) fn adapter_key(d: &DisplayFacts) -> [u8; NVDPCEC_KEY_LEN] {
@@ -196,6 +201,14 @@ pub(crate) fn adapter_add(d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<
     a
 }
 
+/// The `NVDPCEC_IOC_ADD_ADAPTER` record that only re-attaches the module's
+/// orphaned adapter of display `d`, registered without connector info:
+/// [`adapter_add`] without a connector, plus `NVDPCEC_ADD_REATTACH_ONLY`. The
+/// module answers `ENOENT` and changes nothing when it holds no such orphan.
+pub(crate) fn adapter_reattach(d: &DisplayFacts, name: &[u8; NAME_LEN]) -> NvdpcecAdapterAdd {
+    NvdpcecAdapterAdd { flags: NVDPCEC_ADD_REATTACH_ONLY, ..adapter_add(d, name, None) }
+}
+
 /// The name in a NUL-terminated buffer from [`adapter_name`], as text.
 pub(crate) fn name_str(name: &[u8]) -> &str {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
@@ -225,9 +238,11 @@ pub(crate) struct Connector {
 /// `Ok` when exactly one connector has the EDID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// The GPU has no DRM card yet.
+    /// The GPU has no DRM card yet (nvidia-drm not loaded or still probing).
     NoDevice,
-    /// No connector has the EDID (always so without an RM EDID).
+    /// No connector of the GPU's cards has the EDID: nvidia-drm has not read
+    /// it yet (a replug, F33), nvidia-drm runs without `modeset=1`, an EDID
+    /// override or mismatch, or RM has no EDID.
     NotFound,
     /// Several connectors have it; waiting does not help.
     Ambiguous,
@@ -254,6 +269,10 @@ pub(crate) enum Action {
     Keep,
     /// Register the adapter, with the connector if the lookup found one.
     Register,
+    /// The connector wait starts (the first [`Lookup::NotFound`]): take over
+    /// the module's orphaned adapter of the display without connector info
+    /// if it holds one, else as [`Action::WaitConnector`].
+    TryReattach,
     /// The adapter has no connector info and the lookup found the connector:
     /// unregister it and register it again.
     Reregister,
@@ -291,14 +310,14 @@ impl Slot {
             Registration::Pending => match lookup() {
                 Ok(_) | Err(Lookup::Ambiguous | Lookup::NoConnectorId) => Action::Register,
                 Err(Lookup::NoDevice) => Action::WaitDevice,
-                Err(Lookup::NotFound) => {
-                    let since = *self.connector_wait_since.get_or_insert(now);
-                    if now.saturating_sub(since) >= CONNECTOR_WAIT_MS {
-                        Action::Register
-                    } else {
-                        Action::WaitConnector
+                Err(Lookup::NotFound) => match self.connector_wait_since {
+                    None => {
+                        self.connector_wait_since = Some(now);
+                        Action::TryReattach
                     }
-                }
+                    Some(since) if now.saturating_sub(since) >= CONNECTOR_WAIT_MS => Action::Register,
+                    Some(_) => Action::WaitConnector,
+                },
             },
         }
     }

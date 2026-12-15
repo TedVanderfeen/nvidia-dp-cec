@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! `/dev/nvidia-dp-cec`, the C module's control device, as a uapi v3 client (design
+//! `/dev/nvidia-dp-cec`, the C module's control device, as a uapi 0.3 client (design
 //! `docs/reports/userspace-only-option.md` §4): [`CtlDevice`] says `HELLO`, adds and removes CEC
 //! adapters, sets their physical address, reads the CEC framework's requests and writes received
 //! messages and transmit results. [`CtlRegistrar`] is the display registry's [`Registrar`] over
@@ -29,6 +29,7 @@ use crate::shared::uapi::{
     NVDPCEC_DEVICE_NAME, NVDPCEC_EVT_RX, NVDPCEC_EVT_TX_DONE, NVDPCEC_IOC_ADD_ADAPTER, NVDPCEC_IOC_HELLO,
     NVDPCEC_IOC_REMOVE_ADAPTER, NVDPCEC_IOC_SET_PHYS_ADDR, NVDPCEC_MAX_MSG, NVDPCEC_REQ_ENABLE,
     NVDPCEC_REQ_LOG_ADDR_MASK, NVDPCEC_REQ_MONITOR_ALL, NVDPCEC_REQ_TRANSMIT, NVDPCEC_UAPI_VERSION,
+    NVDPCEC_UAPI_VERSION_MAJOR, NVDPCEC_UAPI_VERSION_MINOR,
 };
 use crate::sys;
 
@@ -66,7 +67,10 @@ impl CtlDevice {
         let mut hello = NvdpcecHello { version: NVDPCEC_UAPI_VERSION };
         // SAFETY: `NVDPCEC_IOC_HELLO` encodes `struct nvdpcec_hello`, which `hello` is.
         if let Err(e) = unsafe { sys::ioctl_ptr(file.as_raw_fd(), NVDPCEC_IOC_HELLO, &mut hello) } {
-            log(Level::Err, format_args!("module rejected interface version {NVDPCEC_UAPI_VERSION}: {e}"));
+            log(
+                Level::Err,
+                format_args!("module rejected interface {NVDPCEC_UAPI_VERSION_MAJOR}.{NVDPCEC_UAPI_VERSION_MINOR}: {e}"),
+            );
             return Err(());
         }
         Ok(CtlDevice { file })
@@ -187,6 +191,21 @@ impl Registrar for CtlRegistrar {
     ) -> Result<HAdapter, i32> {
         let dev_id = self.dev.add(&discover::adapter_add(d, name, conn)).map_err(|e| -e.raw_os_error().unwrap_or(5))?;
         Ok(HAdapter { aid: id, dev_id, gpu, display_id: d.display_id, io: RefCell::default() })
+    }
+
+    fn reattach(
+        &mut self,
+        id: AdapterId,
+        gpu: usize,
+        d: &DisplayFacts,
+        name: &[u8; NAME_LEN],
+    ) -> Result<Option<HAdapter>, i32> {
+        match self.dev.add(&discover::adapter_reattach(d, name)) {
+            Ok(dev_id) => Ok(Some(HAdapter { aid: id, dev_id, gpu, display_id: d.display_id, io: RefCell::default() })),
+            // No orphan with this key and these facts: the module changed nothing.
+            Err(e) if e.raw_os_error() == Some(ENOENT) => Ok(None),
+            Err(e) => Err(-e.raw_os_error().unwrap_or(5)),
+        }
     }
 
     fn unregister(&mut self, a: HAdapter, idle: bool) {

@@ -31,7 +31,9 @@ use crate::shared::engine::{Engine, Signals};
 use crate::shared::host::{Clock, Host, Level};
 use crate::shared::rm::session::Session;
 use crate::shared::rm::RmClient;
-use crate::shared::uapi::{NvdpcecRequest, NVDPCEC_ORPHAN_GRACE_MS, NVDPCEC_UAPI_VERSION};
+use crate::shared::uapi::{
+    NvdpcecRequest, NVDPCEC_ORPHAN_GRACE_MS, NVDPCEC_UAPI_VERSION_MAJOR, NVDPCEC_UAPI_VERSION_MINOR,
+};
 use crate::sys;
 
 /// A session of `rm`, built in place on the heap (about 3 KiB with room for every GPU; design
@@ -103,7 +105,8 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     host.log(
         Level::Info,
         format_args!(
-            "nvidia-dp-cec helper running (NVIDIA driver {}, interface version {NVDPCEC_UAPI_VERSION}, \
+            "nvidia-dp-cec helper running (NVIDIA driver {}, interface \
+             {NVDPCEC_UAPI_VERSION_MAJOR}.{NVDPCEC_UAPI_VERSION_MINOR}, \
              unregister delay {delay})",
             session.rm().version()
         ),

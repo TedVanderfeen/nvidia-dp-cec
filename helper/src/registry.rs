@@ -2,7 +2,7 @@
 
 //! The helper's display registration (design `docs/reports/userspace-only-option.md` §1, §6):
 //! [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the helper's `CtlRegistrar`
-//! over the uapi v3 control device; the tests' `FakeRegistrar`).
+//! over the uapi 0.3 control device; the tests' `FakeRegistrar`).
 //!
 //! The engine reports displays through its `CecPort` (the helper's `HelperPort`), which ends in
 //! this registry. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable display,
@@ -12,6 +12,10 @@
 //!   known, or after [`CONNECTOR_WAIT_MS`] without connector info, and not at all while the GPU
 //!   has no DRM card ([`Slot::seen`]). While it waits, `scan_done` asks for the next scan within
 //!   [`CONNECTOR_RESCAN_MS`] (the earliest deadline wins, see below).
+//! - **Re-attach without a connector:** when the wait starts, [`Registrar::reattach`] takes over
+//!   the module's orphaned adapter of the display if a stopped helper registered it without
+//!   connector info, so the wait does not outlast the module's orphan grace. Once only per wait;
+//!   without such an orphan the wait runs as above.
 //! - **Naming and physical address:** [`discover::adapter_name`] from the connector, the physical
 //!   address from the EDID ([`discover::phys_addr`]); invalid while the display is missing.
 //! - **Re-registration:** an adapter registered without connector info is registered again when
@@ -27,7 +31,7 @@
 //!   scan rather than to the next regular rescan.
 //!
 //! A closed helper's adapters are the module's: it keeps them for `NVDPCEC_ORPHAN_GRACE_MS` and
-//! re-attaches them by key when a restarted helper registers the same display again (uapi v3,
+//! re-attaches them by key when a restarted helper registers the same display again (uapi 0.3,
 //! design §4.2). The registry of a restarted helper starts empty.
 //!
 //! Log messages go through [`Registrar::log`] without a trailing newline.
@@ -58,6 +62,16 @@ pub(crate) trait Registrar {
         name: &[u8; NAME_LEN],
         conn: Option<&Connector>,
     ) -> Result<Self::Adapter, i32>;
+    /// Takes over the module's orphaned adapter of this display, registered without connector
+    /// info with exactly these facts by a helper that stopped (`NVDPCEC_ADD_REATTACH_ONLY`).
+    /// `Ok(None)`: no such orphan, nothing changed. Err: a negative errno.
+    fn reattach(
+        &mut self,
+        id: AdapterId,
+        gpu: usize,
+        d: &DisplayFacts,
+        name: &[u8; NAME_LEN],
+    ) -> Result<Option<Self::Adapter>, i32>;
     /// Unregisters the adapter (no request for it after this returns) and ends its tunnelling:
     /// `idle` = the display is still there, leave the hardware idle.
     fn unregister(&mut self, a: Self::Adapter, idle: bool);
@@ -211,7 +225,7 @@ impl<R: Registrar> DisplayRegistry<R> {
             }
         };
 
-        let Self { reg, slots, connector_wait, .. } = self;
+        let Self { reg, slots, .. } = self;
         let s = slots.get_mut(i)?.as_mut()?;
         s.seen = true;
         if cec_caps(s.facts.cec_cap) != cec_caps(d.cec_cap) {
@@ -227,12 +241,18 @@ impl<R: Registrar> DisplayRegistry<R> {
         let registration = s.registration();
         // Set by the lookup, which `seen` runs for every action that registers.
         let mut found = Err(Lookup::NotFound);
-        let action = s.slot.seen(now, registration, || {
+        let mut action = s.slot.seen(now, registration, || {
             found = reg.find_connector(d.pci, edid);
             found
         });
+        if action == Action::TryReattach {
+            action = if self.reattach(i, gpu) { Action::Keep } else { Action::WaitConnector };
+        }
+
+        let Self { reg, slots, connector_wait, .. } = self;
+        let s = slots.get_mut(i)?.as_mut()?;
         match action {
-            Action::Keep => {}
+            Action::Keep | Action::TryReattach => {}
             Action::WaitDevice | Action::WaitConnector => {
                 *connector_wait |= action == Action::WaitConnector;
                 if let Err(why) = found {
@@ -286,6 +306,47 @@ impl<R: Registrar> DisplayRegistry<R> {
             log_phys_addr(reg, &r.name, pa, edid);
         }
         Some(r.id)
+    }
+
+    /// Slot `i`'s connector wait starts: takes over the module's orphaned adapter of the display,
+    /// registered without connector info by a helper that stopped, under a fresh id, and logs it.
+    /// Returns whether it did; a failure other than "no such orphan" is logged.
+    fn reattach(&mut self, i: usize, gpu: usize) -> bool {
+        let last_id = self.next_id;
+        let id = self.fresh_id();
+        let Self { reg, slots, next_id, .. } = self;
+        let Some(Some(s)) = slots.get_mut(i) else {
+            return false;
+        };
+        let d = s.facts;
+        let name = discover::adapter_name(None, d.display_id);
+        match reg.reattach(id, gpu, &d, &name) {
+            Ok(Some(adapter)) => {
+                reg.log(
+                    Level::Info,
+                    format_args!(
+                        "{}: GPU {} display {:#x}, re-attached to the module's orphaned adapter without connector info",
+                        name_str(&name),
+                        d.pci,
+                        d.display_id
+                    ),
+                );
+                s.note = None;
+                s.reg = Some(Registered { id, adapter, connector: false, name });
+                return true;
+            }
+            Ok(None) => {}
+            Err(err) => reg.log(
+                Level::Warn,
+                format_args!(
+                    "GPU {} display {:#x}: re-attaching the module's orphaned adapter failed ({}); waiting for the DRM connector",
+                    d.pci, d.display_id, err
+                ),
+            ),
+        }
+        // The id was not handed out.
+        *next_id = last_id;
+        false
     }
 
     /// Registers slot `i`'s display under a fresh id, with the result of its connector lookup

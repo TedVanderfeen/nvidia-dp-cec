@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Adapter names, physical addresses, the wait for the DRM connector, the
-//! unregister debounce of the display registration, and the uapi v3 record
+//! unregister debounce of the display registration, and the uapi 0.3 record
 //! that registers an adapter.
 
 use crate::discover::*;
@@ -8,7 +8,10 @@ use Registration::{Pending, WithConnector, WithoutConnector};
 use crate::shared::edid::EDID_BLOCK;
 use crate::shared::engine::DisplayFacts;
 use crate::shared::host::PciAddr;
-use crate::shared::uapi::{NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING};
+use crate::shared::uapi::{
+    NvdpcecAdapterAdd, NVDPCEC_ADD_HAS_CONNECTOR, NVDPCEC_ADD_REATTACH_ONLY, NVDPCEC_CAP_MULTIPLE_LA,
+    NVDPCEC_CAP_SNOOPING,
+};
 
 const DELAY: Option<u64> = Some(UNREGISTER_DELAY_MS);
 
@@ -104,7 +107,7 @@ fn connector_found_at_once_registers() {
 fn connector_found_late_registers_with_it() {
     // HDMI replug: the RM has the display ~0.6 s before nvidia-drm has the EDID.
     let mut s = Slot::default();
-    assert_eq!(s.seen(100_000, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
+    assert_eq!(s.seen(100_000, Pending, lookup(Err(Lookup::NotFound))), Action::TryReattach);
     let t = 100_000 + CONNECTOR_RESCAN_MS;
     assert_eq!(s.seen(t, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
     let t = t + CONNECTOR_RESCAN_MS;
@@ -115,7 +118,9 @@ fn connector_found_late_registers_with_it() {
 fn connector_never_found_registers_without_it_after_the_wait() {
     let mut s = Slot::default();
     let t0 = 50_000;
-    assert_eq!(s.seen(t0, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
+    // The wait starts with the one re-attach attempt; later scans only wait.
+    assert_eq!(s.seen(t0, Pending, lookup(Err(Lookup::NotFound))), Action::TryReattach);
+    assert_eq!(s.seen(t0 + CONNECTOR_RESCAN_MS, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
     assert_eq!(
         s.seen(t0 + CONNECTOR_WAIT_MS - 1, Pending, lookup(Err(Lookup::NotFound))),
         Action::WaitConnector
@@ -137,12 +142,12 @@ fn connector_never_found_registers_without_it_after_the_wait() {
 #[test]
 fn display_gone_while_waiting_forgets_it() {
     let mut s = Slot::default();
-    assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
+    assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::NotFound))), Action::TryReattach);
     // Gone before its connector appeared: forgotten at once, nothing registered.
     assert!(s.missing(3_000, Pending, DELAY));
     // Back later as a new display: a full wait again, not an expired one.
     let mut s = Slot::default();
-    assert_eq!(s.seen(12_000, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
+    assert_eq!(s.seen(12_000, Pending, lookup(Err(Lookup::NotFound))), Action::TryReattach);
     assert_eq!(s.seen(21_999, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
     assert_eq!(s.seen(22_000, Pending, lookup(Ok(CONN))), Action::Register);
 }
@@ -152,8 +157,9 @@ fn no_drm_device_waits_without_running_the_connector_clock() {
     let mut s = Slot::default();
     assert_eq!(s.seen(0, Pending, lookup(Err(Lookup::NoDevice))), Action::WaitDevice);
     assert_eq!(s.seen(60_000, Pending, lookup(Err(Lookup::NoDevice))), Action::WaitDevice);
-    // The DRM card is there but still probing its connectors.
-    assert_eq!(s.seen(65_000, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
+    // The DRM card is there but still probing its connectors: the wait (and its re-attach
+    // attempt) starts only now.
+    assert_eq!(s.seen(65_000, Pending, lookup(Err(Lookup::NotFound))), Action::TryReattach);
     assert_eq!(s.seen(74_999, Pending, lookup(Err(Lookup::NotFound))), Action::WaitConnector);
     assert_eq!(s.seen(75_000, Pending, lookup(Err(Lookup::NotFound))), Action::Register);
 }
@@ -231,6 +237,16 @@ fn adapter_add_record_carries_key_name_status_caps_connector_and_pci() {
     assert_eq!(text(&a.key), "0000:01:00.0/dp-0x00000100");
     assert_eq!(text(&a.name), "NVIDIA DP 0x100");
     assert_eq!((a.caps, a.flags, a.drm_card_no, a.drm_connector_id), (0, 0, 0, 0));
+}
+
+#[test]
+fn reattach_record_is_the_connector_less_one_with_the_reattach_flag() {
+    let d = branch();
+    let name = adapter_name(None, d.display_id);
+    let a = adapter_reattach(&d, &name);
+    assert_eq!(a.flags, NVDPCEC_ADD_REATTACH_ONLY);
+    assert_eq!((a.drm_card_no, a.drm_connector_id), (0, 0));
+    assert_eq!(NvdpcecAdapterAdd { flags: 0, ..a }, adapter_add(&d, &name, None));
 }
 
 #[test]

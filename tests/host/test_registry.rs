@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The helper's display registry against the fake registrar: the connector wait and the late
-//! connector of F33/F45, kernels without `connector_id`, naming, physical address, caps changes,
+//! connector of F33/F45, the re-attach of a stopped helper's connector-less adapter when the wait
+//! starts, kernels without `connector_id`, naming, physical address, caps changes,
 //! fresh ids per registration, the GPU index each registration carries, and the unregister delay.
 
 use crate::fake_registrar::{connector, registry, registry_with_delay, Effect, FakeRegistrar};
@@ -205,6 +206,126 @@ fn ambiguous_connector_registers_at_once_without_it() {
         [register_effect(1, 1, 0, d, "NVIDIA DP 0x100", None), Effect::PhysAddr { id: id(1), pa: 0x1000 }]
     );
     assert!(r.registrar().logged(Level::Info, "several DRM connectors have its EDID; registered without connector info"));
+}
+
+#[test]
+fn orphan_without_connector_is_reattached_at_the_first_scan() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar_mut().orphans.push(d);
+    assert_eq!(r.display_seen(0, 0, &d, &e), Some(id(1)));
+    assert_eq!(r.scan_done(0), None, "no connector wait");
+    assert_eq!(
+        effects(&mut r),
+        [
+            Effect::Reattach { id: id(1), serial: 1, gpu: 0, name: "NVIDIA DP 0x100".into() },
+            Effect::PhysAddr { id: id(1), pa: 0x1000 }
+        ]
+    );
+    assert!(r.registrar().logged(
+        Level::Info,
+        "NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, re-attached to the module's orphaned adapter without connector info"
+    ));
+    assert_eq!(count(&mut r, Level::Info, "waiting up to"), 0);
+    // Later scans keep it and keep looking for the connector, without re-attaching again.
+    let lookups = r.registrar().lookups.get();
+    assert_eq!(r.display_seen(500, 0, &d, &e), Some(id(1)));
+    assert_eq!(effects(&mut r), []);
+    assert_eq!(r.registrar().lookups.get(), lookups + 1);
+    assert_eq!(r.registrar().reattaches.get(), 1);
+}
+
+#[test]
+fn reattached_adapter_registers_again_once_the_connector_shows_up() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar_mut().orphans.push(d);
+    assert_eq!(r.display_seen(0, 0, &d, &e), Some(id(1)));
+    effects(&mut r);
+    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+    assert_eq!(r.display_seen(500, 0, &d, &e), Some(id(2)));
+    assert_eq!(
+        effects(&mut r),
+        [
+            Effect::Unregister { id: id(1), serial: 1, idle: true },
+            register_effect(2, 2, 0, d, "NVIDIA DP-1", Some("DP-1")),
+            Effect::PhysAddr { id: id(2), pa: 0x1000 }
+        ]
+    );
+    assert!(r.registrar().logged(Level::Info, "NVIDIA DP 0x100: DRM connector found, registering again with connector info"));
+}
+
+#[test]
+fn without_a_matching_orphan_the_connector_wait_runs_with_one_attempt() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    // Orphans of another display, and of this one with other CEC caps, are not this adapter.
+    r.registrar_mut().orphans.extend([facts(PCI, 0x200), DisplayFacts { cec_cap: 0x07, ..d }]);
+    let mut t = 0;
+    while t < CONNECTOR_WAIT_MS {
+        assert_eq!(r.display_seen(t, 0, &d, &e), None, "at {t}");
+        assert_eq!(r.scan_done(t), Some(t + CONNECTOR_RESCAN_MS));
+        t += CONNECTOR_RESCAN_MS;
+    }
+    // Tried when the wait started only, not at the NotFound rescans.
+    assert_eq!(r.registrar().reattaches.get(), 1);
+    assert_eq!(effects(&mut r), []);
+    // Registered as before, under the first id.
+    assert_eq!(r.display_seen(t, 0, &d, &e), Some(id(1)));
+    assert_eq!(
+        effects(&mut r),
+        [register_effect(1, 1, 0, d, "NVIDIA DP 0x100", None), Effect::PhysAddr { id: id(1), pa: 0x1000 }]
+    );
+    assert_eq!(r.registrar().orphans.len(), 2, "the module's other orphans are untouched");
+    assert_eq!(r.registrar().reattaches.get(), 1);
+}
+
+#[test]
+fn a_display_back_after_its_wait_was_forgotten_tries_again() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    assert_eq!(r.display_seen(0, 0, &d, &e), None);
+    r.scan_done(0);
+    // Gone while waiting: forgotten. Back: a new wait, and with it a new attempt.
+    assert_eq!(r.scan_done(500), None);
+    r.registrar_mut().orphans.push(d);
+    assert_eq!(r.display_seen(1_000, 0, &d, &e), Some(id(1)));
+    assert_eq!(r.registrar().reattaches.get(), 2);
+}
+
+#[test]
+fn failed_reattach_is_logged_and_the_connector_wait_runs() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar_mut().orphans.push(d);
+    r.registrar_mut().reattach_err = Some(-5);
+    assert_eq!(r.display_seen(0, 0, &d, &e), None);
+    assert_eq!(r.scan_done(0), Some(CONNECTOR_RESCAN_MS));
+    assert!(r.registrar().logged(
+        Level::Warn,
+        "GPU 0000:01:00.0 display 0x100: re-attaching the module's orphaned adapter failed (-5); waiting for the DRM connector"
+    ));
+    assert_eq!(count(&mut r, Level::Info, "no DRM connector has its EDID yet; waiting up to 10 s for it"), 1);
+    assert_eq!(r.display_seen(CONNECTOR_RESCAN_MS, 0, &d, &e), None);
+    assert_eq!(r.registrar().reattaches.get(), 1);
+    assert_eq!(effects(&mut r), []);
+}
+
+#[test]
+fn no_drm_device_tries_no_reattach_until_the_card_is_there() {
+    let mut r = registry();
+    let (d, e) = (facts(PCI, 0x100), edid(0x1000));
+    r.registrar_mut().orphans.push(d);
+    r.registrar_mut().no_device.push(PCI);
+    for t in [0, 5_000] {
+        assert_eq!(r.display_seen(t, 0, &d, &e), None);
+        r.scan_done(t);
+    }
+    assert_eq!(r.registrar().reattaches.get(), 0);
+    // The card is there but has no connector with the EDID: the wait starts with the attempt.
+    r.registrar_mut().no_device.clear();
+    assert_eq!(r.display_seen(10_000, 0, &d, &e), Some(id(1)));
+    assert!(matches!(&effects(&mut r)[..], [Effect::Reattach { .. }, Effect::PhysAddr { .. }]));
 }
 
 #[test]

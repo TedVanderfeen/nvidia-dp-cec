@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! `#[repr(C)]` mirror of `include/uapi/nvidia-dp-cec.h`, interface version 3 (design
+//! `#[repr(C)]` mirror of `include/uapi/nvidia-dp-cec.h`, interface alpha 0.3 (design
 //! `docs/reports/userspace-only-option.md` §4.1–§4.2): the control device `/dev/nvidia-dp-cec`
 //! between the C module and the helper. The helper registers each CEC adapter
 //! (`NVDPCEC_IOC_ADD_ADAPTER`), sets its physical address and removes it; `read()` returns the CEC
@@ -13,7 +13,11 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-pub(crate) const NVDPCEC_UAPI_VERSION: u32 = 3;
+/// 0 while the interface is pre-release (alpha): any minor change may break it.
+pub(crate) const NVDPCEC_UAPI_VERSION_MAJOR: u32 = 0;
+pub(crate) const NVDPCEC_UAPI_VERSION_MINOR: u32 = 3;
+/// `HELLO`'s value: `(major << 16) | minor`, 3 for 0.3.
+pub(crate) const NVDPCEC_UAPI_VERSION: u32 = (NVDPCEC_UAPI_VERSION_MAJOR << 16) | NVDPCEC_UAPI_VERSION_MINOR;
 /// Misc device name (no NUL).
 pub(crate) const NVDPCEC_DEVICE_NAME: &str = "nvidia-dp-cec";
 /// How long the module keeps a closed helper's adapters for a restarted one: longer than the
@@ -36,6 +40,9 @@ pub(crate) const NVDPCEC_CAP_SNOOPING: u32 = 1 << 0;
 pub(crate) const NVDPCEC_CAP_MULTIPLE_LA: u32 = 1 << 1;
 /// `flags`: `drm_card_no` and `drm_connector_id` are valid (`CEC_CAP_CONNECTOR_INFO`).
 pub(crate) const NVDPCEC_ADD_HAS_CONNECTOR: u32 = 1 << 0;
+/// `flags`: only re-attach an orphaned adapter with this key and exactly these facts; else
+/// `-ENOENT`, and the module registers and removes nothing.
+pub(crate) const NVDPCEC_ADD_REATTACH_ONLY: u32 = 1 << 1;
 
 /// `struct nvdpcec_hello`.
 #[repr(C)]
@@ -51,7 +58,8 @@ pub(crate) struct NvdpcecHello {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NvdpcecAdapterAdd {
     /// Non-empty: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI address, RM display id). A closed helper's
-    /// adapter with this key is re-attached when every other field but `name`/`status` is equal.
+    /// adapter with this key is re-attached when `caps`, `flags` (apart from
+    /// `NVDPCEC_ADD_REATTACH_ONLY`), the connector and the PCI address are equal.
     pub(crate) key: [u8; NVDPCEC_KEY_LEN],
     /// Adapter name; empty: `"nvidia-dp-cec"`.
     pub(crate) name: [u8; NVDPCEC_NAME_LEN],
