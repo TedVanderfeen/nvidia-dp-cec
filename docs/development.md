@@ -173,6 +173,14 @@ which also applies the errno rules. `adap_status` (debugfs
 transaction and no lock; the shim's callback only passes the text to
 `seq_write`.
 
+**MST:** CEC over DisplayPort MST hubs is not supported. The DisplayPort
+standard defines no way to carry CEC interrupts through an MST branch
+(`drm_dp_cec.c`), and amdgpu, i915 and nouveau register CEC adapters only
+on SST connectors. The scan probes only the display ids RM reports in
+`GET_SUPPORTED`. Displays behind an MST hub should get other, dynamic ids,
+so the scan would read DPCD `0x3000` only on the hub itself; no hub has been
+tested.
+
 **Kernel GPU access** (`kmod/kernel_gpu.rs`, `kmod/rm/`): `KernelGpuAccess`
 owns the RM session, `Signals` and `KernelState` (the engine and the
 registry, one box built in place); a delayed work item on the module's own
