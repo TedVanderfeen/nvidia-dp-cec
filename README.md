@@ -14,7 +14,8 @@ Anything that speaks Linux CEC then works with the NVIDIA driver:
 - **SteamOS (primary target):** Steam's HDMI-CEC settings (wake the TV on
   resume, standby on suspend, TV remote as input, TV/AVR volume). SteamOS's CEC
   stack (cecd, steamos-manager, cec-audio-control) works unchanged once
-  `/dev/cecN` exists.
+  `/dev/cecN` exists; TV volume also needs a WirePlumber drop-in for the
+  NVIDIA HDMI audio card (below).
 - **Everywhere:** `cec-ctl`, libcec and the applications built on it, such as
   Kodi.
 
@@ -92,17 +93,27 @@ unless noted:
 - SteamOS's cecd picks up the device: remote keys reach its input device, and
   the TV goes to standby when the PC suspends and wakes when it resumes. The
   adapter recovers after suspend/resume and after the TV is turned off.
+- In Gaming Mode: Steam's HDMI-CEC settings are all available except "Resume
+  from sleep when turning on the TV" (the GPU and adapter are unpowered in
+  sleep, so the TV cannot wake the PC); sleep from Steam's power menu and
+  controller wake turn the TV off and on.
+- TV volume from Steam's slider (Quick Access shows a "TV volume" row),
+  through `cec-audio-control`. This needs a WirePlumber drop-in, because
+  SteamOS enables CEC volume only for AMD's HDMI audio card; the packaging
+  will install it together with the module.
+- Replugging the HDMI cable: the adapter comes back with its DRM connector.
 - The helper backend, with the existing helper: the same queries and remote
   keys work; restarting the helper within 5 s keeps `/dev/cec0`.
 - Earlier, with the helper and the C module: the helper idles at 0.23 % of
   one CPU core, waking on DisplayPort IRQ events.
 
-Not yet checked: after replugging the HDMI cable the adapter came back
-without its DRM connector (fixed, not yet re-tested); volume through
-`cec-audio-control`; the Steam UI's CEC settings; `cec-compliance`; idle CPU
-of the RM backend; long-running use; link retraining; the closed driver;
-more than one GPU. Once, the TV did not wake on the first try (cause
-unknown).
+Not yet checked: `cec-compliance`; idle CPU of the RM backend; long-running
+use; link retraining; the closed driver; more than one GPU.
+
+Known TV quirk: the test rig's TCL TV gets stuck powering on when told to wake
+while it is still going into standby (it failed 8 and 13 s after standby,
+worked from 15 s); a second wake request brings it on. Normal sleep and wake
+are well outside that window.
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
