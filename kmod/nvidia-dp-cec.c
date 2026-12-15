@@ -58,6 +58,7 @@ static struct {
 	wait_queue_head_t wait;
 	bool helper_present;    /* READ_ONCE in CEC ops; set under queue_lock */
 
+	struct workqueue_struct *wq;   /* own queue: system_wq is deprecated in 7.2+ */
 	struct delayed_work orphan_work;
 } st;
 
@@ -190,19 +191,20 @@ static int add_adapter(struct nvdpcec_adapter_add *add)
 	list_for_each_entry(a, &st.adapters, node) {
 		if (strcmp(a->key, add->key) == 0) {
 			/* a restarted helper reattaching: bring the adapter back to the
-			 * state the framework last asked for */
+			 * state the framework last asked for, in the framework's order
+			 * (enable before logical addresses) */
 			struct nvdpcec_request req = { .id = a->id };
 
 			a->orphaned = false;
 			add->id = a->id;
-			req.type = NVDPCEC_REQ_LOG_ADDR_MASK;
-			req.value = READ_ONCE(a->log_addr_mask) | 1 << CEC_LOG_ADDR_BROADCAST;
+			req.type = NVDPCEC_REQ_ENABLE;
+			req.value = READ_ONCE(a->enabled);
 			queue_request(&req, NULL);
 			req.type = NVDPCEC_REQ_MONITOR_ALL;
 			req.value = READ_ONCE(a->monitor_all);
 			queue_request(&req, NULL);
-			req.type = NVDPCEC_REQ_ENABLE;
-			req.value = READ_ONCE(a->enabled);
+			req.type = NVDPCEC_REQ_LOG_ADDR_MASK;
+			req.value = READ_ONCE(a->log_addr_mask) | 1 << CEC_LOG_ADDR_BROADCAST;
 			queue_request(&req, NULL);
 			return 0;
 		}
@@ -311,7 +313,7 @@ static int nvdpcec_release(struct inode *inode, struct file *file)
 	mutex_unlock(&st.lock);
 
 	if (!list_empty(&st.adapters))
-		mod_delayed_work(system_wq, &st.orphan_work, msecs_to_jiffies(NVDPCEC_ORPHAN_GRACE_MS));
+		mod_delayed_work(st.wq, &st.orphan_work, msecs_to_jiffies(NVDPCEC_ORPHAN_GRACE_MS));
 	return 0;
 }
 
@@ -500,12 +502,20 @@ static struct miscdevice nvdpcec_misc = {
 
 static int __init nvdpcec_init(void)
 {
+	int ret;
+
 	mutex_init(&st.lock);
 	INIT_LIST_HEAD(&st.adapters);
 	spin_lock_init(&st.queue_lock);
 	init_waitqueue_head(&st.wait);
 	INIT_DELAYED_WORK(&st.orphan_work, orphan_work_fn);
-	return misc_register(&nvdpcec_misc);
+	st.wq = alloc_ordered_workqueue("nvidia-dp-cec", 0);
+	if (!st.wq)
+		return -ENOMEM;
+	ret = misc_register(&nvdpcec_misc);
+	if (ret)
+		destroy_workqueue(st.wq);
+	return ret;
 }
 
 static void __exit nvdpcec_exit(void)
@@ -514,6 +524,7 @@ static void __exit nvdpcec_exit(void)
 
 	misc_deregister(&nvdpcec_misc);
 	cancel_delayed_work_sync(&st.orphan_work);
+	destroy_workqueue(st.wq);
 	mutex_lock(&st.lock);
 	list_for_each_entry_safe(a, tmp, &st.adapters, node)
 		remove_adapter(a);
