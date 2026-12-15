@@ -2,11 +2,15 @@
 #include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "aux_rm.h"
+#include "cec_tunnel.h"
 #include "discover.h"
 #include "edid.h"
 #include "log.h"
@@ -19,6 +23,9 @@ static void usage(FILE *f)
 	      "Commands:\n"
 	      "  probe   List connected DisplayPort displays and their CEC tunneling\n"
 	      "          support (read-only; default)\n"
+	      "  test-tx Debug: on the first CEC-capable adapter, temporarily enable\n"
+	      "          tunneling as logical address 4, ask the TV for its power status\n"
+	      "          and print the reply, then restore the adapter's previous state\n"
 	      "\n"
 	      "Options:\n"
 	      "  -v      Debug logging\n"
@@ -123,6 +130,149 @@ static int cmd_probe(void)
 	return 0;
 }
 
+static volatile sig_atomic_t stop;
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	stop = 1;
+}
+
+static double now_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void print_msg(const char *dir, double t, const uint8_t *msg, unsigned len)
+{
+	static const char *const power[] = { "on", "standby", "standby -> on", "on -> standby" };
+
+	printf("  %7.3f s %s %x -> %x:", t, dir, msg[0] >> 4, msg[0] & 0xf);
+	for (unsigned i = 0; i < len; i++)
+		printf("%s%02x", i ? ":" : " ", msg[i]);
+	if (len == 3 && msg[1] == 0x90)
+		printf("  (Report Power Status: %s)", msg[2] < 4 ? power[msg[2]] : "?");
+	putchar('\n');
+}
+
+/*
+ * Debug check of the tunneling path on real hardware: logical address 4
+ * (Playback 1) sends <Give Device Power Status> (0x8f) to the TV (0) and
+ * listens for 2 s. The adapter's control and logical-address registers are
+ * restored afterwards.
+ */
+static int cmd_test_tx(void)
+{
+	static struct dp_display displays[DISCOVER_MAX];
+	static const uint8_t give_power_status[] = { 0x40, 0x8f };
+	static const char *const tx_name[] = { "none", "sent (TV acknowledged)",
+					       "line error", "not acknowledged" };
+	struct dp_display *d = NULL;
+	enum cect_tx_result tx = CECT_TX_NONE;
+	uint8_t saved_ctl, saved_mask[2];
+	struct cect_event ev;
+	struct aux_rm a;
+	struct rm rm;
+	unsigned n, rx_count = 0;
+	double t0;
+	int ret, rc = 1;
+
+	if (geteuid() != 0) {
+		log_err("must run as root: the NVIDIA driver only allows DisplayPort AUX access to root");
+		return 2;
+	}
+	if (rm_open(&rm))
+		return 2;
+	n = discover_dp_displays(&rm, displays, DISCOVER_MAX);
+	for (unsigned i = 0; i < n && !d; i++)
+		if (dp_display_cec_capable(&displays[i]))
+			d = &displays[i];
+	if (!d) {
+		log_err("no CEC-capable adapter found");
+		rm_close(&rm);
+		return 2;
+	}
+	printf("adapter: display 0x%08x%s%s\n", d->display_id, d->drm_status == 0 ? " on " : "",
+	       d->drm_status == 0 ? d->drm.name : "");
+
+	aux_rm_init(&a, &rm, d->gpu, d->display_id);
+	if (aux_read(&a.chan, DP_CEC_TUNNELING_CONTROL, &saved_ctl, 1) ||
+	    aux_read(&a.chan, DP_CEC_LOGICAL_ADDRESS_MASK, saved_mask, 2)) {
+		log_err("cannot read the adapter's CEC state");
+		rm_close(&rm);
+		return 2;
+	}
+	printf("saved state: control 0x%02x, logical address mask 0x%04x\n", saved_ctl,
+	       saved_mask[0] | saved_mask[1] << 8);
+
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+
+	ret = cect_enable(&a.chan, true, false);
+	if (!ret)
+		ret = cect_set_log_addr_mask(&a.chan, 1u << 4);
+	if (!ret)
+		ret = cect_poll(&a.chan, &ev); /* drop anything stale */
+	if (ret) {
+		log_err("cannot enable CEC tunneling: %s", strerror(-ret));
+		goto restore;
+	}
+
+	t0 = now_s();
+	print_msg("tx", 0, give_power_status, sizeof(give_power_status));
+	ret = cect_transmit(&a.chan, give_power_status, sizeof(give_power_status), 2);
+	if (ret) {
+		log_err("transmit failed: %s", strerror(-ret));
+		goto restore;
+	}
+
+	while (!stop && now_s() - t0 < 2.0) {
+		struct timespec ten_ms = { 0, 10 * 1000 * 1000 };
+
+		nanosleep(&ten_ms, NULL);
+		ret = cect_poll(&a.chan, &ev);
+		if (ret) {
+			log_warn("poll failed: %s", strerror(-ret));
+			continue;
+		}
+		if (ev.tx != CECT_TX_NONE) {
+			tx = ev.tx;
+			printf("  %7.3f s tx result: %s\n", now_s() - t0, tx_name[tx]);
+		}
+		if (ev.rx_overflow)
+			printf("  %7.3f s rx overflow (a message was dropped)\n", now_s() - t0);
+		if (ev.rx) {
+			print_msg("rx", now_s() - t0, ev.rx_msg, ev.rx_len);
+			rx_count++;
+			if (ev.rx_len == 3 && ev.rx_msg[0] == 0x04 && ev.rx_msg[1] == 0x90)
+				rc = 0;
+		}
+	}
+	if (tx == CECT_TX_NONE)
+		printf("no transmit result within 2 s\n");
+	printf("%u message%s received; %s\n", rx_count, rx_count == 1 ? "" : "s",
+	       rc == 0 ? "the TV answered" : "no power-status reply from the TV");
+
+restore:
+	/*
+	 * Control first, so tunneling ends up in its previous state even if the
+	 * mask write fails. The mask keeps the broadcast bit, as drm_dp_cec.c
+	 * always does: the CH7218 times out on writes that clear it (tracker F11).
+	 */
+	saved_mask[1] |= 1u << (CEC_LOG_ADDR_BROADCAST - 8);
+	if (aux_write(&a.chan, DP_CEC_TUNNELING_CONTROL, &saved_ctl, 1) ||
+	    aux_write(&a.chan, DP_CEC_LOGICAL_ADDRESS_MASK, saved_mask, 2))
+		log_err("could not restore the adapter's CEC state");
+	else
+		printf("restored adapter state: control 0x%02x, logical address mask 0x%04x\n",
+		       saved_ctl, saved_mask[0] | saved_mask[1] << 8);
+	rm_close(&rm);
+	return ret && rc ? 2 : rc;
+}
+
 int main(int argc, char **argv)
 {
 	const char *cmd = "probe";
@@ -149,6 +299,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "probe") == 0)
 		return cmd_probe();
+	if (strcmp(cmd, "test-tx") == 0)
+		return cmd_test_tx();
 	log_err("unknown command '%s'", cmd);
 	usage(stderr);
 	return 2;
