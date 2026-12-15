@@ -145,13 +145,13 @@ unsigned discover_dp_displays(struct rm *rm, struct dp_display *out, unsigned ma
 		if (!gpu->h_disp || same_display_object(rm, g))
 			continue;
 
-		st = rm_ctrl(rm, gpu->h_disp, NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED, &sup, sizeof(sup));
+		st = rm_ctrl(rm, gpu->h_disp, rm->sys.get_supported, &sup, sizeof(sup));
 		if (st != NV_OK) {
 			log_warn("GPU 0x%x: GET_SUPPORTED status 0x%x", gpu->gpu_id, st);
 			continue;
 		}
 		cs.display_mask = sup.display_mask;
-		st = rm_ctrl(rm, gpu->h_disp, NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE, &cs, sizeof(cs));
+		st = rm_ctrl(rm, gpu->h_disp, rm->sys.get_connect_state, &cs, sizeof(cs));
 		if (st != NV_OK) {
 			log_warn("GPU 0x%x: GET_CONNECT_STATE status 0x%x", gpu->gpu_id, st);
 			continue;

@@ -22,12 +22,19 @@ NV_ESC_CARD_INFO, NV_ESC_REGISTER_FD = NV_IOCTL_BASE + 0, NV_IOCTL_BASE + 1
 NV_ESC_CHECK_VERSION_STR, NV_ESC_ATTACH_GPUS_TO_FD = NV_IOCTL_BASE + 10, NV_IOCTL_BASE + 12
 NV_ESC_RM_CONTROL, NV_ESC_RM_ALLOC = 0x2A, 0x2B
 NV01_ROOT_CLIENT, NV01_DEVICE_0, NV04_DISPLAY_COMMON = 0x41, 0x80, 0x73
-CMD_GET_SUPPORTED, CMD_GET_CONNECT_STATE = 0x730107, 0x730108
 CMD_OR_GET_INFO, CMD_AUXCH_CTRL = 0x73028B, 0x731341
 AUX_TYPE_AUX, AUX_READ = 1 << 3, 1
 REPLY = {0: "ACK", 1: "NACK", 2: "DEFER", 3: "TIMEOUT", 4: "I2CNACK", 8: "I2CDEFER"}
 PROTOCOL = {1: "TMDS_A", 2: "TMDS_B", 5: "DUAL_TMDS", 8: "DP_A", 9: "DP_B"}
 OR_TYPE_SOR, DP_PROTOCOLS = 2, (8, 9)
+
+def system_ctrl_ids(major):
+    """(GET_SUPPORTED, GET_CONNECT_STATE) ids for driver branch `major`.
+
+    ctrl0073system.h renumbered both in 555: 0x730120/0x730122 at 535.43.02 ...
+    550.163.01 (0x730108 is GET_SCANLINE there), 0x730107/0x730108 at 555.42.02 ...
+    620.85.02 (include/nvrm/nvrm.h, tracker F64)."""
+    return (0x730120, 0x730122) if major < 555 else (0x730107, 0x730108)
 
 class PciInfo(C.Structure):
     _fields_ = [("domain", C.c_uint32), ("bus", C.c_uint8), ("slot", C.c_uint8),
@@ -82,6 +89,7 @@ class RM:
         ioctl(self.ctl, NV_ESC_CHECK_VERSION_STR, v)
         if v.reply != 1:
             sys.exit(f"RM API version check rejected {ver!r}")
+        self.cmd_get_supported, self.cmd_get_connect_state = system_ctrl_ids(int(ver.split(".")[0]))
         cards = (CardInfo * 32)()
         ioctl(self.ctl, NV_ESC_CARD_INFO, cards)
         card = next((c for c in cards if c.valid), None)
@@ -127,11 +135,11 @@ def main():
 
     rm = RM()
     sup = GetSupported()
-    st = rm.control(CMD_GET_SUPPORTED, sup)
+    st = rm.control(rm.cmd_get_supported, sup)
     print(f"GET_SUPPORTED status={st:#x} displayMask={sup.displayMask:#x}")
     # cached state only: no DDC/EDID probe, no load detection
     cs = ConnectState(flags=1 | 1 << 4 | 1 << 5, displayMask=sup.displayMask)
-    st = rm.control(CMD_GET_CONNECT_STATE, cs)
+    st = rm.control(rm.cmd_get_connect_state, cs)
     print(f"GET_CONNECT_STATE(cached) status={st:#x} connected={cs.displayMask:#x}")
 
     dp = []

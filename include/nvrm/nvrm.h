@@ -196,15 +196,29 @@ struct nv0000_ctrl_gpu_get_id_info_v2_params {
 	int32_t numa_id;
 };
 
-/* src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073system.h */
-#define NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED 0x00730107u
+/*
+ * src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073system.h
+ *
+ * GET_SUPPORTED and GET_CONNECT_STATE were renumbered in 555 (tracker F64):
+ * - 0x730120/0x730122 at 535.43.02, 535.309.01, 545.23.06, 545.29.06,
+ *   550.40.07 and 550.163.01. There 0x730108 is GET_SCANLINE.
+ * - 0x730107/0x730108 at 555.42.02, 555.58.02, 560.28.03, 560.35.03,
+ *   620.70.06 and 620.85.02.
+ * Their parameter structs and the CONNECT_STATE flag bits are identical at all
+ * of these tags. rm_system_ctrl_for_major() picks the pair.
+ */
+#define NV0073_CTRL_SYSTEM_RENUMBERED_MAJOR 555u
+#define NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_R535     0x00730120u
+#define NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_R535 0x00730122u
+#define NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_R555     0x00730107u
+#define NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_R555 0x00730108u
+
 struct nv0073_ctrl_system_get_supported_params {
 	uint32_t sub_device_instance;
 	uint32_t display_mask;
 	uint32_t display_mask_ddc;
 };
 
-#define NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE 0x00730108u
 #define NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_METHOD_CACHED  0x00000001u
 #define NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_DDC_DISABLE    (1u << 4)
 #define NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_LOAD_DISABLE   (1u << 5)

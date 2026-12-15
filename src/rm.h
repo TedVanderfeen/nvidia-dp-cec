@@ -32,9 +32,16 @@ struct rm_gpu {
 	unsigned events;      /* RM_EVENT_* armed for this GPU */
 };
 
+/* The NV0073 system control ids, which depend on the driver branch (nvrm.h) */
+struct rm_system_ctrl {
+	uint32_t get_supported;
+	uint32_t get_connect_state;
+};
+
 struct rm {
 	int ctl_fd;
 	char version[NV_RM_API_VERSION_STRING_LENGTH];
+	struct rm_system_ctrl sys;  /* for this driver's major */
 	uint32_t h_client;
 	unsigned n_gpus;
 	struct rm_gpu gpus[RM_MAX_GPUS];
@@ -70,5 +77,8 @@ unsigned rm_events_drain(struct rm *rm);
 
 /* Parse "620.85.02" style versions from /proc/driver/nvidia/version text. */
 int rm_parse_driver_version(const char *text, char *out, unsigned out_len, unsigned *major);
+
+/* The NV0073 system control ids of driver branch major (tracker F64). */
+struct rm_system_ctrl rm_system_ctrl_for_major(unsigned major);
 
 #endif

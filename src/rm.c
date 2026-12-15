@@ -57,6 +57,19 @@ int rm_parse_driver_version(const char *text, char *out, unsigned out_len, unsig
 	return -ENOENT;
 }
 
+struct rm_system_ctrl rm_system_ctrl_for_major(unsigned major)
+{
+	if (major < NV0073_CTRL_SYSTEM_RENUMBERED_MAJOR)
+		return (struct rm_system_ctrl){
+			.get_supported = NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_R535,
+			.get_connect_state = NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_R535,
+		};
+	return (struct rm_system_ctrl){
+		.get_supported = NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_R555,
+		.get_connect_state = NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_R555,
+	};
+}
+
 static int read_driver_version(char *out, unsigned out_len, unsigned *major)
 {
 	char line[256];
@@ -204,6 +217,7 @@ int rm_open(struct rm *rm)
 			NVRM_MIN_DRIVER_MAJOR);
 		return -ENOTSUP;
 	}
+	rm->sys = rm_system_ctrl_for_major(major);
 
 	rm->ctl_fd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
 	if (rm->ctl_fd < 0) {
