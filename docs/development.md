@@ -481,11 +481,9 @@ the Secure Boot abort, builds the image (`steamos/Containerfile`: Arch Linux
 with `base-devel git rust rust-musl`), runs `makepkg` in it rootless
 (`--userns=keep-id`, the checkout read-only), unpacks the package into a
 staging directory and decides the GPU access path from the staged module;
-`--dry-run` stops there. It then unloads with the staged `swap.sh`, removes
-what the install before D25 left (`nvidia-dp-cec-volume.service`,
-`/home/.nvidia-dp-cec/nvidia-dp-cec-helper`,
-`/home/.nvidia-dp-cec/90-nvidia-dp-cec-volume.conf`), copies the staged
-`/home/.nvidia-dp-cec` tree and units into place, writes `gpu_access.env`,
+`--dry-run` stops there. It then unloads with the staged `swap.sh`, copies
+the staged `/home/.nvidia-dp-cec` tree and units into place, writes
+`gpu_access.env`,
 keeps the module of this kernel and one previous one, enables the units
 (the helper's only for userspace GPU access), and runs `swap.sh reload`.
 `steamos/uninstall.sh` undoes it.

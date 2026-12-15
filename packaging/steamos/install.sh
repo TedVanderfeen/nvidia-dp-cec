@@ -66,9 +66,6 @@ FORCE_GPU_ACCESS=
 SIGN_KEY=
 SIGN_CERT=
 DESKTOP_USER=
-# What an install before D25 has and this layout does not (oo-design §14.3)
-LEGACY_VOLUME_UNIT=nvidia-dp-cec-volume.service
-LEGACY_FILES=("$DIR/nvidia-dp-cec-helper" "$DIR/$WP_CONF")
 
 while [ $# -gt 0 ]; do
 	n=2
@@ -276,12 +273,6 @@ resolve_desktop_user
 if [ "$DRY_RUN" = 1 ]; then
 	say "staged files (copied to / as root):"
 	(cd "$STAGE" && find home etc -type f | sort | sed 's|^|    /|') >&2
-	legacy=()
-	[ ! -e "/etc/systemd/system/$LEGACY_VOLUME_UNIT" ] || legacy+=("/etc/systemd/system/$LEGACY_VOLUME_UNIT")
-	for f in "${LEGACY_FILES[@]}"; do
-		[ ! -e "$f" ] || legacy+=("$f")
-	done
-	say "files of the install before D25 to remove: ${legacy[*]:-none}"
 	printf 'GPU_ACCESS=%s\n' "$GPU_ACCESS" >"$WORK/gpu_access.env"
 fi
 
@@ -289,20 +280,13 @@ fi
 need_root
 # 1. stop the helper, cecd and cec-audio-control, unload the module
 lib_run swap.sh unload
-# 2. the install before D25: its volume unit (stopping it removes the
-#    drop-in), the helper's old place, the uid-filled drop-in copy
-if [ -e "/etc/systemd/system/$LEGACY_VOLUME_UNIT" ]; then
-	priv systemctl disable --now "$LEGACY_VOLUME_UNIT"
-	remove "/etc/systemd/system/$LEGACY_VOLUME_UNIT"
-fi
-remove "${LEGACY_FILES[@]}"
-# 3. the staged trees, root-owned with the package's modes
+# 2. the staged trees, root-owned with the package's modes
 priv install -d -m 0755 -o root -g root "$DIR"
 priv cp -R --no-preserve=ownership "$STAGE$DIR/." "$DIR/"
 priv install -m 0644 -o root -g root "$STAGE"/etc/systemd/system/nvidia-dp-cec-*.service /etc/systemd/system/
-# 4. the GPU access path the load unit passes to insmod
+# 3. the GPU access path the load unit passes to insmod
 printf 'GPU_ACCESS=%s\n' "$GPU_ACCESS" | put "$GPU_ACCESS_ENV" 0644
-# 5. keep the module of one other kernel: the previous SteamOS version, which
+# 4. keep the module of one other kernel: the previous SteamOS version, which
 #    the boot menu can still start
 if [ -d "$DIR/modules" ]; then
 	find "$DIR/modules" -mindepth 1 -maxdepth 1 -type d ! -name "$KVER" -printf '%T@ %p\n' |
@@ -311,7 +295,7 @@ if [ -d "$DIR/modules" ]; then
 		remove "$d"
 	done <"$WORK/prune"
 fi
-# 6.-8. the units: load always, the helper for userspace GPU access only
+# 5.-7. the units: load always, the helper for userspace GPU access only
 priv systemctl daemon-reload
 priv systemctl enable "$LOAD_UNIT"
 if [ "$GPU_ACCESS" = userspace ]; then
@@ -319,7 +303,7 @@ if [ "$GPU_ACCESS" = userspace ]; then
 else
 	priv systemctl disable "$HELPER_UNIT"
 fi
-# 9. TV volume (tracker F48): one instance, for the desktop user
+# 8. TV volume (tracker F48): one instance, for the desktop user
 VOLUME_UNIT=nvidia-dp-cec-volume@$DESKTOP_USER.service
 if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
 	say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"

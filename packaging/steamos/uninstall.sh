@@ -58,7 +58,6 @@ for f in /etc/systemd/system/nvidia-dp-cec-*.service; do
 	[ -e "$f" ] && units+=("${f##*/}")
 done
 if [ ${#units[@]} -gt 0 ]; then
-	# stopping the pre-D25 volume unit removes its drop-in
 	priv systemctl disable --now "${units[@]}"
 	remove "${units[@]/#//etc/systemd/system/}"
 fi
