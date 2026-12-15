@@ -1,0 +1,13 @@
+[package]
+name = "rust-poll"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Benchmark: the helper's CEC poll loop (one 1-byte DPCD read of 0x3004 per interval) in Rust"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

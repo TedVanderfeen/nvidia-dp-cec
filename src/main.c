@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,10 @@ static void usage(FILE *f)
 	      "          support (read-only; default)\n"
 	      "  run     Service: register CEC adapters with nvidia-dp-cec.ko and relay\n"
 	      "          CEC traffic until SIGTERM\n"
+	      "  bench [INTERVAL_MS [SECONDS]]\n"
+	      "          Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per\n"
+	      "          interval (default 20 ms for 30 s) on the first CEC-capable adapter,\n"
+	      "          then report CPU time (read-only)\n"
 	      "  test-tx Debug: on the first CEC-capable adapter, temporarily enable\n"
 	      "          tunneling as logical address 4, ask the TV for its power status\n"
 	      "          and print the reply, then restore the adapter's previous state\n"
@@ -276,6 +281,64 @@ restore:
 	return ret && rc ? 2 : rc;
 }
 
+static double tv_s(struct timeval tv)
+{
+	return (double)tv.tv_sec + (double)tv.tv_usec / 1e6;
+}
+
+static int cmd_bench(unsigned interval_ms, unsigned seconds)
+{
+	static struct dp_display displays[DISCOVER_MAX];
+	struct dp_display *d = NULL;
+	struct rusage before, after;
+	struct timespec iv = { interval_ms / 1000, (long)(interval_ms % 1000) * 1000000L };
+	unsigned long polls = 0, errors = 0;
+	double t0, busy = 0, wall, user, sys;
+	struct aux_rm a;
+	struct rm rm;
+	unsigned n;
+
+	if (geteuid() != 0) {
+		log_err("must run as root: the NVIDIA driver only allows DisplayPort AUX access to root");
+		return 2;
+	}
+	if (rm_open(&rm))
+		return 2;
+	n = discover_dp_displays(&rm, displays, DISCOVER_MAX);
+	for (unsigned i = 0; i < n && !d; i++)
+		if (dp_display_cec_capable(&displays[i]))
+			d = &displays[i];
+	if (!d) {
+		log_err("no CEC-capable adapter found");
+		rm_close(&rm);
+		return 2;
+	}
+	aux_rm_init(&a, &rm, d->gpu, d->display_id);
+
+	getrusage(RUSAGE_SELF, &before);
+	t0 = now_s();
+	while (now_s() - t0 < seconds) {
+		uint8_t flags;
+		double t;
+
+		nanosleep(&iv, NULL);
+		t = now_s();
+		if (aux_read(&a.chan, DP_CEC_TUNNELING_IRQ_FLAGS, &flags, 1))
+			errors++;
+		busy += now_s() - t;
+		polls++;
+	}
+	wall = now_s() - t0;
+	getrusage(RUSAGE_SELF, &after);
+	user = tv_s(after.ru_utime) - tv_s(before.ru_utime);
+	sys = tv_s(after.ru_stime) - tv_s(before.ru_stime);
+	printf("c    interval %u ms: %lu polls (%lu errors) in %.1f s, mean call %.3f ms, user %.3f s, "
+	       "system %.3f s, CPU %.2f %%\n", interval_ms, polls, errors, wall,
+	       busy * 1e3 / (double)(polls ? polls : 1), user, sys, (user + sys) / wall * 100.0);
+	rm_close(&rm);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *cmd = "probe";
@@ -296,6 +359,16 @@ int main(int argc, char **argv)
 	}
 	if (optind < argc)
 		cmd = argv[optind++];
+	if (strcmp(cmd, "bench") == 0) {
+		unsigned interval = optind < argc ? (unsigned)strtoul(argv[optind++], NULL, 10) : 20;
+		unsigned seconds = optind < argc ? (unsigned)strtoul(argv[optind++], NULL, 10) : 30;
+
+		if (optind < argc || !interval || !seconds) {
+			usage(stderr);
+			return 2;
+		}
+		return cmd_bench(interval, seconds);
+	}
 	if (optind < argc) {
 		usage(stderr);
 		return 2;
