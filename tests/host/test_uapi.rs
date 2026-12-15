@@ -15,7 +15,7 @@ fn ioctl_numbers_match_the_c_header() {
 #[test]
 fn constants_match_the_c_header() {
     assert_eq!((NVDPCEC_UAPI_VERSION, NVDPCEC_DEVICE_NAME), (2, "nvidia-dp-cec"));
-    assert_eq!((NVDPCEC_ORPHAN_GRACE_MS, NVDPCEC_MAX_MSG, NVDPCEC_EDID_MAX), (5000, 16, 2048));
+    assert_eq!((NVDPCEC_MAX_MSG, NVDPCEC_EDID_MAX), (16, 2048));
     assert_eq!(
         [
             NVDPCEC_REQ_ENABLE,

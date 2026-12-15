@@ -265,13 +265,6 @@ fn writes_outside_the_tunneling_block_are_refused() {
     assert_eq!(write(&mut f, 0x30f0, &[0; 16]), Ok(()));
 }
 
-#[test]
-fn errors_map_to_the_c_errnos() {
-    assert_eq!(AuxError::Io(AuxDiag::default()).to_errno(), -5);
-    assert_eq!(AuxError::TimedOut(AuxDiag::default()).to_errno(), -110);
-    assert_eq!(AuxError::Inval.to_errno(), -22);
-}
-
 fn failure_text(steps: &[Step]) -> String {
     let mut f = Fake::patterned();
     f.script(steps);

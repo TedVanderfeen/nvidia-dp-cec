@@ -2,7 +2,7 @@
 //! Adapter names, physical addresses, the wait for the DRM connector and the
 //! unregister debounce of the display registration.
 
-use crate::logic::discover::*;
+use crate::discover::*;
 use Registration::{Pending, WithConnector, WithoutConnector};
 use crate::shared::edid::EDID_BLOCK;
 use crate::shared::engine::DisplayFacts;

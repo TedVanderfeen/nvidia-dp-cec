@@ -5,15 +5,14 @@
 //!   both real ports it keeps a display's id until the test calls [`FakePort::remove`]: it never
 //!   re-registers (a fresh id for a display that stays) and never unregisters a missing display by
 //!   itself. Tests of that use [`RegistryPort`].
-//! - [`RegistryPort`] is the kernel GPU access's port as `kmod/kernel_gpu.rs` builds `KernelPort`:
-//!   the module's real `DisplayRegistry`, here over a `FakeRegistrar`, with each adapter's
-//!   `AdapterIo` in its registration.
+//! - [`RegistryPort`] is a port over the real `DisplayRegistry`, here over a `FakeRegistrar`,
+//!   with each adapter's `AdapterIo` in its registration.
 
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 
 use crate::fake_registrar::FakeRegistrar;
-use crate::logic::registry::DisplayRegistry;
+use crate::registry::DisplayRegistry;
 use crate::shared::engine::{AdapterId, AdapterIo, CecPort, DisplayFacts};
 use crate::shared::host::PciAddr;
 
@@ -112,7 +111,7 @@ impl CecPort for FakePort {
     }
 }
 
-/// `KernelPort` (kmod/kernel_gpu.rs) over the real registry: one per engine run.
+/// A port over the real registry: one per engine run.
 pub(crate) struct RegistryPort<'r> {
     pub(crate) registry: &'r mut DisplayRegistry<FakeRegistrar>,
 }

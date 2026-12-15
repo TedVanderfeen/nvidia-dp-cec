@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Logic shared by the kernel module and the userspace helper, unit-tested on the host
-//! (`tests/host/`, `make test`).
+//! The helper's core logic, unit-tested on the host (`tests/host/`, `make test`). It keeps the
+//! rules it had while the kernel module shared it, for one release (design
+//! `docs/reports/userspace-only-option.md` §6, decision E).
 //!
 //! Inclusion rules (design `docs/reports/oo-design-76859d7.md` §1, §3.1):
-//! - Each crate includes this tree as source: the module as
-//!   `#[path = "../shared/mod.rs"] mod shared;` in `kmod/nvidia_dp_cec.rs`, the helper and the
-//!   host tests as `#[path = "../../shared/mod.rs"] mod shared;` in `helper/src/main.rs` and
+//! - Each crate includes this tree as source: the helper and the host tests as
+//!   `#[path = "../../shared/mod.rs"] mod shared;` in `helper/src/main.rs` and
 //!   `tests/host/lib.rs`.
 //! - Only `core`: no `std`, no `alloc`, nothing from the kernel crate, no clock, no I/O.
 //! - Items are `pub(crate)`. Modules here refer to each other only through `super::`, never
@@ -15,15 +15,15 @@
 //!   (`scripts/min-tool-version.sh`).
 //! - No file named after a built-in crate (`core.rs`, `alloc.rs`, `std.rs`, `kernel.rs`,
 //!   `test.rs`).
-//! - The module's `W=1` build is the dead-code gate: everything here is used by the module.
+//! - The helper build is the dead-code gate: `helper/src/main.rs` declares `mod shared` with
+//!   `#[deny(dead_code)]`, so an item the helper does not use fails `make` and `make static`.
 //!
 //! DisplayPort and CEC tunneling:
 //! - [`dpcd`]: DPCD register map and the rule-1 write window.
 //! - [`aux`]: chunked AUX reads/writes with retries over an [`aux::AuxBackend`].
 //! - [`tunnel`]: CEC tunneling registers and the per-display DPCD probe.
 //! - [`edid`]: CEC physical address.
-//! - [`pump`]: when to poll, re-check and rescan (D17), the DP IRQ filter and when the pump work
-//!   runs next.
+//! - [`pump`]: when to poll, re-check and rescan (D17), and the DP IRQ filter.
 //! - [`scan`]: what the display scan remembers between scans (display list, probed displays).
 //! - [`attach`]: which GPUs are set up as RM attaches them, and the waiting state at boot (D21).
 //! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h`, the module ↔ helper interface.

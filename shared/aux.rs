@@ -127,17 +127,6 @@ pub(crate) enum AuxError {
     Inval,
 }
 
-impl AuxError {
-    /// The negative errno: `-EIO`, `-ETIMEDOUT`, `-EINVAL`.
-    pub(crate) const fn to_errno(self) -> i32 {
-        match self {
-            AuxError::Io(_) => -5,
-            AuxError::TimedOut(_) => -110,
-            AuxError::Inval => -22,
-        }
-    }
-}
-
 /// `s` unless `n` is 1.
 fn plural(n: u32) -> &'static str {
     if n == 1 {

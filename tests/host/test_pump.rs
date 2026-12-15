@@ -405,20 +405,3 @@ fn irq_log_names_displays_per_gpu() {
     assert!(!log.take().names(3, 0x1));
 }
 
-#[test]
-fn next_run_keeps_the_earliest_request() {
-    let n = NextRun::new();
-    assert!(n.pull(100));
-    // later requests leave the scheduled run alone
-    assert!(!n.pull(102));
-    assert!(!n.pull(100));
-    // an earlier one reschedules
-    assert!(n.pull(60));
-    // the caller that armed 100 sees that 60 came meanwhile, the one that armed 60 doesn't
-    assert_eq!(n.rearmed(100), Some(60));
-    assert_eq!(n.rearmed(60), None);
-    // once the work runs, any request schedules again
-    n.running();
-    assert_eq!(n.rearmed(60), None);
-    assert!(n.pull(500));
-}

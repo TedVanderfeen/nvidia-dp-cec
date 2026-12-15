@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Host unit tests for `shared/` and `kmod/logic/`, included with `#[path]`
-//! as the kernel module includes them (`kmod/nvidia_dp_cec.rs`), plus the
-//! helper's `version.rs` and `cmd.rs`.
+//! Host unit tests for `shared/` and the helper's `discover.rs`, `registry.rs`,
+//! `version.rs` and `cmd.rs`, included with `#[path]`.
 //! The fakes of the shared interfaces (design §3.1): `fake` (DPCD, `Host`),
 //! `fake_rm` (`RmClient`), `fake_port` (`CecPort`), `fake_registrar`
 //! (`Registrar`).
@@ -11,8 +10,10 @@
 #[path = "../../shared/mod.rs"]
 mod shared;
 
-#[path = "../../kmod/logic/mod.rs"]
-mod logic;
+#[path = "../../helper/src/discover.rs"]
+mod discover;
+#[path = "../../helper/src/registry.rs"]
+mod registry;
 
 #[path = "../../helper/src/version.rs"]
 mod version;
@@ -35,8 +36,6 @@ mod test_aux;
 #[cfg(test)]
 mod test_cmd;
 #[cfg(test)]
-mod test_ctl;
-#[cfg(test)]
 mod test_discover;
 #[cfg(test)]
 mod test_dpcd;
@@ -44,8 +43,6 @@ mod test_dpcd;
 mod test_edid;
 #[cfg(test)]
 mod test_engine;
-#[cfg(test)]
-mod test_gpu_access;
 #[cfg(test)]
 mod test_pump;
 #[cfg(test)]

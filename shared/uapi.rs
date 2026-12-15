@@ -10,7 +10,6 @@ use core::mem::{align_of, offset_of, size_of};
 pub(crate) const NVDPCEC_UAPI_VERSION: u32 = 2;
 /// Misc device name (no NUL; the C shim registers the device).
 pub(crate) const NVDPCEC_DEVICE_NAME: &str = "nvidia-dp-cec";
-pub(crate) const NVDPCEC_ORPHAN_GRACE_MS: u32 = 5000;
 /// CEC message length limit.
 pub(crate) const NVDPCEC_MAX_MSG: usize = 16;
 /// `edid_len` limit: `NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES`.

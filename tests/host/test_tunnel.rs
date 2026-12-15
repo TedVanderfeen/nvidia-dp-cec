@@ -19,7 +19,11 @@ const TIMEOUT: Step = Step { status: NV_OK, reply_type: NV0073_CTRL_DP_AUXCH_REP
 
 /// The errno of a failed call: the failure kind, without the diagnostics.
 fn errno<T: core::fmt::Debug>(r: Result<T, AuxError>) -> i32 {
-    r.unwrap_err().to_errno()
+    match r.unwrap_err() {
+        AuxError::Io(_) => EIO,
+        AuxError::TimedOut(_) => ETIMEDOUT,
+        AuxError::Inval => -22,
+    }
 }
 
 fn control(enabled: bool, snoop: bool, mask: u16) -> Control {

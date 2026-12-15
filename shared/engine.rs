@@ -14,8 +14,8 @@
 //! - [`CecPort`]: where the engine reports, with [`DisplayFacts`] and [`AdapterId`].
 //! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
 //!
-//! The engine reports raw facts; everything about registering a CEC adapter is the module's
-//! (`kmod/logic/registry.rs`, D24). One mode serves both paths.
+//! The engine reports raw facts; everything about registering a CEC adapter is the display
+//! registry's (`helper/src/registry.rs`, D24).
 //!
 //! # Scan (review E2b, E2d)
 //!
@@ -44,7 +44,7 @@ use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use super::attach::{GpuWatch, Note, MAX_GPUS};
 use super::aux::AuxError;
 use super::host::{Clock, Host, Level, PciAddr};
-use super::pump::{self, Activity, AdapterClock, AdapterIrq, IrqLog, NextRun, Pump, Verdict};
+use super::pump::{self, Activity, AdapterClock, AdapterIrq, IrqLog, Pump, Verdict};
 use super::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
 use super::rm::gpu::Gpu;
 use super::rm::session::Session;
@@ -53,8 +53,8 @@ use super::scan::{self, GpuDisplays};
 use super::tunnel::{self, BlockOff, BlockReads, Control, Probe};
 use super::uapi::NVDPCEC_TX_ERROR;
 
-/// Most CEC-capable displays the engine follows at once, and the module's display registry
-/// tracks (`kmod/logic/registry.rs`).
+/// Most CEC-capable displays the engine follows at once, and the display registry tracks
+/// (`helper/src/registry.rs`).
 pub(crate) const MAX_ADAPTERS: usize = 32;
 
 /// The module's handle of a registered adapter (uapi `id`, never 0).
@@ -140,9 +140,8 @@ pub(crate) enum Request<'a> {
     },
 }
 
-/// Where the engine reports displays and CEC traffic. Kernel GPU access: `KernelPort`, a borrow
-/// of the module's `DisplayRegistry` (kmod/kernel_gpu.rs). Helper: `CtlDevice` (uapi v2,
-/// helper/src/ctl_dev.rs). Tests: FakePort.
+/// Where the engine reports displays and CEC traffic. Helper: `CtlDevice` (uapi v2,
+/// helper/src/ctl_dev.rs). Tests: FakePort, RegistryPort.
 pub(crate) trait CecPort {
     /// The adapter's tunnelling state while the engine works on it: a lock guard (kernel) or a
     /// borrow (helper).
@@ -175,12 +174,11 @@ pub(crate) trait CecPort {
 pub(crate) struct Signals {
     irqs: IrqLog,
     hotplug: AtomicBool,
-    next: NextRun,
 }
 
 impl Signals {
     pub(crate) const fn new() -> Self {
-        Signals { irqs: IrqLog::new(), hotplug: AtomicBool::new(false), next: NextRun::new() }
+        Signals { irqs: IrqLog::new(), hotplug: AtomicBool::new(false) }
     }
 
     /// A DP IRQ of GPU index `gpu` named `display_id` at `now`. Returns the time to run the engine
@@ -194,12 +192,6 @@ impl Signals {
     /// rescans and probes every display again.
     pub(crate) fn hotplug(&self) {
         self.hotplug.store(true, SeqCst);
-    }
-
-    /// When the kernel's pump work runs next ([`NextRun`]: pull, rearmed). [`Engine::run`] calls
-    /// its `running` before reading any input.
-    pub(crate) fn next_run(&self) -> &NextRun {
-        &self.next
     }
 }
 
@@ -360,8 +352,6 @@ impl<R: RmClient> Engine<R> {
     /// One pump run (design §5.1). Returns the delay in ms to the next run, counted from the
     /// run's start (review M2): the shell adds it to its clock after the run.
     pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &Signals, cec: &mut C, host: &H) -> u64 {
-        // Before reading any input: a request from now on schedules another run.
-        sig.next.running();
         let now = host.now_ms();
         if sig.hotplug.swap(false, SeqCst) {
             self.pump.request_scan();

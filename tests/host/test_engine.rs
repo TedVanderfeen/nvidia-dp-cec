@@ -12,8 +12,8 @@ use crate::fake::{Fake, FakeHost, NACK};
 use crate::fake_port::{FakePort, RegistryPort, Report};
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::fake_rm::{FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
-use crate::logic::discover::{CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
-use crate::logic::registry::DisplayRegistry;
+use crate::discover::{CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
+use crate::registry::DisplayRegistry;
 use crate::shared::aux::AuxError;
 use crate::shared::dpcd::*;
 use crate::shared::engine::{adapter_release, adapter_request, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals};
@@ -211,18 +211,6 @@ fn rescan_request_of_scan_done_is_honoured() {
     r.port.waiting.clear();
     assert_eq!(r.run_at(500), RESCAN_MS);
     assert!(matches!(r.take_reports()[0], Report::DisplaySeen { now: 500, id: Some(_), .. }));
-}
-
-#[test]
-fn a_run_consumes_its_scheduled_time() {
-    // The kernel shell arms its work only when `pull` says so: once the run started, a request
-    // for a later time must arm it again, or the request would be lost.
-    let mut r = Rig::new(vec![cec_display(TV)]);
-    let next = r.sig.next_run();
-    assert!(next.pull(100));
-    assert!(!next.pull(200));
-    r.run();
-    assert!(r.sig.next_run().pull(200));
 }
 
 #[test]

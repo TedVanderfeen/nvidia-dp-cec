@@ -4,8 +4,8 @@
 //! (design Revision 3), the unregister delay, orphans and the relative `rescan_ms`.
 
 use crate::fake_registrar::{connector, registry, registry_with_delay, Effect, FakeRegistrar};
-use crate::logic::discover::{Lookup, CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
-use crate::logic::registry::{rescan_ms, DisplayRegistry};
+use crate::discover::{Lookup, CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
+use crate::registry::{rescan_ms, DisplayRegistry};
 use crate::shared::edid::EDID_BLOCK;
 use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
 use crate::shared::host::{Level, PciAddr};

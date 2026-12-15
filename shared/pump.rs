@@ -59,10 +59,10 @@
 //! item (or reschedule it at [`Pump::next_wake`]); `next_wake` only covers
 //! deadlines the pump knows about. Callbacks run the work at once, except the
 //! DP IRQ callback: its run waits [`IRQ_COALESCE_MS`] for the IRQ's duplicate
-//! (F16, review E4b), without pushing back a run that is due earlier
-//! ([`NextRun`]).
+//! (F16, review E4b), without pushing back a run that is due earlier (the
+//! caller keeps the earlier of the two times).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 use super::attach::MAX_GPUS;
 
@@ -294,57 +294,6 @@ impl Pump {
             }
         }
         wake.max(now)
-    }
-}
-
-/// When the pump work runs next (absolute ms), shared lock-free by the work and
-/// everything that pulls it forward (RM and CEC callbacks). The workqueue alone
-/// can't say "at `at` unless due earlier": `mod_delayed_work()` also pushes an
-/// earlier run back, and `queue_delayed_work()` does nothing while any run is
-/// queued. Usage:
-///
-/// ```ignore
-/// fn run_by(at) {
-///     if next.pull(at) {
-///         let mut at = at;
-///         loop { mod_delayed_work(at - now); match next.rearmed(at) { Some(t) => at = t, None => break } }
-///     }
-/// }
-/// // first thing in the work, before reading any input:
-/// next.running();
-/// ```
-///
-/// All accesses are `SeqCst`: a caller that stores its input (IRQ, transmit)
-/// and then finds a run already scheduled must be sure that run has not read
-/// its inputs yet, i.e. that [`NextRun::running`] comes later.
-#[derive(Debug)]
-pub(crate) struct NextRun(AtomicU64);
-
-impl NextRun {
-    /// Nothing scheduled.
-    pub(crate) const fn new() -> Self {
-        NextRun(AtomicU64::new(u64::MAX))
-    }
-
-    /// The work started: what was scheduled is consumed, so the next request
-    /// schedules again.
-    pub(crate) fn running(&self) {
-        self.0.store(u64::MAX, SeqCst);
-    }
-
-    /// Ask for a run at `at` at the latest. True: the caller must arm the
-    /// work for `at` (then call [`NextRun::rearmed`]); false: a run at or
-    /// before `at` is already scheduled.
-    pub(crate) fn pull(&self, at: u64) -> bool {
-        self.0.fetch_min(at, SeqCst) > at
-    }
-
-    /// After arming the work for `at`: an earlier time another caller asked
-    /// for meanwhile, whose arming this one may have overwritten; arm again
-    /// for it.
-    pub(crate) fn rearmed(&self, at: u64) -> Option<u64> {
-        let cur = self.0.load(SeqCst);
-        (cur < at).then_some(cur)
     }
 }
 

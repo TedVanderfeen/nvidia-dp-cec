@@ -13,9 +13,10 @@
 //! start or bad usage.
 //!
 //! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
-//! source. Kmod-only shared items are legitimately unused here, hence the `allow` (§3.1).
+//! source. The helper is the only user of `shared/`, so an unused shared item is an error in
+//! every helper build (`make`, `make static`).
 
-#[allow(dead_code)]
+#[deny(dead_code)]
 #[path = "../../shared/mod.rs"]
 mod shared;
 

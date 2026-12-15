@@ -2,9 +2,8 @@
 
 //! NVIDIA Resource Manager access, written once over two call paths.
 //!
-//! - [`RmCall`]: one RM call path (control, alloc, free). Kernel: `nvidia_modeset_rm_ops_t.op`
-//!   on an `nvidia_stack_t` (`kmod/rm/`). Helper: `NV_ESC_RM_*` ioctls on `/dev/nvidiactl`.
-//!   Tests: `FakeRm`.
+//! - [`RmCall`]: one RM call path (control, alloc, free). Helper: `NV_ESC_RM_*` ioctls on
+//!   `/dev/nvidiactl`. Tests: `FakeRm`.
 //! - [`RmClient`]: an RM client, a call path for client-level controls plus GPU enumeration,
 //!   opening and how events reach its shell.
 //! - [`EventKind`], [`EventTarget`]: the two RM notifications both GPU access paths subscribe to
@@ -26,10 +25,8 @@ pub(crate) mod session;
 use super::attach::MAX_GPUS;
 use abi::RmParams;
 
-/// One RM call path. Kernel: `rm_kernel_rmapi_op` through `nvidia_modeset_rm_ops_t.op` on an
-/// `nvidia_stack_t` behind a mutex held for exactly this call (rule 2), with NVOS21/NVOS64 chosen by
-/// branch (F17). Helper: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00). Tests:
-/// FakeRm.
+/// One RM call path. Helper: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00).
+/// Tests: FakeRm.
 pub(crate) trait RmCall {
     /// The RM client every call is made on.
     fn h_client(&self) -> u32;
@@ -47,8 +44,8 @@ pub(crate) trait RmCall {
 }
 
 /// An RM client: client-level calls (it is a call path, hence the supertrait), GPU enumeration and
-/// opening, and how events reach its shell. Kernel: `KernelRm` (kmod/rm/mod.rs). Helper: `IoctlRm`
-/// (helper/src/nvctl.rs). Tests: FakeRm.
+/// opening, and how events reach its shell. Helper: `IoctlRm` (helper/src/nvctl.rs). Tests:
+/// FakeRm.
 pub(crate) trait RmClient: RmCall {
     /// Call path of one opened GPU (kernel: its own stack; helper: the shared fd, `Copy`).
     type Gpu: RmCall;
