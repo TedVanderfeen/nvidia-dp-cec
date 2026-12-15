@@ -1,7 +1,7 @@
 # Development
 
 For contributors. What users do is in [`install.md`](install.md); what is
-built and verified so far is in the README's
+built and verified is in the README's
 [Status](../README.md#status).
 
 ## Architecture
@@ -29,10 +29,14 @@ for every adapter that reports CEC tunneling:
   matches (`NVIDIA DP-1`);
 - physical address from the EDID, invalidated while the display is gone.
 
-The CEC framework does the CEC protocol (logical-address claiming, core
-messages, retries, timing). The module moves messages between the framework
-and the adapter's tunneling registers, as `drm_dp_cec.c` does for other
-drivers. Userspace sees an ordinary CEC device, so SteamOS's cecd,
+`drivers/media/cec` claims logical addresses, answers core messages and
+provides `/dev/cecN`. The adapter's firmware does the bit timing and
+retransmits up to the retry count the module writes to
+`DP_CEC_TX_MESSAGE_INFO` (`0x3003`, at most 5); the module reports a failed
+transmit with `CEC_TX_STATUS_MAX_RETRIES`. As `drm_dp_cec.c` does for other
+drivers, the module writes outgoing messages to `DP_CEC_TX_MESSAGE_BUFFER`
+(`0x3020`) and reads incoming ones from `DP_CEC_RX_MESSAGE_BUFFER`
+(`0x3010`). Userspace sees an ordinary CEC device, so SteamOS's cecd,
 `cec-ctl`, `cec-compliance` and libcec need no changes.
 
 ### Two GPU access paths
@@ -44,8 +48,9 @@ switches at run time or falls back from one to the other:
 - **`kernel`**, kernel GPU access (the default, also for a manual
   `insmod`): the module calls RM itself. It looks up `nvidia_get_rm_ops()`
   with `symbol_get()` (no build- or load-time dependency on nvidia.ko),
-  checks the version handshake, allocates its own RM client and object tree
-  per GPU, and does DPCD access with
+  reads the running driver's version through it, allocates its own RM client
+  (`NV01_ROOT`) and per GPU `NV01_DEVICE_0`, `NV20_SUBDEVICE_0` and
+  `NV04_DISPLAY_COMMON`, and does DPCD access with
   `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, the path nvidia-modeset uses. It refuses
   to load, with a log line naming the cause, on a proprietary-tainted kernel
   (`EPERM`), without a GPL-only `nvidia_get_rm_ops` (`ENOENT`), and on a
@@ -54,11 +59,12 @@ switches at run time or falls back from one to the other:
   nvidia-drm) has opened it; until then (at boot) the module stays loaded,
   logs once that it waits, and
   sets GPUs up as they appear. It holds a reference on nvidia.ko, so it must
-  be unloaded before the NVIDIA driver.
+  be unloaded first.
 - **`userspace`**, userspace GPU access: the module never touches RM. It
   exposes `/dev/nvidia-dp-cec` ([uapi v2](#uapi-v2)), and the root helper
-  does the RM access through the ioctls on `/dev/nvidiactl`. That works with
-  the closed driver too, because the module never calls into it.
+  does the RM access with `NV_ESC_RM_ALLOC` and `NV_ESC_RM_CONTROL` ioctls on
+  `/dev/nvidiactl`. That works with the closed driver too, because the
+  module never calls into it.
 
 Any other value fails the load with `EINVAL`. `modinfo` shows
 `parm: gpu_access`, `softdep: pre: nvidia nvidia-drm` and
@@ -78,9 +84,10 @@ Which side does what:
 |Replay on helper restart, orphan grace|—|module|
 
 The rule behind the split: the helper holds only what the module can't do
-on that system. On the closed driver the module can't reach RM, so
-everything that needs RM runs in the helper; everything about registering a
-CEC adapter runs in the module, once, for both paths.
+on that system. Where kernel GPU access can't run (closed driver, branch
+outside `ALLOWED_BRANCHES`, kCFI kernel), everything that needs RM runs in
+the helper; everything about registering a CEC adapter runs in the module,
+once, for both paths.
 
 ### The shared engine
 
@@ -90,13 +97,13 @@ shared;`). Every behaviour is implemented once:
 
 |File|Contents|
 |---|---|
-|`dpcd.rs`|The register map and `writable()`, the rule-1 window|
+|`dpcd.rs`|The DPCD addresses and bits (names as in `drm_dp.h`) and `writable()`, the rule-1 window|
 |`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept, and the first poll error of a run logs them|
-|`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm when the adapter lost its state, idle, and the capability probe|
+|`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm (rewrite the tunneling control `0x3001` and the mask `0x300E` when the adapter reset them), idle (tunneling off, mask broadcast-only), and the capability probe|
 |`edid.rs`|Physical address and manufacturer from the EDID|
-|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll and state check, a 5 s rescan, a 2 s transmit timeout, IRQ filtering and coalescing|
+|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll that also checks the tunneling control and mask, a 5 s rescan, a 2 s transmit timeout, IRQ filtering and coalescing|
 |`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
-|`attach.rs`|GPU attach bookkeeping and waiting|
+|`attach.rs`|Which of the GPUs RM lists (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`) to set up, each tried once, and what to log while none has a display|
 |`uapi.rs`|The Rust mirror of `include/uapi/nvidia-dp-cec.h`|
 |`host.rs`|`Clock`, `Host` (logging), `PciAddr`|
 |`rm/`|`RmCall`, `RmClient`, the RM ABI both paths use (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`), `Session` (the client and its GPUs)|
@@ -152,7 +159,7 @@ display the engine reports, it looks up the DRM connector by EDID, derives
 the name and the physical address, and registers `/dev/cecN`. A new display
 waits up to 10 s, rescanning every 500 ms, for nvidia-drm to show its EDID,
 then registers without connector info and registers again once the connector
-appears (the CEC framework fixes name and capabilities at allocation). It
+appears (`cec_allocate_adapter()` fixes name and capabilities). It
 also waits while the GPU has no DRM card, re-registers when the CEC
 capabilities change, and unregisters the adapter of a display that the scans
 have missed for the `unregister_delay` parameter's time
@@ -160,14 +167,18 @@ have missed for the `unregister_delay` parameter's time
 `scan_done` returns the earliest pending deadline, the connector wait's
 next rescan or a missing display's unregister time, so the pump (kernel GPU
 access) or the helper (through `rescan_ms`) scans exactly then instead of
-at the next 5 s rescan. Its kernel
-effects go through `Registrar`; the kernel side is `ShimRegistrar` in
+at the next 5 s rescan. Its kernel calls (connector lookup, register,
+unregister, physical address, received messages, transmit results) go
+through `Registrar`; the kernel side is `ShimRegistrar` in
 `kmod/registry.rs`. Each adapter's callback data there is a `KAdapter`
 holding the adapter's name, a `Link`, `Link::Kernel` (`KernelLink`) or
 `Link::Userspace` (`UserspaceLink`), and the `DisplayFacts` it was registered
 with; the CEC callbacks (`nvdpcec_rs_adap_*`) dispatch on it in one place,
-which also applies the errno rules. `adap_status` (debugfs
-`/sys/kernel/debug/cec/cecN/status`) formats those facts in Rust
+which also decides which errors `drivers/media/cec` sees, as `drm_dp_cec.c`
+does: enable and monitor-all report them only when enabling, the
+logical-address mask only for a valid address, transmit always.
+`adap_status` (debugfs `/sys/kernel/debug/cec/cecN/status`) formats those
+facts in Rust
 (`discover::adapter_status`: OUI, ID, HW and FW revision as
 `drm_dp_cec.c` prints them, DPCD revision, CEC capabilities), with no AUX
 transaction and no lock; the shim's callback only passes the text to
@@ -185,8 +196,9 @@ tested.
 owns the RM session, `Signals` and `KernelState` (the engine and the
 registry, one box built in place); a delayed work item on the module's own
 workqueue runs the engine. Scans happen at load, on RM
-hotplug events and every 5 s. The RM event callbacks (DP IRQ, hotplug) only
-set atomics in `Signals` and queue work: no locks, no RM calls. The CEC
+hotplug events and every 5 s. The RM event callbacks
+(`NV2080_NOTIFIERS_DP_IRQ`, `NV2080_NOTIFIERS_HOTPLUG`) only set atomics in
+`Signals` and queue work: no locks, no RM calls. The CEC
 callbacks do their AUX I/O synchronously, as `drm_dp_cec.c` does. Lock
 order: the state mutex (engine and registry) → the adapter's I/O mutex → the
 GPU's RM stack mutex; the CEC callbacks take only the adapter's I/O mutex.
@@ -203,7 +215,9 @@ spinlock; the CEC callbacks take only the spinlock.
 
 **The C shim** (`kmod/shim.c`, `kmod/shim.h`, Rust side `kmod/shim.rs`)
 makes the kernel C calls the prebuilt Rust bindings lack: the CEC framework
-and the adapters' parent devices, the DRM connector lookup,
+(`cec_allocate_adapter`, `cec_register_adapter`, `cec_s_phys_addr`,
+`cec_received_msg`, `cec_transmit_attempt_done`, …) and the adapters'
+auxiliary parent devices, the DRM connector lookup,
 `symbol_get`/`symbol_put` and the taint check, the control device's file
 operations and `copy_from_user`, the `gpu_access` parameter and the softdep. It
 holds no logic beyond marshalling. `shim.h` is the C ↔ Rust ABI.
@@ -216,16 +230,18 @@ holds no logic beyond marshalling. `shim.h` is the C ↔ Rust ABI.
 `helper/src/sys.rs`, the crate's only `extern "C"` block, with layouts
 checked against glibc and musl.
 
-- `nvctl.rs`: `/dev/nvidiactl`, `IoctlRm`, the `NV_ESC_*` ABI, OS events.
+- `nvctl.rs`: `/dev/nvidiactl`, `IoctlRm`, the `NV_ESC_*` ABI, RM events on
+  a file descriptor (`NV_ESC_ALLOC_OS_EVENT`, `NV01_EVENT_OS_EVENT`).
   It refuses drivers older than 535.
 - `ctl_dev.rs`: the `/dev/nvidia-dp-cec` client, `CtlDevice` (`CecPort`),
   with a table of the adapter ids the module returned; an id leaves it at
   `RELEASE`.
 - `run.rs`: the service loop. It attaches the GPUs first and exits 2 if none
   is usable, before opening the control device, so systemd's restarts while
-  the driver comes up don't churn it. Then it sends HELLO and `poll()`s the
-  control device and the RM event fd, running the engine when due. On
-  SIGTERM it idles every adapter and exits; the module then orphans them.
+  the NVIDIA modules load don't open and close `/dev/nvidia-dp-cec` each
+  time. Then it sends HELLO and `poll()`s the control device and the RM event
+  fd, running the engine when due. On SIGTERM it idles every adapter and
+  exits; the module then orphans them.
 - `cmd.rs`: `probe` and `test-tx`.
 - `main.rs`: the command line ([below](#helper-commands)).
 
@@ -241,7 +257,7 @@ about registration. There are no v1 records.
 |Call|Direction|Purpose|
 |---|---|---|
 |`NVDPCEC_IOC_HELLO` (`0x40044E01`)|helper → module|Interface version; a mismatch fails with `EPROTONOSUPPORT`. Anything before it fails with `EPROTO`|
-|`NVDPCEC_IOC_DISPLAY` (`0xC0304E05`, `struct nvdpcec_display`, 48 bytes, align 8)|helper ↔ module|One CEC-capable display per call, every scan: PCI address, RM display id, DPCD `0x3000` and `0x0000`, whether it is an HDMI branch, the ident, and the RM-cached EDID by `edid_ptr` and `edid_len` (≤ `NVDPCEC_EDID_MAX`, 2048). Returns the adapter id, or 0 while the module waits|
+|`NVDPCEC_IOC_DISPLAY` (`0xC0304E05`, `struct nvdpcec_display`, 48 bytes, align 8)|helper ↔ module|One CEC-capable display per call, every scan: PCI address, RM display id, DPCD `0x3000` and `0x0000`, whether it is an HDMI branch, the branch (or sink) OUI, ID, HW and SW revision (`ident`), and the RM-cached EDID by `edid_ptr` and `edid_len` (≤ `NVDPCEC_EDID_MAX`, 2048). Returns the adapter id, or 0 while the module waits|
 |`NVDPCEC_IOC_SCAN_DONE` (`0xC0084E06`, `struct nvdpcec_scan_done`, 8 bytes)|helper ↔ module|End of a scan; displays not reported since the last one are missing. Returns `rescan_ms`, relative (the clocks differ): 0 for no request, else scan again within that many ms, while a display waits for its connector or a missing display's adapter awaits its unregister|
 |`read()`|module → helper|32-byte requests: `ENABLE`, `MONITOR_ALL`, `LOG_ADDR_MASK`, `TRANSMIT`, `RELEASE` (5: the adapter is gone; `value` 1 means its display is still there, so leave the hardware idle)|
 |`write()`|helper → module|32-byte events: `RX`, `TX_DONE`|
@@ -266,21 +282,25 @@ The sizes, offsets and ioctl numbers are pinned by assertions in `shim.c`,
 the header and `shared/uapi.rs`, and by `tests/host/test_uapi.rs`. Any
 change bumps the version.
 
-## Staying out of the driver's way
+## Sharing the AUX channel with NVIDIA's DisplayPort library
 
-The NVIDIA driver runs link training and IRQ handling on the same AUX
-channel, so the module and the helper write only to the CEC tunneling block,
-`0x3000`–`0x30FF`, and never to link, power-state or MST registers; elsewhere
-they only read capabilities and adapter identification. Each AUX transaction
-is a single RM call of at most 16 bytes, and nothing is held between
-transactions, so the driver's own traffic interleaves freely. They never
-clear interrupt state the driver consumes: instead of the device service IRQ
-vector they use the tunneling block's own IRQ flags register (`0x3004`), and
-they subscribe to the driver's DP IRQ and hotplug notifications, which are
-broadcast, rather than using controls that consume them. Raw AUX access is
-never exposed to userspace or other modules. RM structure layouts come from
-the headers of each driver branch they are used with, and kernel GPU access
-refuses branches it has not been checked against. The hard rules behind this
+NVIDIA's DisplayPort library runs link training and IRQ_HPD handling on the
+same AUX channel, so the module and the helper write only to the CEC
+tunneling block, `0x3000`–`0x30FF`, and never to link, power-state or MST
+registers; elsewhere they only read the receiver capabilities
+(`0x0000`–`0x000E`), downstream port 0 (`0x0080`) and the sink or branch OUI
+and ID (`0x0400` or `0x0500`, 12 bytes). Each AUX
+transaction is a single `NV0073_CTRL_CMD_DP_AUXCH_CTRL` call of at most 16
+bytes, and nothing is held between transactions, so the library's own AUX
+traffic interleaves freely. They never clear interrupt bits the library
+consumes: instead of the sink's `DEVICE_SERVICE_IRQ_VECTOR(_ESI*)` they use
+the tunneling block's own `DP_CEC_TUNNELING_IRQ_FLAGS` (`0x3004`), and they
+subscribe to RM's `NV2080_NOTIFIERS_DP_IRQ` and `NV2080_NOTIFIERS_HOTPLUG`,
+which are broadcast, rather than using RM controls that consume them. Raw
+AUX access is never exposed to userspace or other modules. RM structure
+layouts come from the headers of each NVIDIA driver branch they are used
+with, and kernel GPU access refuses branches it has not been checked
+against. The hard rules behind this
 are in [`AGENTS.md`](../AGENTS.md#hard-rules).
 
 ## Layout
@@ -403,10 +423,10 @@ All need root.
 |`probe`|The default. List connected DisplayPort displays and whether their adapter supports CEC tunneling, with EDID manufacturer and physical address. Read-only|
 |`run`|Service for userspace GPU access: report CEC-capable displays to the module and relay CEC traffic until SIGTERM|
 |`bench [MS [S]]`|CPU cost of polling the adapter: one 1-byte read of `0x3004` per `MS` milliseconds for `S` seconds. Read-only|
-|`test-tx`|Debug: ask the TV for its power status through the first CEC-capable adapter, then restore the adapter's state|
+|`test-tx`|Debug: ask the TV for its power status through the first CEC-capable adapter, then restore the adapter's tunneling control and logical-address mask|
 
-`-v` turns on debug logging (tunneling state, mask, TX and RX hex dumps),
-`-h` prints usage. Exit status:
+`-v` turns on debug logging (tunneling on/off, logical-address mask, TX and
+RX hex dumps, TX results), `-h` prints usage. Exit status:
 
 |Status|Meaning|
 |---|---|
@@ -483,7 +503,8 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
   vermagic against `NVDPCEC_KVER`, and runs `make static`; `makedepends`
   adds `rust-musl`. `package()` writes absolute SteamOS paths, so unpacking
   onto `/` is the whole install. The Secure Boot abort runs on the host
-  instead, because the container can't see the firmware state.
+  instead, because the container can't see the EFI variables (`SecureBoot`,
+  `MokListRT`).
 
 |What|Arch|SteamOS|
 |---|---|---|
