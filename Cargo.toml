@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Cargo workspace: the host test crate (tests/host). No dependencies, so
+# `--locked --offline` always works.
+[workspace]
+resolver = "2"
+members = ["tests/host"]
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
+rust_2018_idioms = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[profile.release]
+panic = "abort"

@@ -44,9 +44,9 @@ pub(crate) const fn gpu_ref_takes_reset_aware(major: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Status codes: src/common/sdk/nvidia/inc/nvstatuscodes.h
+// Status codes: src/common/sdk/nvidia/inc/nvstatuscodes.h (`NV_OK` and the AUX statuses are in
+// `crate::shared::aux`)
 
-pub(crate) const NV_OK: u32 = 0x0000_0000;
 pub(crate) const NV_ERR_INVALID_ARGUMENT: u32 = 0x0000_001F;
 
 // ---------------------------------------------------------------------------------------------
@@ -542,7 +542,7 @@ pub(crate) const NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE: usize = 16;
 pub(crate) const NV0073_CTRL_DP_AUXCH_CMD_TYPE_AUX: u32 = 1 << 3;
 pub(crate) const NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE: u32 = 0x0000_0000;
 pub(crate) const NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ: u32 = 0x0000_0001;
-pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK: u32 = 0x0000_0000;
+// The reply types are in `crate::shared::aux`.
 
 /// `NV0073_CTRL_DP_AUXCH_CTRL_PARAMS`. `size` is bytes − 1 on input and bytes transferred on
 /// output.

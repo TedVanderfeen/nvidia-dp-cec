@@ -12,7 +12,7 @@
 //! - [`Rm::open`]`(sink: Arc<dyn EventSink>) -> Result<Rm, OpenError>`: version handshake,
 //!   allowlist, then one RM client, with no GPU yet.
 //! - [`Rm::attach`]`(&self) -> Attach`: sets up every GPU RM newly lists as attached
-//!   (`logic::attach`, D21): per GPU a device, a display-common object, a subdevice and the DP
+//!   (`shared::attach`, D21): per GPU a device, a display-common object, a subdevice and the DP
 //!   IRQ and hotplug event callbacks. Call it at every display scan; RM attaches a GPU only
 //!   once nvidia-drm/nvidia-modeset has opened it, which at boot can be after this module
 //!   loaded.
@@ -23,8 +23,8 @@
 //! - [`allowed_branches`]: the driver-branch allowlist, also in the module's `nvidia_branches`
 //!   modinfo field for the installer.
 //! - [`Gpu::gpu_id`], [`Gpu::pci`], [`Gpu::connected_dp_displays`] (a display-id mask, with the
-//!   caller's `logic::scan::GpuDisplays` cache), [`Gpu::edid`] (into a reusable [`EdidBuf`]),
-//!   [`Gpu::aux`] (a [`GpuAux`], the `logic::aux::AuxBackend`), [`Gpu::events_armed`].
+//!   caller's `shared::scan::GpuDisplays` cache), [`Gpu::edid`] (into a reusable [`EdidBuf`]),
+//!   [`Gpu::aux`] (a [`GpuAux`], the `shared::aux::AuxBackend`), [`Gpu::events_armed`].
 //! - Dropping the [`Rm`] frees the RM client (and every object under it), closes the GPUs,
 //!   frees the stacks and finally drops the nvidia.ko reference (`nvdpcec_shim_rm_put()`).
 //!
@@ -71,11 +71,12 @@ use kernel::prelude::*;
 use kernel::sync::{Arc, Mutex};
 use kernel::time::{delay::fsleep, Delta};
 
-use crate::logic::attach::{GpuWatch, Note, MAX_GPUS};
-use crate::logic::aux::{AuxBackend, AuxReply};
 use crate::logic::backend;
-use crate::logic::scan::GpuDisplays;
-use abi::{RmParams, NV_OK};
+use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::shared::aux::{AuxBackend, AuxReply, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV_OK};
+use crate::shared::dpcd;
+use crate::shared::scan::GpuDisplays;
+use abi::RmParams;
 use api::{Api, ModuleRef, Stack};
 
 const _: () = assert!(MAX_GPUS == abi::NV0000_CTRL_GPU_MAX_ATTACHED_GPUS);
@@ -267,7 +268,7 @@ impl Rm {
     }
 
     /// Sets up every GPU RM lists as attached that was not tried before (module documentation,
-    /// `logic::attach`). Logs a failed attached-GPU query once per run of failures.
+    /// `shared::attach`). Logs a failed attached-GPU query once per run of failures.
     pub(crate) fn attach(&self) -> Attach {
         let mut watch = self.watch.lock();
         let first = self.gpus().len();
@@ -534,10 +535,6 @@ pub(crate) struct Gpu {
     hotplug: Option<KBox<EventCtx>>,
 }
 
-/// Rule 1: the only DPCD range this backend writes, the CEC tunneling block.
-const CEC_TUNNEL_FIRST: u32 = 0x3000;
-const CEC_TUNNEL_LAST: u32 = 0x30FF;
-
 impl Gpu {
     /// RM's GPU id.
     pub(crate) fn gpu_id(&self) -> u32 {
@@ -615,7 +612,7 @@ impl Gpu {
     /// them: supported displays, their cached connect state, then the output resource of each,
     /// keeping SOR with protocol DP A/B. `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
     /// and the `OR_GET_INFO`s come from `cache` while it holds them for this connect mask
-    /// (`logic::scan`).
+    /// (`shared::scan`).
     pub(crate) fn connected_dp_displays(&self, cache: &mut GpuDisplays) -> Result<u32> {
         let supported = match cache.supported() {
             Some(s) => s,
@@ -704,10 +701,10 @@ impl Gpu {
     /// tunneling block, the stack mutex held for this one RM call only.
     fn aux_xfer(&self, display_id: u32, write: bool, addr: u32, data: &mut [u8]) -> AuxReply {
         let len = data.len();
+        // Rule 1 again, in defence in depth after `aux::write`: writes only inside the CEC
+        // tunneling block.
         let allowed = (1..=abi::NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE).contains(&len)
-            && (!write
-                || ((CEC_TUNNEL_FIRST..=CEC_TUNNEL_LAST).contains(&addr)
-                    && addr + (len as u32 - 1) <= CEC_TUNNEL_LAST));
+            && (!write || dpcd::writable(addr, len));
         if !allowed {
             return AuxReply {
                 status: abi::NV_ERR_INVALID_ARGUMENT,
@@ -732,7 +729,7 @@ impl Gpu {
             p.data[..len].copy_from_slice(data);
         }
         let status = self.control(self.h_disp, abi::NV0073_CTRL_CMD_DP_AUXCH_CTRL, &mut p);
-        if !write && status == NV_OK && p.reply_type == abi::NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK {
+        if !write && status == NV_OK && p.reply_type == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK {
             let n = len.min(p.size as usize);
             data[..n].copy_from_slice(&p.data[..n]);
         }

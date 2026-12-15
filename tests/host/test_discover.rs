@@ -4,7 +4,7 @@
 
 use crate::logic::discover::*;
 use Registration::{Pending, WithConnector, WithoutConnector};
-use crate::logic::edid::EDID_BLOCK;
+use crate::shared::edid::EDID_BLOCK;
 
 #[test]
 fn names_match_the_helper() {

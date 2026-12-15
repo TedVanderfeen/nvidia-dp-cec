@@ -3,7 +3,7 @@
 //! C module at commit 66794f5 (kmod/nvidia-dp-cec.c).
 
 use crate::logic::ctl::*;
-use crate::logic::uapi::*;
+use crate::shared::uapi::*;
 
 fn req(id: u32) -> NvdpcecRequest {
     request(NVDPCEC_REQ_ENABLE, id, 1)

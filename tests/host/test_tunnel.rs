@@ -3,10 +3,10 @@
 //! discovery probe.
 
 use crate::fake::*;
-use crate::logic::aux::AuxError;
-use crate::logic::dpcd::*;
-use crate::logic::tunnel::*;
-use crate::logic::uapi::*;
+use crate::shared::aux::AuxError;
+use crate::shared::dpcd::*;
+use crate::shared::tunnel::*;
+use crate::shared::uapi::*;
 
 const CTL: u32 = DP_CEC_TUNNELING_CONTROL;
 const FLAGS: u32 = DP_CEC_TUNNELING_IRQ_FLAGS;

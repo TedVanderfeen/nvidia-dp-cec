@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! Host unit tests for `kmod/logic`, which the kernel module includes as
-//! `mod logic;`. The tests are ports of `tests/test_aux.c`,
-//! `tests/test_cec_tunnel.c` and `tests/test_edid.c`, plus the pump's timing
-//! rules, against a fake DPCD.
+//! Host unit tests for `shared/` and `kmod/logic/`, included with `#[path]`
+//! as the kernel module includes them (`kmod/nvidia_dp_cec.rs`). The tests are
+//! ports of `tests/test_aux.c`, `tests/test_cec_tunnel.c` and
+//! `tests/test_edid.c`, plus the pump's timing rules, against a fake DPCD.
 
-#![warn(unreachable_pub, rust_2018_idioms)]
 #![cfg_attr(not(test), allow(dead_code))]
+
+#[path = "../../shared/mod.rs"]
+mod shared;
 
 #[path = "../../kmod/logic/mod.rs"]
 mod logic;

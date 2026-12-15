@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! What the RM backend's scan remembers per GPU (review E2b, E2d).
 
-use crate::logic::scan::*;
+use crate::shared::scan::*;
 
 const TV: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00 tv";
 const MONITOR: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00 monitor";

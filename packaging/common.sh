@@ -170,7 +170,7 @@ check_kdir() {
 copy_sources() {
 	local dest=$1
 	mkdir -p "$dest"
-	(cd "$SRCDIR" && find kmod include tools/kernel-rustc.sh src Makefile -type f \
+	(cd "$SRCDIR" && find kmod shared include tools/kernel-rustc.sh src Makefile -type f \
 		\( -name '*.rs' -o -name '*.c' -o -name '*.h' \
 		-o -name Kbuild -o -name Makefile -o -name '*.sh' \) \
 		! -name '.*' ! -name '*.mod.c' -print0 |

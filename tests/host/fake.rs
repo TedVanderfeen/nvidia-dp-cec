@@ -5,11 +5,11 @@
 
 use std::collections::VecDeque;
 
-use crate::logic::aux::{
+use crate::shared::aux::{
     AuxBackend, AuxReply, MAX_CHUNK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER,
     NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV_OK,
 };
-use crate::logic::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
+use crate::shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
 
 pub(crate) const MEM_SIZE: usize = 0x4000;
 

@@ -41,10 +41,11 @@ $(BUILD)/test_version: tests/test_version.c src/rm.c src/log.c | $(BUILD)
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do $$t; done
 
-# Host unit tests of the kernel module's Rust logic (kmod/logic). `make test`
-# runs them too when cargo is installed.
+# Host unit tests of the Rust the kernel module includes (shared/, kmod/logic/;
+# the workspace's tests/host crate). `make test` runs them too when cargo is
+# installed.
 test-rust:
-	$(CARGO) test --manifest-path tests/kmod-logic/Cargo.toml
+	$(CARGO) test --workspace --locked --offline
 ifneq ($(shell command -v $(CARGO) 2>/dev/null),)
 test: test-rust
 endif

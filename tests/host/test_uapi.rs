@@ -4,7 +4,7 @@
 
 use core::mem::offset_of;
 
-use crate::logic::uapi::*;
+use crate::shared::uapi::*;
 
 #[test]
 fn ioctl_numbers_match_the_c_header() {

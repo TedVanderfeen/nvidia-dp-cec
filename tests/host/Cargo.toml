@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Host unit tests of the core-only Rust the kernel module includes: shared/ (also the
+# helper's) and kmod/logic/ (the module's alone).
+# Run: make test-rust, or cargo test --workspace from the repository root.
+[package]
+name = "host-tests"
+version = "0.0.0"
+edition = "2021"
+# The kernel's minimum rustc for 6.17 (scripts/min-tool-version.sh): shared/ must build with it.
+rust-version = "1.78"
+publish = false
+
+[lib]
+path = "lib.rs"
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

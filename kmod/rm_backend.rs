@@ -6,10 +6,10 @@
 //! # Discovery
 //!
 //! At start, on RM hotplug notifications and every [`pump::RESCAN_MS`] the pump work scans.
-//! First it sets up the GPUs RM newly attached ([`Rm::attach`], [`crate::logic::attach`]): at
+//! First it sets up the GPUs RM newly attached ([`Rm::attach`], [`crate::shared::attach`]): at
 //! boot the module can load before nvidia-drm has opened the GPU, and then it waits, logging
 //! once that it waits and once when a GPU appears. Then the connected DP displays of every GPU
-//! are listed and probed ([`tunnel::probe`]), each only when [`crate::logic::scan`] says so:
+//! are listed and probed ([`tunnel::probe`]), each only when [`crate::shared::scan`] says so:
 //! when it is new, after a hotplug notification or a connect mask change, or when RM's cached
 //! EDID changed; known displays, CEC-capable or not, get no AUX traffic from the scan. A
 //! CEC-capable one gets an adapter, keyed
@@ -64,18 +64,18 @@ use kernel::sync::{Arc, Mutex};
 use kernel::time::{Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
-use crate::logic::attach::{Note, MAX_GPUS};
 use crate::logic::discover::{self, name_str, Action, Lookup, Registration, Slot};
-use crate::logic::pump::{
+use crate::rm::{EdidBuf, EventSink, Gpu, OpenError, PciAddr, Rm};
+use crate::shared::attach::{Note, MAX_GPUS};
+use crate::shared::pump::{
     self, Activity, AdapterClock, AdapterIrq, IrqLog, NextRun, Pump, Verdict,
 };
-use crate::logic::scan::{self, GpuDisplays};
-use crate::logic::tunnel::{self, BlockOff, BlockReads, Control, Probe};
-use crate::logic::uapi::{
+use crate::shared::scan::{self, GpuDisplays};
+use crate::shared::tunnel::{self, BlockOff, BlockReads, Control, Probe};
+use crate::shared::uapi::{
     NVDPCEC_CAP_MULTIPLE_LA, NVDPCEC_CAP_SNOOPING, NVDPCEC_PHYS_ADDR_INVALID, NVDPCEC_TX_ERROR,
 };
-use crate::logic::{aux::AuxError, edid};
-use crate::rm::{EdidBuf, EventSink, Gpu, OpenError, PciAddr, Rm};
+use crate::shared::{aux::AuxError, edid};
 use crate::shim::{self, Cec, CecDesc};
 use crate::wq::{Borrowed, Queue};
 
@@ -160,7 +160,7 @@ impl EventSink for RmBackend {
 struct State {
     pump: Pump,
     entries: KVec<Entry>,
-    /// What the scan knows per GPU index ([`crate::logic::scan`]); one per [`Rm::gpus`].
+    /// What the scan knows per GPU index ([`crate::shared::scan`]); one per [`Rm::gpus`].
     gpus: KVec<GpuDisplays>,
     /// The scan's EDID buffer.
     edid: EdidBuf,

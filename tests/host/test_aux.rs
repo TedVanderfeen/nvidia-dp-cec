@@ -2,7 +2,7 @@
 //! Port of tests/test_aux.c.
 
 use crate::fake::*;
-use crate::logic::aux::*;
+use crate::shared::aux::*;
 
 #[test]
 fn long_reads_are_split_in_order() {

@@ -11,16 +11,16 @@
 //! On top of `src/aux.c`, [`write`] refuses anything outside the CEC tunneling
 //! block `0x3000`–`0x30FF` (AGENTS.md rule 1) with [`AuxError::Inval`].
 
-use super::dpcd::{DP_CEC_BLOCK_FIRST, DP_CEC_BLOCK_LAST};
+use super::dpcd;
 
 // RM status codes: src/common/sdk/nvidia/inc/nvstatuscodes.h (as include/nvrm/nvrm.h;
-// identical in 535.247.01 … 620.85.02).
+// identical in 535.247.01 … 620.85.02). The one copy: the RM code uses these too.
 pub(crate) const NV_OK: u32 = 0x0000_0000;
 pub(crate) const NV_ERR_TIMEOUT: u32 = 0x0000_0065;
 pub(crate) const NV_ERR_TIMEOUT_RETRY: u32 = 0x0000_0066;
 
 // Reply types: src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073dp.h,
-// NV0073_CTRL_DP_AUXCH_REPLYTYPE_* (as include/nvrm/nvrm.h).
+// NV0073_CTRL_DP_AUXCH_REPLYTYPE_* (as include/nvrm/nvrm.h). The one copy.
 pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK: u32 = 0x0000_0000;
 pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK: u32 = 0x0000_0001;
 pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER: u32 = 0x0000_0002;
@@ -158,10 +158,7 @@ pub(crate) fn read<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, buf: &mut [u8])
 /// Write `buf` to DPCD `addr`; the whole range must lie in the CEC tunneling
 /// block (AGENTS.md rule 1), otherwise [`AuxError::Inval`] without bus traffic.
 pub(crate) fn write<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, buf: &[u8]) -> Result<(), AuxError> {
-    if buf.is_empty()
-        || !(DP_CEC_BLOCK_FIRST..=DP_CEC_BLOCK_LAST).contains(&addr)
-        || buf.len() > (DP_CEC_BLOCK_LAST - addr) as usize + 1
-    {
+    if !dpcd::writable(addr, buf.len()) {
         return Err(AuxError::Inval);
     }
     xfer(b, addr, Dir::Write(buf))

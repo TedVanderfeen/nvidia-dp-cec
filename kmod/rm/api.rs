@@ -11,6 +11,7 @@ use kernel::ffi::c_int;
 use kernel::prelude::*;
 
 use super::abi::{self, NvStack, NvidiaKernelRmapiOps, RmParams};
+use crate::shared::aux::NV_OK;
 use crate::shim::{nvdpcec_shim_rm_get, nvdpcec_shim_rm_put, GetRmOpsFn};
 
 /// Keeps nvidia.ko referenced; dropping it calls `nvdpcec_shim_rm_put()`.
@@ -176,7 +177,7 @@ impl Api {
                 (ops.params.alloc21.status, ops.params.alloc21.h_object_new)
             }
         };
-        if status == abi::NV_OK {
+        if status == NV_OK {
             Ok(handle)
         } else {
             Err(status)

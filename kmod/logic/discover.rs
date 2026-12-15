@@ -24,8 +24,8 @@
 
 use core::fmt::{self, Write};
 
-use super::edid;
-use super::uapi::NVDPCEC_PHYS_ADDR_INVALID;
+use crate::shared::edid;
+use crate::shared::uapi::NVDPCEC_PHYS_ADDR_INVALID;
 
 /// Size of a CEC adapter name buffer, NUL included (`struct cec_adapter`
 /// `name`, `nvdpcec_adapter_add.name`).

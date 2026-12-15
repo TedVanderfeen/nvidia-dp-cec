@@ -13,10 +13,11 @@
 //!
 //! There is no fallback: with `rm`, a driver or kernel the RM backend can't use fails the load
 //! with an error that names the cause. RM without an attached GPU is not such a case: the
-//! backend stays loaded and waits for one ([`logic::attach`]).
+//! backend stays loaded and waits for one ([`shared::attach`]).
 //!
-//! Modules: [`shim`] (the C shim's ABI), [`wq`] (workqueue and work items), [`logic`] (pure
-//! logic, host-tested in `tests/kmod-logic`).
+//! Modules: [`shim`] (the C shim's ABI), [`wq`] (workqueue and work items), [`shared`] (pure
+//! logic shared with the helper, `shared/`) and [`logic`] (pure logic of the module alone), both
+//! host-tested in `tests/host`.
 
 use core::ffi::c_void;
 use core::fmt;
@@ -31,6 +32,8 @@ mod helper;
 mod logic;
 mod rm;
 mod rm_backend;
+#[path = "../shared/mod.rs"]
+mod shared;
 mod shim;
 mod wq;
 
@@ -221,7 +224,7 @@ extern "C" fn nvdpcec_rs_adap_transmit(
     msg: *const u8,
     len: u8,
 ) -> c_int {
-    if msg.is_null() || len == 0 || usize::from(len) > logic::uapi::NVDPCEC_MAX_MSG {
+    if msg.is_null() || len == 0 || usize::from(len) > shared::uapi::NVDPCEC_MAX_MSG {
         return EINVAL.to_errno();
     }
     // SAFETY: the shim passes the framework's message buffer, `len` bytes long.

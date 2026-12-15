@@ -2,7 +2,7 @@
 //! GPU attach bookkeeping and the waiting state of the in-kernel RM backend
 //! (tracker D21, boot ordering).
 
-use crate::logic::attach::*;
+use crate::shared::attach::*;
 
 /// One re-check: RM lists `attached`; `setup` says whether a new GPU has a
 /// display. Returns the GPUs set up and the note.

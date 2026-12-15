@@ -31,7 +31,7 @@ use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, Wo
 use kernel::{new_mutex, new_spinlock};
 
 use crate::logic::ctl::{self, Event, RequestQueue};
-use crate::logic::uapi::*;
+use crate::shared::uapi::*;
 use crate::shim::{self, Cec, CecDesc, CtlDevice, EPROTO, EPROTONOSUPPORT};
 use crate::wq::{Borrowed, Queue};
 

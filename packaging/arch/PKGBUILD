@@ -81,7 +81,7 @@ package_nvidia-dp-cec-dkms() {
 	cd "$pkgbase"
 	local src="$pkgdir/usr/src/$pkgbase-$pkgver"
 	install -d "$src/tools"
-	cp -r --no-preserve=ownership kmod include "$src/"
+	cp -r --no-preserve=ownership kmod shared include "$src/"
 	install -m 0644 tools/kernel-rustc.sh "$src/tools/"
 	sed "s/@PKGVER@/$pkgver/" packaging/arch/dkms.conf >"$src/dkms.conf"
 

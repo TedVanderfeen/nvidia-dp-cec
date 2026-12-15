@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The pump's timing rules (src/service.c, tracker D17; review E3a, E4a, E4b).
 
-use crate::logic::pump::*;
+use crate::shared::pump::*;
 
 const IDLE: Activity = Activity { any_enabled: false, tx_since: None };
 const ON: Activity = Activity { any_enabled: true, tx_since: None };

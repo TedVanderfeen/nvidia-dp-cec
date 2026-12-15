@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Port of tests/test_edid.c.
 
-use crate::logic::edid::*;
+use crate::shared::edid::*;
 
 fn base_block(e: &mut [u8], ext_count: u8) {
     e[..EDID_BLOCK].fill(0);

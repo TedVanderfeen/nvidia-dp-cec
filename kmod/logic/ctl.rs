@@ -6,8 +6,8 @@
 //! a restarted helper, and how ADD_ADAPTER and event records are interpreted.
 //! Locking, CEC adapters and the device itself are the kernel side's.
 
-use super::tunnel::CEC_LOG_ADDR_BROADCAST;
-use super::uapi::*;
+use crate::shared::tunnel::CEC_LOG_ADDR_BROADCAST;
+use crate::shared::uapi::*;
 
 /// Requests the module queues for the helper before the queue is full.
 pub(crate) const QUEUE_LEN: usize = 64;
