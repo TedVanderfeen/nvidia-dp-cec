@@ -37,7 +37,7 @@ use super::discover::{
 };
 use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::shared::edid;
-use crate::shared::engine::{AdapterId, DisplayFacts};
+use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
 use crate::shared::host::{Level, PciAddr, PhysAddr};
 
 /// The kernel effects of registration. Kernel: ShimRegistrar (kmod/registry.rs). Tests:
@@ -70,9 +70,6 @@ pub(crate) trait Registrar {
     /// One log message, without a trailing newline.
     fn log(&self, level: Level, msg: core::fmt::Arguments<'_>);
 }
-
-/// Displays the registry tracks at once, as the engine's adapter slots (`DISCOVER_MAX`).
-pub(crate) const MAX_ADAPTERS: usize = 32;
 
 /// uapi v2 `nvdpcec_scan_done.rescan_ms` for [`DisplayRegistry::scan_done`]'s answer `by` at
 /// `now`: 0 for no request, else the time left, at least 1 ms. Only relative times cross the

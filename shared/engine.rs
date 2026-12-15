@@ -53,7 +53,8 @@ use super::scan::{self, GpuDisplays};
 use super::tunnel::{self, BlockOff, BlockReads, Control, Probe};
 use super::uapi::NVDPCEC_TX_ERROR;
 
-/// Most CEC-capable displays the engine follows at once (the helper's `DISCOVER_MAX`).
+/// Most CEC-capable displays the engine follows at once, and the module's display registry
+/// tracks (`kmod/logic/registry.rs`).
 pub(crate) const MAX_ADAPTERS: usize = 32;
 
 /// The module's handle of a registered adapter (uapi `id`, never 0).
