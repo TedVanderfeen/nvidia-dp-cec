@@ -333,15 +333,9 @@ back. The current value is in
 - **Arch:** `echo 'options nvidia_dp_cec unregister_delay=1000' | sudo tee
   /etc/modprobe.d/nvidia-dp-cec-unregister.conf`, then reload the module
   (stop cecd and cec-audio-control first, see the `rmmod` row above).
-- **SteamOS:** the module is loaded by `insmod`, which ignores
-  `/etc/modprobe.d`. Add the parameter to the load unit with
-  `sudo systemctl edit nvidia-dp-cec-load`:
-
-  ```ini
-  [Service]
-  ExecStart=
-  ExecStart=/usr/bin/insmod /home/.nvidia-dp-cec/modules/%v/nvidia-dp-cec.ko gpu_access=${GPU_ACCESS} unregister_delay=1000
-  ```
+- **SteamOS:** not configurable; the module always uses the 5 s default.
+  `nvidia-dp-cec-load.service` loads it with `insmod`, which ignores
+  `/etc/modprobe.d`.
 
 `nvidia-dp-cec-check` exit status:
 
