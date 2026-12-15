@@ -103,6 +103,13 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
         // `off < len <= ADDR_LIMIT - addr`, so this neither truncates nor overflows.
         let r = b.xfer(write, addr + off as u32, &mut data[..chunk]);
 
+        // RM's retry hint wins for any failing status, as in NVIDIA's DP
+        // library (dp_evoadapter.cpp).
+        if r.status != NV_OK && r.retry_ms != 0 && rm_retries < MAX_RM_RETRIES {
+            rm_retries += 1;
+            b.sleep_us(1000 * r.retry_ms.min(MAX_RM_RETRY_MS));
+            continue;
+        }
         if r.status == NV_OK {
             match r.reply_type {
                 NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK => {
@@ -124,10 +131,6 @@ fn xfer<B: AuxBackend + ?Sized>(b: &mut B, addr: u32, mut dir: Dir<'_>) -> Resul
             }
         } else if r.status == NV_ERR_TIMEOUT || r.status == NV_ERR_TIMEOUT_RETRY {
             // Retried like DEFER.
-        } else if r.retry_ms != 0 && rm_retries < MAX_RM_RETRIES {
-            rm_retries += 1;
-            b.sleep_us(1000 * r.retry_ms.min(MAX_RM_RETRY_MS));
-            continue;
         } else {
             return Err(AuxError::Io);
         }

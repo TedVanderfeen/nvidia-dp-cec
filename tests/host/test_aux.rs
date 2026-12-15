@@ -95,6 +95,16 @@ fn rm_retry_hint_waits_capped() {
 }
 
 #[test]
+fn rm_timeout_with_a_retry_hint_waits_the_hint() {
+    let mut f = Fake::patterned();
+    f.script(&[rm(NV_ERR_TIMEOUT_RETRY, 3), ACK_ALL]);
+    let mut buf = [0u8; 1];
+    assert_eq!(read(&mut f, 0x3004, &mut buf), Ok(()));
+    assert_eq!(f.calls, 2);
+    assert_eq!(f.slept_us, 3000);
+}
+
+#[test]
 fn rm_retry_hint_is_honoured_a_few_times() {
     let mut f = Fake::patterned();
     f.script(&[rm(0x1f, 1); 4]);
