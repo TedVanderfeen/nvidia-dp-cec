@@ -92,16 +92,16 @@ for kver in "${kvers[@]}"; do
 done
 dkms_signing_key
 sb_abort=0
-if [ ${#targets[@]} -gt 0 ] && secure_boot_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
+if [ ${#targets[@]} -gt 0 ] && signing_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
 	sb_abort=1
 fi
-abort_secure_boot() {
-	echo "$SECURE_BOOT_ABORT"
+abort_signing() {
+	echo "$ABORT_MESSAGE"
 	[ -z "$KEY_NOTE" ] || echo "$KEY_NOTE"
 	exit 3
 }
 [ ${#kernel[@]} -gt 0 ] || [ ${#userspace[@]} -gt 0 ] || {
-	[ "$sb_abort" = 0 ] || abort_secure_boot
+	[ "$sb_abort" = 0 ] || abort_signing
 	die "no kernel to decide for"
 }
 

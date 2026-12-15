@@ -94,8 +94,8 @@ _build_arch() {
 	# shellcheck source=packaging/lib/gpu_access.sh
 	. packaging/lib/gpu_access.sh
 	dkms_signing_key
-	if [ ${#targets[@]} -gt 0 ] && secure_boot_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
-		error "$SECURE_BOOT_ABORT"
+	if [ ${#targets[@]} -gt 0 ] && signing_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
+		error "$ABORT_MESSAGE"
 		[ -z "$KEY_NOTE" ] || plain "$KEY_NOTE"
 		return 1
 	fi

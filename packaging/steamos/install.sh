@@ -209,19 +209,17 @@ EOF
 check_kdir "$KDIR"
 
 # Module signatures (docs/install.md, Secure Boot), before anything else
-if secure_boot_abort "$SIGN_KEY" "$SIGN_CERT" "$KVER" "$KDIR"; then
-	die "$SECURE_BOOT_ABORT${KEY_NOTE:+
+if signing_abort "$SIGN_KEY" "$SIGN_CERT" "$KVER" "$KDIR"; then
+	die "$ABORT_MESSAGE${KEY_NOTE:+
   $KEY_NOTE}"
 fi
 if unsigned_modules_allowed "$KVER" "$KDIR"; then
 	if [ -z "$SIGN_KEY" ] && secure_boot_enabled; then
 		say "the module is unsigned and loads with a kernel taint (E): Secure Boot is on, but $UNSIGNED_REASON"
 	fi
-elif [ -n "$SIGN_KEY" ]; then
-	say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
 else
-	# Secure Boot is off (secure_boot_abort covers it on): proceed, warned
-	say "warning: kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): sign it with --sign-key/--sign-cert (docs/install.md, Secure Boot)"
+	# signing_abort stopped unless SIGN_KEY is enrolled
+	say "kernel $KVER refuses unsigned modules ($UNSIGNED_REASON): signing with $SIGN_CERT"
 fi
 
 # --- build: packaging/PKGBUILD in the container -------------------------------

@@ -189,17 +189,18 @@ SteamOS's kernels (checked) load unsigned modules, tainting, with Secure Boot
 on. Where unsigned modules load, the install only says that the module taints
 the kernel.
 
-The install checks, in this order: is Secure Boot on; does a kernel the
-module is built for refuse unsigned modules; is there an enrolled key to sign
-it with. A "no" to either of the first two means it goes ahead (with a
-warning when the kernel refuses unsigned modules: the module won't load until
-it is signed). A "no" to the third means the SteamOS script and the Arch
-package build stop before changing anything, and `nvidia-dp-cec-check` exits
-with status 3:
+When a kernel the module is built for refuses unsigned modules and there is
+no enrolled key to sign it with, the module would not load, so the SteamOS
+script and the Arch package build stop before changing anything, and
+`nvidia-dp-cec-check` exits with status 3. The key (and `mokutil`) is only
+checked in that case. With Secure Boot on, the message is:
 
 ```text
 Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing.
 ```
+
+With Secure Boot off (a kernel that enforces signatures by itself), it starts
+"Kernel module signing is enforced on this machine" instead.
 
 ### Generating and enrolling a signing key
 

@@ -444,7 +444,7 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
 |Script|Contents|
 |---|---|
 |`common.sh`|Output and dry run, privileged file operations, session users, `user_systemctl`, stopping and starting cecd and cec-audio-control, restarting WirePlumber|
-|`gpu_access.sh`|`decide_gpu_access` (sets `GPU_ACCESS` and the reason), `modprobe_gpu_access` (the configured path), the Secure Boot abort (`secure_boot_abort`) and the module signature checks|
+|`gpu_access.sh`|`decide_gpu_access` (sets `GPU_ACCESS` and the reason), `modprobe_gpu_access` (the configured path), the signing abort (`signing_abort`) and the module signature checks|
 |`swap.sh`|`unload`, `reload`, `reload-if-changed`, `start-cecd`, with `--dry-run`: stops the helper, cecd and cec-audio-control, swaps the module, starts them again. `reload-if-changed` swaps only a loaded module whose srcversion or `gpu_access` differs from the installed and configured one; otherwise it restarts a helper whose binary was replaced|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 

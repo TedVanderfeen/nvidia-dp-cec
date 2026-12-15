@@ -74,6 +74,7 @@ EFIVARS=/sys/firmware/efi/efivars
 DKMS_FRAMEWORK=/etc/dkms/framework.conf
 
 SECURE_BOOT_ABORT="Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing."
+SIGNING_ABORT="Kernel module signing is enforced on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing."
 
 # secure_boot_enabled: the firmware booted with Secure Boot (EFI variable)
 secure_boot_enabled() {
@@ -185,22 +186,28 @@ signing_key_enrolled() {
 	return 1
 }
 
-# secure_boot_abort KEY CERT KVER KDIR [KVER KDIR]...: whether installing
-# for these kernels must stop. In this order: Secure Boot is on, one of the
-# kernels enforces module signatures (unsigned_modules_allowed fails), and
-# KEY/CERT is not an enrolled signing key. Any "no" before the last one
-# means proceed. The caller prints $SECURE_BOOT_ABORT and $KEY_NOTE;
-# UNSIGNED_REASON is that of a kernel that refuses them, if any.
-secure_boot_abort() {
+# signing_abort KEY CERT KVER KDIR [KVER KDIR]...: whether installing for
+# these kernels must stop because the module would not load: one of the
+# kernels refuses unsigned modules (unsigned_modules_allowed fails; Secure
+# Boot is one input to that) and KEY/CERT is not an enrolled signing key.
+# The key, and so mokutil, is checked only then. The caller prints
+# $ABORT_MESSAGE ($SECURE_BOOT_ABORT with Secure Boot on, else
+# $SIGNING_ABORT) and $KEY_NOTE; UNSIGNED_REASON is that of a kernel that
+# refuses them, if any.
+signing_abort() {
 	local key=$1 cert=$2 refused=''
 	shift 2
 	KEY_NOTE=''
-	secure_boot_enabled || return 1
 	while [ $# -ge 2 ]; do
 		unsigned_modules_allowed "$1" "$2" || refused=$UNSIGNED_REASON
 		shift 2
 	done
 	[ -n "$refused" ] || return 1
 	UNSIGNED_REASON=$refused
+	if secure_boot_enabled; then
+		ABORT_MESSAGE=$SECURE_BOOT_ABORT
+	else
+		ABORT_MESSAGE=$SIGNING_ABORT
+	fi
 	! signing_key_enrolled "$key" "$cert"
 }
