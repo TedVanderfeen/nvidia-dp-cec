@@ -7,8 +7,8 @@ LDFLAGS ?=
 BUILD   := build
 HELPER  := $(BUILD)/nvidia-dp-cec-helper
 
-HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/discover.c src/drm.c src/edid.c src/log.c
-TESTS       := $(BUILD)/test_aux $(BUILD)/test_drm $(BUILD)/test_edid $(BUILD)/test_version
+HELPER_SRCS := src/main.c src/rm.c src/aux.c src/aux_rm.c src/cec_tunnel.c src/discover.c src/drm.c src/edid.c src/log.c
+TESTS       := $(BUILD)/test_aux $(BUILD)/test_cec_tunnel $(BUILD)/test_drm $(BUILD)/test_edid $(BUILD)/test_version
 
 .PHONY: all test static clean
 
@@ -22,6 +22,8 @@ static: LDFLAGS += -static
 static: $(HELPER)
 
 $(BUILD)/test_aux: tests/test_aux.c src/aux.c src/log.c | $(BUILD)
+	$(CC) $(CFLAGS) -Itests -o $@ $^
+$(BUILD)/test_cec_tunnel: tests/test_cec_tunnel.c src/cec_tunnel.c src/aux.c src/log.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
 $(BUILD)/test_drm: tests/test_drm.c src/drm.c | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -o $@ $^
