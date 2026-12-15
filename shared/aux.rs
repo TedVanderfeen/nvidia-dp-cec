@@ -12,22 +12,14 @@
 //! block `0x3000`–`0x30FF` (AGENTS.md rule 1) with [`AuxError::Inval`].
 
 use super::dpcd;
+use super::rm::abi::{
+    NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK,
+    NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE, NV_ERR_TIMEOUT, NV_ERR_TIMEOUT_RETRY,
+    NV_OK,
+};
 
-// RM status codes: src/common/sdk/nvidia/inc/nvstatuscodes.h (as include/nvrm/nvrm.h;
-// identical in 535.247.01 … 620.85.02). The one copy: the RM code uses these too.
-pub(crate) const NV_OK: u32 = 0x0000_0000;
-pub(crate) const NV_ERR_TIMEOUT: u32 = 0x0000_0065;
-pub(crate) const NV_ERR_TIMEOUT_RETRY: u32 = 0x0000_0066;
-
-// Reply types: src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073dp.h,
-// NV0073_CTRL_DP_AUXCH_REPLYTYPE_* (as include/nvrm/nvrm.h). The one copy.
-pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK: u32 = 0x0000_0000;
-pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK: u32 = 0x0000_0001;
-pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER: u32 = 0x0000_0002;
-pub(crate) const NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT: u32 = 0x0000_0003;
-
-/// Largest transaction (`NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE`).
-pub(crate) const MAX_CHUNK: usize = 16;
+/// Largest transaction.
+pub(crate) const MAX_CHUNK: usize = NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE;
 /// Consecutive DEFER/timeout replies tolerated per chunk.
 pub(crate) const MAX_RETRIES: u32 = 16;
 /// Sleep between DEFER/timeout retries.

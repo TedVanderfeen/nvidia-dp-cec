@@ -3,6 +3,7 @@
 
 use crate::fake::*;
 use crate::shared::aux::*;
+use crate::shared::rm::abi::{NV_ERR_TIMEOUT, NV_ERR_TIMEOUT_RETRY};
 
 #[test]
 fn long_reads_are_split_in_order() {

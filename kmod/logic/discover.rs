@@ -102,6 +102,15 @@ pub(crate) const CONNECTOR_WAIT_MS: u64 = 10_000;
 /// Rescan interval while an adapter waits for its DRM connector.
 pub(crate) const CONNECTOR_RESCAN_MS: u64 = 500;
 
+/// The DRM connector showing a display (`nvdpcec_shim_drm_find_connector()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Connector {
+    pub(crate) card_no: u32,
+    pub(crate) id: u32,
+    /// Connector name such as `"DP-1"`, NUL-terminated.
+    pub(crate) name: [u8; 32],
+}
+
 /// Result of looking up the DRM connector that shows a display's EDID
 /// (`nvdpcec_shim_drm_find_connector()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

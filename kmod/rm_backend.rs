@@ -64,9 +64,10 @@ use kernel::sync::{Arc, Mutex};
 use kernel::time::{Instant, Monotonic};
 use kernel::workqueue::{impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem};
 
-use crate::logic::discover::{self, name_str, Action, Lookup, Registration, Slot};
-use crate::rm::{EdidBuf, EventSink, Gpu, OpenError, PciAddr, Rm};
+use crate::logic::discover::{self, name_str, Action, Connector, Lookup, Registration, Slot};
+use crate::rm::{EdidBuf, EventSink, Gpu, OpenError, Rm};
 use crate::shared::attach::{Note, MAX_GPUS};
+use crate::shared::host::PhysAddr;
 use crate::shared::pump::{
     self, Activity, AdapterClock, AdapterIrq, IrqLog, NextRun, Pump, Verdict,
 };
@@ -78,26 +79,6 @@ use crate::shared::uapi::{
 use crate::shared::{aux::AuxError, edid};
 use crate::shim::{self, Cec, CecDesc};
 use crate::wq::{Borrowed, Queue};
-
-/// `0000:01:00.0`.
-struct Pci(PciAddr);
-
-impl core::fmt::Display for Pci {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let p = self.0;
-        write!(f, "{:04x}:{:02x}:{:02x}.{:x}", p.domain, p.bus, p.devfn >> 3, p.devfn & 7)
-    }
-}
-
-/// `2.0.0.0`.
-struct PhysAddr(u16);
-
-impl core::fmt::Display for PhysAddr {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let p = self.0;
-        write!(f, "{:x}.{:x}.{:x}.{:x}", p >> 12, (p >> 8) & 0xf, (p >> 4) & 0xf, p & 0xf)
-    }
-}
 
 fn aux_err(e: AuxError) -> Error {
     Error::from_errno(e.to_errno())
@@ -428,7 +409,7 @@ impl RmBackend {
             }
             pr_info!(
                 "GPU {} (RM id {:#x}): DP IRQ events {}, hotplug events {}\n",
-                format_args!("{}", Pci(gpu.pci())),
+                format_args!("{}", gpu.pci()),
                 gpu.gpu_id(),
                 if irq { "armed" } else { "unavailable" },
                 if hotplug { "armed" } else { "unavailable" }
@@ -563,13 +544,13 @@ impl RmBackend {
                                 if err == ENODEV {
                                     pr_info!(
                                         "GPU {} display {:#x}: no DRM device yet; registering at a later scan\n",
-                                        format_args!("{}", Pci(pci)),
+                                        format_args!("{}", pci),
                                         e.display_id
                                     );
                                 } else {
                                     pr_info!(
                                         "GPU {} display {:#x}: no DRM connector has its EDID yet; waiting up to {} s for it\n",
-                                        format_args!("{}", Pci(pci)),
+                                        format_args!("{}", pci),
                                         e.display_id,
                                         discover::CONNECTOR_WAIT_MS / 1000
                                     );
@@ -640,7 +621,7 @@ impl RmBackend {
         &self,
         gpu: &Gpu,
         e: &mut Entry,
-        found: Result<shim::Connector>,
+        found: Result<Connector>,
     ) -> Option<Registered> {
         let probe = e.probe;
         let pci = gpu.pci();
@@ -689,7 +670,7 @@ impl RmBackend {
                 if e.last_err != Some(err) {
                     pr_warn!(
                         "GPU {} display {:#x}: registering the CEC adapter failed ({:?})\n",
-                        format_args!("{}", Pci(pci)),
+                        format_args!("{}", pci),
                         e.display_id,
                         err
                     );
@@ -705,7 +686,7 @@ impl RmBackend {
             Some(c) => pr_info!(
                 "{}: GPU {} display {:#x}, DRM card{} connector {}\n",
                 name_str(&name),
-                format_args!("{}", Pci(pci)),
+                format_args!("{}", pci),
                 e.display_id,
                 c.card_no,
                 c.id
@@ -713,7 +694,7 @@ impl RmBackend {
             None => pr_info!(
                 "{}: GPU {} display {:#x}, {}; registered without connector info\n",
                 name_str(&name),
-                format_args!("{}", Pci(pci)),
+                format_args!("{}", pci),
                 e.display_id,
                 no_conn_why
             ),

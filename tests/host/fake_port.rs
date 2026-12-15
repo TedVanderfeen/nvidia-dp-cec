@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+//! Fake `CecPort`: records what the engine reports and hands out adapter ids by a policy the
+//! test sets, with a `RefCell<AdapterIo>` per id (as the helper's `CtlDevice` keeps them).
+
+use std::cell::{RefCell, RefMut};
+use std::collections::BTreeMap;
+
+use crate::shared::engine::{AdapterId, AdapterIo, CecPort, DisplayFacts};
+use crate::shared::host::PciAddr;
+
+/// One report, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    DisplaySeen { now: u64, facts: DisplayFacts, edid: Vec<u8>, id: Option<AdapterId> },
+    ScanDone { now: u64, rescan_by: Option<u64> },
+    Received { id: AdapterId, msg: Vec<u8> },
+    TxDone { id: AdapterId, status: u32 },
+}
+
+/// The fake port.
+#[derive(Default)]
+pub(crate) struct FakePort {
+    /// Every report so far.
+    pub(crate) reports: Vec<Report>,
+    /// Displays the port does not register yet (`display_seen` returns None, as while the
+    /// module waits for the DRM connector).
+    pub(crate) waiting: Vec<(PciAddr, u32)>,
+    /// What `scan_done` returns.
+    pub(crate) rescan_by: Option<u64>,
+    /// Adapters by (PCI, display id); an id is created at the first report and kept.
+    pub(crate) ids: BTreeMap<(u32, u32, u32, u32), AdapterId>,
+    /// Tunnelling state per adapter id; removing an entry makes `io` return None (adapter gone).
+    pub(crate) io: BTreeMap<u32, RefCell<AdapterIo>>,
+    next_id: u32,
+}
+
+impl FakePort {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The adapter the port gave this display, if any.
+    pub(crate) fn id_of(&self, pci: PciAddr, display_id: u32) -> Option<AdapterId> {
+        self.ids.get(&(pci.domain, pci.bus, pci.devfn, display_id)).copied()
+    }
+
+    /// The adapter is gone (unregistered): `io` returns None for it from now on.
+    pub(crate) fn remove(&mut self, id: AdapterId) {
+        self.io.remove(&id.get());
+        self.ids.retain(|_, v| *v != id);
+    }
+
+    /// The `DisplaySeen` reports so far.
+    pub(crate) fn seen(&self) -> Vec<(DisplayFacts, Vec<u8>)> {
+        self.reports
+            .iter()
+            .filter_map(|r| match r {
+                Report::DisplaySeen { facts, edid, .. } => Some((*facts, edid.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl CecPort for FakePort {
+    type Io<'a> = RefMut<'a, AdapterIo>;
+
+    fn display_seen(&mut self, now: u64, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+        let id = if self.waiting.contains(&(d.pci, d.display_id)) {
+            None
+        } else {
+            let key = (d.pci.domain, d.pci.bus, d.pci.devfn, d.display_id);
+            Some(match self.ids.get(&key) {
+                Some(&id) => id,
+                None => {
+                    self.next_id += 1;
+                    let id = AdapterId::new(self.next_id).expect("ids start at 1");
+                    self.ids.insert(key, id);
+                    self.io.insert(id.get(), RefCell::new(AdapterIo::default()));
+                    id
+                }
+            })
+        };
+        self.reports.push(Report::DisplaySeen { now, facts: *d, edid: edid.to_vec(), id });
+        id
+    }
+
+    fn scan_done(&mut self, now: u64) -> Option<u64> {
+        self.reports.push(Report::ScanDone { now, rescan_by: self.rescan_by });
+        self.rescan_by
+    }
+
+    fn io(&self, id: AdapterId) -> Option<RefMut<'_, AdapterIo>> {
+        self.io.get(&id.get()).map(|c| c.borrow_mut())
+    }
+
+    fn received(&mut self, id: AdapterId, msg: &[u8]) {
+        self.reports.push(Report::Received { id, msg: msg.to_vec() });
+    }
+
+    fn tx_done(&mut self, id: AdapterId, status: u32) {
+        self.reports.push(Report::TxDone { id, status });
+    }
+}

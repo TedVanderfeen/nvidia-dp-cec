@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+//! Fake `Registrar`: records every kernel effect of registration in order, answers the DRM
+//! connector lookup from a table, and fails registrations on request.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use crate::logic::discover::{Connector, Lookup, NAME_LEN};
+use crate::logic::registry::Registrar;
+use crate::shared::engine::{AdapterId, DisplayFacts};
+use crate::shared::host::{Level, PciAddr};
+
+/// A registered fake adapter: its id and a serial number unique per registration, so that a
+/// re-registration is told apart from the first one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FakeAdapter {
+    pub(crate) id: AdapterId,
+    pub(crate) serial: u32,
+}
+
+/// One kernel effect, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Register { id: AdapterId, serial: u32, facts: DisplayFacts, name: String, conn: Option<Connector> },
+    /// Registration failed with this errno.
+    RegisterFailed { id: AdapterId, err: i32 },
+    Unregister { id: AdapterId, serial: u32, idle: bool },
+    PhysAddr { id: AdapterId, pa: u16 },
+    Received { id: AdapterId, msg: Vec<u8> },
+    TxDone { id: AdapterId, status: u32 },
+}
+
+/// The fake registrar.
+#[derive(Default)]
+pub(crate) struct FakeRegistrar {
+    /// Every effect so far.
+    pub(crate) effects: Vec<Effect>,
+    /// Lookup answers by (PCI, EDID); anything else is `Err(Lookup::NotFound)`, as the shim
+    /// answers for an unknown or empty EDID.
+    pub(crate) connectors: BTreeMap<((u32, u32, u32), Vec<u8>), Result<Connector, Lookup>>,
+    /// Lookup answer for every GPU without a DRM card yet (`Err(Lookup::NoDevice)`).
+    pub(crate) no_device: Vec<PciAddr>,
+    /// `register` fails with this negative errno while set.
+    pub(crate) register_err: Option<i32>,
+    /// Number of `find_connector` calls.
+    pub(crate) lookups: std::cell::Cell<u32>,
+    /// Log messages so far.
+    pub(crate) logs: std::cell::RefCell<Vec<(Level, String)>>,
+    /// Adapters registered and not unregistered, by id.
+    pub(crate) live: BTreeMap<u32, u32>,
+    serial: u32,
+}
+
+/// A connector named `name` (e.g. `"DP-1"`) on card `card_no`.
+pub(crate) fn connector(card_no: u32, id: u32, name: &str) -> Connector {
+    let mut c = Connector { card_no, id, name: [0; 32] };
+    c.name[..name.len()].copy_from_slice(name.as_bytes());
+    c
+}
+
+impl FakeRegistrar {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The lookup of `edid` on `pci` answers `r` from now on.
+    pub(crate) fn set_connector(&mut self, pci: PciAddr, edid: &[u8], r: Result<Connector, Lookup>) {
+        self.connectors.insert(((pci.domain, pci.bus, pci.devfn), edid.to_vec()), r);
+    }
+
+    /// Whether a log message at `level` contains `text`.
+    pub(crate) fn logged(&self, level: Level, text: &str) -> bool {
+        self.logs.borrow().iter().any(|(l, m)| *l == level && m.contains(text))
+    }
+}
+
+impl Registrar for FakeRegistrar {
+    type Adapter = FakeAdapter;
+
+    fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup> {
+        self.lookups.set(self.lookups.get() + 1);
+        if self.no_device.contains(&pci) {
+            return Err(Lookup::NoDevice);
+        }
+        self.connectors.get(&((pci.domain, pci.bus, pci.devfn), edid.to_vec())).copied().unwrap_or(Err(Lookup::NotFound))
+    }
+
+    fn register(&mut self, id: AdapterId, d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<&Connector>) -> Result<FakeAdapter, i32> {
+        if let Some(err) = self.register_err {
+            self.effects.push(Effect::RegisterFailed { id, err });
+            return Err(err);
+        }
+        assert!(!self.live.contains_key(&id.get()), "adapter {} registered twice", id.get());
+        self.serial += 1;
+        let end = name.iter().position(|&b| b == 0).expect("name is NUL-terminated");
+        let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
+        self.live.insert(id.get(), self.serial);
+        self.effects.push(Effect::Register { id, serial: self.serial, facts: *d, name, conn: conn.copied() });
+        Ok(FakeAdapter { id, serial: self.serial })
+    }
+
+    fn unregister(&mut self, a: FakeAdapter, idle: bool) {
+        assert_eq!(self.live.remove(&a.id.get()), Some(a.serial), "unregistering an adapter that is not registered");
+        self.effects.push(Effect::Unregister { id: a.id, serial: a.serial, idle });
+    }
+
+    fn set_phys_addr(&mut self, a: &FakeAdapter, pa: u16) {
+        self.effects.push(Effect::PhysAddr { id: a.id, pa });
+    }
+
+    fn received(&mut self, a: &FakeAdapter, msg: &[u8]) {
+        self.effects.push(Effect::Received { id: a.id, msg: msg.to_vec() });
+    }
+
+    fn tx_done(&mut self, a: &FakeAdapter, status: u32) {
+        self.effects.push(Effect::TxDone { id: a.id, status });
+    }
+
+    fn log(&self, level: Level, msg: std::fmt::Arguments<'_>) {
+        let mut s = String::new();
+        let _ = s.write_fmt(msg);
+        self.logs.borrow_mut().push((level, s));
+    }
+}

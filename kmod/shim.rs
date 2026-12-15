@@ -10,7 +10,8 @@ use kernel::bindings;
 use kernel::ffi::{c_char, c_int};
 use kernel::prelude::*;
 
-use crate::rm::PciAddr;
+use crate::logic::discover::Connector;
+use crate::shared::host::PciAddr;
 
 /// Errno values the 6.17 `kernel::error::code` lacks, as returned to C.
 pub(crate) const EPROTO: c_int = -(bindings::EPROTO as c_int);
@@ -164,14 +165,6 @@ impl Drop for Cec {
         // SAFETY: `self.0` came from `nvdpcec_shim_cec_add()` and is removed exactly once.
         unsafe { nvdpcec_shim_cec_remove(self.0.as_ptr()) };
     }
-}
-
-/// The DRM connector showing a display (`nvdpcec_shim_drm_find_connector()`).
-pub(crate) struct Connector {
-    pub(crate) card_no: u32,
-    pub(crate) id: u32,
-    /// Connector name such as `"DP-1"`, NUL-terminated.
-    pub(crate) name: [u8; 32],
 }
 
 /// Finds the connector on the GPU's DRM card whose EDID is `edid`. Errors: `ENOENT` (no match,

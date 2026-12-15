@@ -2,14 +2,18 @@
 //! Fake DPCD behind a scripted AUX backend (tests/test_aux.c and
 //! tests/test_cec_tunnel.c fakes combined). `DP_CEC_TUNNELING_IRQ_FLAGS` is
 //! write-1-to-clear. Panics on any transaction that breaks AGENTS.md rules 1-2.
+//! Also [`FakeHost`], the platform services of the shared code.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fmt;
 
-use crate::shared::aux::{
-    AuxBackend, AuxReply, MAX_CHUNK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER,
-    NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV_OK,
+use crate::shared::aux::{AuxBackend, AuxReply, MAX_CHUNK};
+use crate::shared::rm::abi::{
+    NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV_OK,
 };
 use crate::shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
+use crate::shared::host::{Clock, Host, Level};
 
 pub(crate) const MEM_SIZE: usize = 0x4000;
 
@@ -134,5 +138,57 @@ impl AuxBackend for Fake {
 
     fn sleep_us(&mut self, us: u32) {
         self.slept_us += u64::from(us);
+    }
+}
+
+/// `Clock` + `Host` for tests: a clock the test sets (sleeping records the time slept and does
+/// not advance it) and a log that keeps every message.
+#[allow(dead_code)] // Temporary (design §9 step 2): used by the step 3 tests.
+#[derive(Default)]
+pub(crate) struct FakeHost {
+    pub(crate) now: Cell<u64>,
+    pub(crate) slept_us: Cell<u64>,
+    pub(crate) logs: RefCell<Vec<(Level, String)>>,
+    /// Debug messages enabled (the helper's `-v`).
+    pub(crate) debug: bool,
+}
+
+#[allow(dead_code)] // Temporary (design §9 step 2): used by the step 3 tests.
+impl FakeHost {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn set_now(&self, ms: u64) {
+        self.now.set(ms);
+    }
+
+    pub(crate) fn advance(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+
+    /// Whether a message at `level` contains `text`.
+    pub(crate) fn logged(&self, level: Level, text: &str) -> bool {
+        self.logs.borrow().iter().any(|(l, m)| *l == level && m.contains(text))
+    }
+}
+
+impl Clock for FakeHost {
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+
+    fn sleep_us(&self, us: u32) {
+        self.slept_us.set(self.slept_us.get() + u64::from(us));
+    }
+}
+
+impl Host for FakeHost {
+    fn log(&self, level: Level, msg: fmt::Arguments<'_>) {
+        self.logs.borrow_mut().push((level, msg.to_string()));
+    }
+
+    fn log_enabled(&self, level: Level) -> bool {
+        level != Level::Debug || self.debug
     }
 }

@@ -10,8 +10,8 @@ use core::ptr;
 use kernel::ffi::c_int;
 use kernel::prelude::*;
 
-use super::abi::{self, NvStack, NvidiaKernelRmapiOps, RmParams};
-use crate::shared::aux::NV_OK;
+use super::abi::{self, NvStack, NvidiaKernelRmapiOps};
+use crate::shared::rm::abi::{self as shared_abi, RmParams, NV_OK};
 use crate::shim::{nvdpcec_shim_rm_get, nvdpcec_shim_rm_put, GetRmOpsFn};
 
 /// Keeps nvidia.ko referenced; dropping it calls `nvdpcec_shim_rm_put()`.
@@ -111,7 +111,7 @@ impl Api {
         params: &mut P,
     ) -> u32 {
         let mut ops = NvidiaKernelRmapiOps::new(abi::NV04_CONTROL);
-        ops.params.control = abi::Nvos54Params {
+        ops.params.control = shared_abi::Nvos54Params {
             h_client,
             h_object,
             cmd,
@@ -146,7 +146,7 @@ impl Api {
         };
         let mut ops = NvidiaKernelRmapiOps::new(abi::NV04_ALLOC);
         if self.alloc64 {
-            ops.params.alloc64 = abi::Nvos64Params {
+            ops.params.alloc64 = shared_abi::Nvos64Params {
                 h_root: h_client,
                 h_object_parent: h_parent,
                 h_object_new: 0,
@@ -193,7 +193,7 @@ impl Api {
         h_object: u32,
     ) -> u32 {
         let mut ops = NvidiaKernelRmapiOps::new(abi::NV01_FREE);
-        ops.params.free = abi::Nvos00Params {
+        ops.params.free = shared_abi::Nvos00Params {
             h_root: h_client,
             h_object_parent: h_parent,
             h_object_old: h_object,

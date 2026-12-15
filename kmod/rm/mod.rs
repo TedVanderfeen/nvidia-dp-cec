@@ -73,13 +73,21 @@ use kernel::time::{delay::fsleep, Delta};
 
 use crate::logic::backend;
 use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
-use crate::shared::aux::{AuxBackend, AuxReply, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV_OK};
+use crate::shared::aux::{AuxBackend, AuxReply};
 use crate::shared::dpcd;
+use crate::shared::host::PciAddr;
+use crate::shared::rm::abi::{
+    self as shared_abi, RmParams, SystemCtrl, NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV_OK,
+};
+use crate::shared::rm::{parse_major, EventKind};
 use crate::shared::scan::GpuDisplays;
-use abi::RmParams;
 use api::{Api, ModuleRef, Stack};
 
 const _: () = assert!(MAX_GPUS == abi::NV0000_CTRL_GPU_MAX_ATTACHED_GPUS);
+
+/// Ids of `GET_SUPPORTED`/`GET_CONNECT_STATE`: every allowed branch is 555 or later.
+const SYSTEM_CTRL: SystemCtrl = SystemCtrl::for_major(abi::ALLOWED_BRANCHES[0]);
+const _: () = assert!(abi::ALLOWED_BRANCHES[0] >= 555);
 
 const BRANCHES_KEY: &[u8] = b"nvidia_branches";
 const BRANCHES_LEN: usize = backend::modinfo_len(BRANCHES_KEY, &abi::ALLOWED_BRANCHES);
@@ -100,16 +108,6 @@ static BRANCHES_TEXT: [u8; BRANCHES_LEN] = BRANCHES_ENTRY;
 pub(crate) fn allowed_branches() -> &'static str {
     let list = &BRANCHES_TEXT[BRANCHES_KEY.len() + 1..BRANCHES_LEN - 1];
     core::str::from_utf8(list).unwrap_or("")
-}
-
-/// PCI address of a GPU, as the shim's `nvdpcec_shim_drm_find_connector()` takes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PciAddr {
-    pub(crate) domain: u32,
-    pub(crate) bus: u32,
-    /// `PCI_DEVFN(slot, 0)`: RM reports domain, bus and slot only (`NV0000_CTRL_GPU_GET_PCI_INFO`),
-    /// and NVIDIA GPUs are function 0 (nvkms prints them the same way).
-    pub(crate) devfn: u32,
 }
 
 /// Receiver of RM display events.
@@ -257,7 +255,7 @@ impl Rm {
             // SAFETY: no parameters.
             let h_client = unsafe {
                 rm.api
-                    .alloc::<abi::Nv2080AllocParams>(&mut stack, 0, 0, abi::NV01_ROOT, None)
+                    .alloc::<shared_abi::Nv2080AllocParams>(&mut stack, 0, 0, abi::NV01_ROOT, None)
             };
             rm.h_client = h_client.map_err(|st| {
                 pr_err!("RM client allocation failed (status {:#x})\n", st);
@@ -347,9 +345,9 @@ impl Rm {
 
     /// Opens one GPU and allocates its objects. `Ok(None)`: the GPU has no display.
     fn setup_gpu(&self, gpu_id: u32, index: usize) -> Result<Option<Gpu>> {
-        let mut id = abi::Nv0000CtrlGpuGetIdInfoV2Params::zeroed();
+        let mut id = shared_abi::Nv0000CtrlGpuGetIdInfoV2Params::zeroed();
         id.gpu_id = gpu_id;
-        let mut pci = abi::Nv0000CtrlGpuGetPciInfoParams::zeroed();
+        let mut pci = shared_abi::Nv0000CtrlGpuGetPciInfoParams::zeroed();
         pci.gpu_id = gpu_id;
         {
             let mut stack = self.stack.lock();
@@ -357,7 +355,7 @@ impl Rm {
                 &mut stack,
                 self.h_client,
                 self.h_client,
-                abi::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+                shared_abi::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
                 &mut id,
             );
             if st != NV_OK {
@@ -372,7 +370,7 @@ impl Rm {
                 &mut stack,
                 self.h_client,
                 self.h_client,
-                abi::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
+                shared_abi::NV0000_CTRL_CMD_GPU_GET_PCI_INFO,
                 &mut pci,
             );
             if st != NV_OK {
@@ -566,11 +564,11 @@ impl Gpu {
 
     /// `GET_SUPPORTED`'s display mask.
     fn supported_displays(&self) -> Result<u32> {
-        let mut sup = abi::Nv0073CtrlSystemGetSupportedParams::zeroed();
+        let mut sup = shared_abi::Nv0073CtrlSystemGetSupportedParams::zeroed();
         sup.sub_device_instance = self.sub_device_instance;
         let st = self.control(
             self.h_disp,
-            abi::NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED,
+            SYSTEM_CTRL.get_supported,
             &mut sup,
         );
         if st != NV_OK {
@@ -586,15 +584,15 @@ impl Gpu {
 
     /// The cached connect state (no DDC, no load detection) of the displays in `supported`.
     fn connect_state(&self, supported: u32) -> Result<u32> {
-        let mut cs = abi::Nv0073CtrlSystemGetConnectStateParams::zeroed();
+        let mut cs = shared_abi::Nv0073CtrlSystemGetConnectStateParams::zeroed();
         cs.sub_device_instance = self.sub_device_instance;
-        cs.flags = abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_METHOD_CACHED
-            | abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_DDC_DISABLE
-            | abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_LOAD_DISABLE;
+        cs.flags = shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_METHOD_CACHED
+            | shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_DDC_DISABLE
+            | shared_abi::NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_FLAGS_LOAD_DISABLE;
         cs.display_mask = supported;
         let st = self.control(
             self.h_disp,
-            abi::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+            SYSTEM_CTRL.get_connect_state,
             &mut cs,
         );
         if st != NV_OK {
@@ -642,12 +640,12 @@ impl Gpu {
             if connected & display_id == 0 {
                 continue;
             }
-            let mut or = abi::Nv0073CtrlSpecificOrGetInfoParams::zeroed();
+            let mut or = shared_abi::Nv0073CtrlSpecificOrGetInfoParams::zeroed();
             or.sub_device_instance = self.sub_device_instance;
             or.display_id = display_id;
             let st = self.control(
                 self.h_disp,
-                abi::NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO,
+                shared_abi::NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO,
                 &mut or,
             );
             if st != NV_OK {
@@ -659,9 +657,9 @@ impl Gpu {
                 complete = false;
                 continue;
             }
-            if or.type_ == abi::NV0073_CTRL_SPECIFIC_OR_TYPE_SOR
-                && (or.protocol == abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A
-                    || or.protocol == abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_B)
+            if or.type_ == shared_abi::NV0073_CTRL_SPECIFIC_OR_TYPE_SOR
+                && (or.protocol == shared_abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A
+                    || or.protocol == shared_abi::NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_B)
             {
                 out |= display_id;
             }
@@ -678,9 +676,9 @@ impl Gpu {
         let p = &mut *buf.0;
         p.sub_device_instance = self.sub_device_instance;
         p.display_id = display_id;
-        p.buffer_size = abi::NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES as u32;
-        p.flags = abi::NV0073_CTRL_SPECIFIC_GET_EDID_FLAGS_COPY_CACHE_YES;
-        let st = self.control(self.h_disp, abi::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, p);
+        p.buffer_size = shared_abi::NV0073_CTRL_SPECIFIC_GET_EDID_MAX_EDID_BYTES as u32;
+        p.flags = shared_abi::NV0073_CTRL_SPECIFIC_GET_EDID_FLAGS_COPY_CACHE_YES;
+        let st = self.control(self.h_disp, shared_abi::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, p);
         let len = p.buffer_size as usize;
         if st == NV_OK && len <= p.edid_buffer.len() {
             &p.edid_buffer[..len]
@@ -703,32 +701,32 @@ impl Gpu {
         let len = data.len();
         // Rule 1 again, in defence in depth after `aux::write`: writes only inside the CEC
         // tunneling block.
-        let allowed = (1..=abi::NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE).contains(&len)
+        let allowed = (1..=shared_abi::NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE).contains(&len)
             && (!write || dpcd::writable(addr, len));
         if !allowed {
             return AuxReply {
-                status: abi::NV_ERR_INVALID_ARGUMENT,
+                status: shared_abi::NV_ERR_INVALID_ARGUMENT,
                 reply_type: 0,
                 done: 0,
                 retry_ms: 0,
             };
         }
 
-        let mut p = abi::Nv0073CtrlDpAuxchCtrlParams::zeroed();
+        let mut p = shared_abi::Nv0073CtrlDpAuxchCtrlParams::zeroed();
         p.sub_device_instance = self.sub_device_instance;
         p.display_id = display_id;
-        p.cmd = abi::NV0073_CTRL_DP_AUXCH_CMD_TYPE_AUX
+        p.cmd = shared_abi::NV0073_CTRL_DP_AUXCH_CMD_TYPE_AUX
             | if write {
-                abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE
+                shared_abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_WRITE
             } else {
-                abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ
+                shared_abi::NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ
             };
         p.addr = addr;
         p.size = len as u32 - 1;
         if write {
             p.data[..len].copy_from_slice(data);
         }
-        let status = self.control(self.h_disp, abi::NV0073_CTRL_CMD_DP_AUXCH_CTRL, &mut p);
+        let status = self.control(self.h_disp, shared_abi::NV0073_CTRL_CMD_DP_AUXCH_CTRL, &mut p);
         if !write && status == NV_OK && p.reply_type == NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK {
             let n = len.min(p.size as usize);
             data[..n].copy_from_slice(&p.data[..n]);
@@ -754,7 +752,7 @@ impl Gpu {
             self.h_device = other.h_device;
             self.h_disp = other.h_disp;
         } else {
-            let mut dev = abi::Nv0080AllocParams::zeroed();
+            let mut dev = shared_abi::Nv0080AllocParams::zeroed();
             dev.device_id = self.device_instance;
             dev.h_client_share = self.h_client;
             // SAFETY: plain parameters.
@@ -763,7 +761,7 @@ impl Gpu {
                     stack,
                     self.h_client,
                     self.h_client,
-                    abi::NV01_DEVICE_0,
+                    shared_abi::NV01_DEVICE_0,
                     Some(&mut dev),
                 )
             };
@@ -778,11 +776,11 @@ impl Gpu {
             self.owns_device = true;
             // SAFETY: no parameters.
             let h = unsafe {
-                self.api.alloc::<abi::Nv2080AllocParams>(
+                self.api.alloc::<shared_abi::Nv2080AllocParams>(
                     stack,
                     self.h_client,
                     self.h_device,
-                    abi::NV04_DISPLAY_COMMON,
+                    shared_abi::NV04_DISPLAY_COMMON,
                     None,
                 )
             };
@@ -794,7 +792,7 @@ impl Gpu {
                 }
             }
         }
-        let mut sub = abi::Nv2080AllocParams {
+        let mut sub = shared_abi::Nv2080AllocParams {
             sub_device_id: self.sub_device_instance,
         };
         // SAFETY: plain parameters.
@@ -803,7 +801,7 @@ impl Gpu {
                 stack,
                 self.h_client,
                 self.h_device,
-                abi::NV20_SUBDEVICE_0,
+                shared_abi::NV20_SUBDEVICE_0,
                 Some(&mut sub),
             )
         };
@@ -825,10 +823,7 @@ impl Gpu {
     }
 
     fn arm_event(&self, sink: &Arc<dyn EventSink>, kind: EventKind) -> Option<KBox<EventCtx>> {
-        let notify_index = match kind {
-            EventKind::DpIrq => abi::NV2080_NOTIFIERS_DP_IRQ,
-            EventKind::Hotplug => abi::NV2080_NOTIFIERS_HOTPLUG,
-        };
+        let notify_index = kind.notify_index();
         let mut ctx = KBox::new(
             EventCtx {
                 cb: abi::Nvos10EventKernelCallbackEx {
@@ -846,7 +841,7 @@ impl Gpu {
 
         let mut guard = self.stack.lock();
         let stack = &mut *guard;
-        let mut ev = abi::Nv0005AllocParams {
+        let mut ev = shared_abi::Nv0005AllocParams {
             h_parent_client: self.h_client,
             h_src_resource: self.h_subdev,
             h_class: abi::NV01_EVENT_KERNEL_CALLBACK_EX,
@@ -877,14 +872,14 @@ impl Gpu {
                 return None;
             }
         };
-        let mut sn = abi::Nv2080CtrlEventSetNotificationParams::zeroed();
+        let mut sn = shared_abi::Nv2080CtrlEventSetNotificationParams::zeroed();
         sn.event = notify_index;
-        sn.action = abi::NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
+        sn.action = shared_abi::NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
         let st = self.api.control(
             stack,
             self.h_client,
             self.h_subdev,
-            abi::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+            shared_abi::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
             &mut sn,
         );
         if st != NV_OK {
@@ -920,14 +915,15 @@ impl Gpu {
 
 /// Reusable `GET_EDID_V2` parameters (about 2 KiB) for [`Gpu::edid`], so that scans don't
 /// allocate.
-pub(crate) struct EdidBuf(KBox<abi::Nv0073CtrlSpecificGetEdidV2Params>);
+pub(crate) struct EdidBuf(KBox<shared_abi::Nv0073CtrlSpecificGetEdidV2Params>);
 
 impl EdidBuf {
     pub(crate) fn new() -> Result<Self> {
-        Ok(Self(KBox::init(
-            abi::Nv0073CtrlSpecificGetEdidV2Params::init_zeroed(),
-            GFP_KERNEL,
-        )?))
+        let mut b = KBox::<shared_abi::Nv0073CtrlSpecificGetEdidV2Params>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: `b` owns room for one value; zeroing it in place keeps 2 KiB off the stack.
+        unsafe { ptr::write_bytes(b.as_mut_ptr(), 0, 1) };
+        // SAFETY: all-zero bytes are a valid value of an `RmParams` struct (integers only).
+        Ok(Self(unsafe { b.assume_init() }))
     }
 }
 
@@ -945,12 +941,6 @@ impl AuxBackend for GpuAux<'_> {
     fn sleep_us(&mut self, us: u32) {
         fsleep(Delta::from_micros(i64::from(us)));
     }
-}
-
-#[derive(Clone, Copy)]
-enum EventKind {
-    DpIrq,
-    Hotplug,
 }
 
 /// What an armed event's callback needs; RM holds a pointer to `cb`, and `cb.arg` points to the
@@ -1009,17 +999,4 @@ fn read_version(p: *const u8, out: &mut [u8; VERSION_MAX]) -> Option<usize> {
         out[i] = b;
     }
     None
-}
-
-/// Major of an `N.N[.N…]` version string (digits and dots only).
-fn parse_major(v: &[u8]) -> Option<u32> {
-    if v.is_empty() || !v.iter().all(|&b| b.is_ascii_digit() || b == b'.') {
-        return None;
-    }
-    let dot = v.iter().position(|&b| b == b'.')?;
-    let mut major: u32 = 0;
-    for &b in &v[..dot] {
-        major = major.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    (dot > 0).then_some(major)
 }
