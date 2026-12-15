@@ -13,8 +13,14 @@
 //! - [`edid`]: CEC physical address (`src/edid.c`).
 //! - [`pump`]: when to poll, re-check and rescan (`src/service.c`, D17).
 //! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h` for the helper backend.
+//! - [`ctl`]: the helper backend's control-device protocol (the C module at
+//!   commit 66794f5).
+//! - [`discover`]: adapter names, physical addresses and unregistering for the
+//!   in-kernel RM backend's display scan (`src/service.c`, `drm_dp_cec.c`).
 
 pub(crate) mod aux;
+pub(crate) mod ctl;
+pub(crate) mod discover;
 pub(crate) mod dpcd;
 pub(crate) mod edid;
 pub(crate) mod pump;

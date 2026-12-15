@@ -15,6 +15,10 @@ mod fake;
 #[cfg(test)]
 mod test_aux;
 #[cfg(test)]
+mod test_ctl;
+#[cfg(test)]
+mod test_discover;
+#[cfg(test)]
 mod test_edid;
 #[cfg(test)]
 mod test_pump;
