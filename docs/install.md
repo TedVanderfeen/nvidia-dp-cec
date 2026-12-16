@@ -71,8 +71,7 @@ Downloaded on its own like this, `install.sh` downloads the source of a ref
 from GitHub (`--ref REF`: a tag, branch or commit; default `main`), runs that
 tree's installer and deletes the download afterwards. Run from a git checkout
 (`packaging/steamos/install.sh`), it builds that tree as it is, uncommitted
-changes included, and downloads no source. While the repository is private,
-the anonymous download fails: use a checkout.
+changes included, and downloads no source.
 
 |Option|Effect|
 |---|---|

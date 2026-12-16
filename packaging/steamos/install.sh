@@ -83,7 +83,7 @@ fetch_and_run() {
 	url=https://github.com/$REPO/archive/$ref.tar.gz
 	printf '%s: downloading %s\n' "$PROG" "$url" >&2
 	if ! curl -fL --retry 3 --proto '=https' -sS -o "$tmp/src.tar.gz" "$url"; then
-		printf '%s: error: could not download %s. Check the ref (a tag, branch or commit of %s). While the repository is private, an anonymous download fails: run packaging/steamos/install.sh from a git checkout instead.\n' \
+		printf '%s: error: could not download %s. Check the ref (a tag, branch or commit of %s).\n' \
 			"$PROG" "$url" "https://github.com/$REPO" >&2
 		exit 1
 	fi
