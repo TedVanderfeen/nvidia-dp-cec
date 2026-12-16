@@ -26,7 +26,6 @@
 //! - [`pump`]: when to poll, re-check and rescan (D17), and the DP IRQ filter.
 //! - [`scan`]: what the display scan remembers between scans (display list, probed displays).
 //! - [`attach`]: which GPUs are set up as RM attaches them, and the waiting state at boot (D21).
-//! - [`uapi`]: mirror of `include/uapi/nvidia-dp-cec.h`, the module ↔ daemon interface.
 //!
 //! Interfaces of the one implementation (design §4):
 //! - [`host`]: the platform services `Clock` and `Host`, and the PCI and physical address types.
@@ -45,4 +44,3 @@ pub(crate) mod pump;
 pub(crate) mod rm;
 pub(crate) mod scan;
 pub(crate) mod tunnel;
-pub(crate) mod uapi;

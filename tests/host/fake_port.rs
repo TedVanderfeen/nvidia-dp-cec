@@ -122,8 +122,8 @@ impl CecPort for RegistryPort<'_> {
     where
         Self: 'a;
 
-    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
-        self.registry.display_seen(now, gpu, d, edid)
+    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+        self.registry.display_seen(gpu, d, edid)
     }
 
     fn scan_done(&mut self, now: u64) -> Option<u64> {

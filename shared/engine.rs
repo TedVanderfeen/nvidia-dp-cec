@@ -7,8 +7,9 @@
 //!
 //! - [`Engine::run`]: one pump run (scan, poll, transmit timeout, scheduling).
 //! - [`Engine::attach_gpus`]: set up the GPUs RM newly attached, the first step of every scan.
-//! - [`adapter_request`], [`adapter_release`]: an inbound CEC request, and the end of an
-//!   adapter's registration, done synchronously on the caller's thread.
+//! - [`adapter_request`], [`adapter_transmit`], [`adapter_release`]: an inbound CEC request, a
+//!   transmit, and the end of an adapter's registration, done synchronously on the caller's
+//!   thread.
 //! - [`Signals`]: the lock-free inputs from event context (DP IRQ, hotplug, system resume).
 //! - [`CecPort`]: where the engine reports, with [`DisplayFacts`] and [`AdapterId`].
 //! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
@@ -51,14 +52,13 @@ use super::rm::gpu::Gpu;
 use super::rm::session::Session;
 use super::rm::RmClient;
 use super::scan::{self, GpuDisplays};
-use super::tunnel::{self, BlockOff, BlockReads, Control, Probe};
-use super::uapi::NVDPCEC_TX_ERROR;
+use super::tunnel::{self, BlockOff, BlockReads, Control, Probe, TX_ERROR};
 
 /// Most CEC-capable displays the engine follows at once, and the display registry tracks
 /// (`daemon/src/registry.rs`).
 pub(crate) const MAX_ADAPTERS: usize = 32;
 
-/// The display registry's handle of a registered adapter, never 0 (not the module's uapi `id`).
+/// The display registry's handle of a registered adapter, never 0 (not the holder's handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterId(pub(crate) NonZeroU32);
 
@@ -73,7 +73,7 @@ impl AdapterId {
 }
 
 /// What the scan knows about a CEC-capable display: the facts the display registry names and
-/// registers its adapter from (uapi 0.3 `struct nvdpcec_adapter_add`).
+/// registers its adapter from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayFacts {
     /// The GPU, from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`.
@@ -128,25 +128,18 @@ impl AdapterIo {
     }
 }
 
-/// An inbound request of the CEC framework: a uapi request record.
+/// An inbound request of the CEC framework, other than a transmit ([`adapter_transmit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Request<'a> {
+pub(crate) enum Request {
     /// `adap_enable`.
     Enable(bool),
     /// `adap_monitor_all_enable`.
     MonitorAll(bool),
     /// `adap_log_addr`, as a logical-address mask (broadcast bit included).
     LogAddrMask(u16),
-    /// `adap_transmit`.
-    Transmit {
-        /// Attempts the framework asked for; at least 1 is used.
-        attempts: u8,
-        /// The message, 1..=16 bytes.
-        msg: &'a [u8],
-    },
 }
 
-impl Request<'_> {
+impl Request {
     /// The level a failure of this request is logged at. `display_gone`: the adapter has no
     /// physical address (its display dropped HPD or was unplugged), so AUX to it fails, and the
     /// framework's disable requests that follow are expected to fail: Debug for `Enable(false)`
@@ -160,7 +153,7 @@ impl Request<'_> {
 }
 
 /// Where the engine reports displays and CEC traffic: the display registry. Daemon: `DaemonPort`
-/// (daemon/src/port.rs, over the registry and the uapi 0.3 control device). Tests: FakePort,
+/// (daemon/src/port.rs, over the registry and the holder's ports). Tests: FakePort,
 /// RegistryPort.
 pub(crate) trait CecPort {
     /// The adapter's tunnelling state while the engine works on it (the daemon: a borrow).
@@ -182,7 +175,7 @@ pub(crate) trait CecPort {
     fn io(&self, id: AdapterId) -> Option<Self::Io<'_>>;
     /// A received CEC message (1..=16 bytes) for the framework.
     fn received(&mut self, id: AdapterId, msg: &[u8]);
-    /// The result of the adapter's pending transmit, `NVDPCEC_TX_*`.
+    /// The result of the adapter's pending transmit, `tunnel::TX_*`.
     fn tx_done(&mut self, id: AdapterId, status: u32);
 }
 
@@ -221,7 +214,7 @@ impl Signals {
     }
 }
 
-/// A CEC-capable display the scan reports; no registration state (that is the module's).
+/// A CEC-capable display the scan reports; no registration state (that is the registry's).
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     /// GPU index into `Session::gpus()`.
@@ -417,7 +410,7 @@ impl<R: RmClient> Engine<R> {
             let just_gone = !e.seen && scanned & (1 << e.gpu) != 0;
             let out = {
                 let Some(mut io) = cec.io(id) else {
-                    // The module unregistered the adapter.
+                    // The registry unregistered the adapter.
                     if !e.seen {
                         forget_entry(known, slot);
                     }
@@ -586,7 +579,7 @@ fn service<R: RmClient, H: Host>(
 ) -> Serviced {
     let mut out = Serviced { rx: None, tx: None, found: false };
     if core::mem::take(&mut io.tx_abort) {
-        out.tx = Some(NVDPCEC_TX_ERROR);
+        out.tx = Some(TX_ERROR);
     }
     if !io.ctl.enabled {
         return out;
@@ -668,27 +661,25 @@ fn service<R: RmClient, H: Host>(
     if io.clock.tx_expired(now) {
         io.clock.tx_end();
         host.log(Level::Warn, format_args!("{}: no transmit result from the adapter", who));
-        out.tx = Some(NVDPCEC_TX_ERROR);
+        out.tx = Some(TX_ERROR);
     }
     out
 }
 
 /// An inbound request on the adapter of display `display_id` on GPU index `gpu`, done
 /// synchronously on the caller's thread (the daemon's loop). The shell kicks the engine
-/// afterwards and answers a failed transmit with `NVDPCEC_TX_ERROR`.
+/// afterwards.
 ///
 /// - `Enable`: control and then the mask (F13, [`tunnel::apply_control`]); a pending transmit
 ///   becomes `tx_abort`, which the next run reports as failed.
 /// - `MonitorAll`: applied only while enabled.
 /// - `LogAddrMask`: [`tunnel::set_log_addr_mask`] (broadcast bit kept, F11).
-/// - `Transmit`: a pending transmit ends silently (the framework sends one at a time), then
-///   [`tunnel::transmit`] with at least one attempt; its result comes from a later run.
 pub(crate) fn adapter_request<R: RmClient, H: Host>(
     s: &Session<R>,
     gpu: usize,
     display_id: u32,
     io: &mut AdapterIo,
-    req: Request<'_>,
+    req: Request,
     host: &H,
 ) -> Result<(), AuxError> {
     // GPU indices come from the engine's scan and the GPU list only grows.
@@ -725,15 +716,39 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
             debug(host, format_args!("{}: logical address mask {:#06x}", who, mask));
             res
         }
-        Request::Transmit { attempts, msg } => {
-            debug(host, format_args!("{}: tx {} ({} attempts)", who, Hex(msg), attempts));
-            io.clock.tx_end();
-            io.tx_abort = false;
-            tunnel::transmit(&mut aux, msg, u32::from(attempts.max(1)))?;
-            io.clock.tx_begin(host.now_ms());
-            Ok(())
-        }
     }
+}
+
+/// The framework's transmit of `msg` (1..=16 bytes) with `attempts` (at least 1 is used) on the
+/// adapter of display `display_id` on GPU index `gpu`, as [`adapter_request`]: a pending transmit
+/// ends silently (the framework sends one at a time), then [`tunnel::transmit_unless`] with
+/// `cancelled`. `Ok(true)`: sent, its result comes from a later run; `Ok(false)`: `cancelled`
+/// said so before the `SEND` write, nothing is pending. On an error the shell answers the
+/// transmit with [`TX_ERROR`] at once.
+pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
+    s: &Session<R>,
+    gpu: usize,
+    display_id: u32,
+    io: &mut AdapterIo,
+    msg: &[u8],
+    attempts: u8,
+    cancelled: impl FnOnce() -> bool,
+    host: &H,
+) -> Result<bool, AuxError> {
+    let Some(g) = s.gpus().get(gpu) else {
+        return Err(AuxError::Inval);
+    };
+    let who = Who { pci: g.pci(), display_id };
+    debug(host, format_args!("{}: tx {} ({} attempts)", who, Hex(msg), attempts));
+    io.clock.tx_end();
+    io.tx_abort = false;
+    let sent = tunnel::transmit_unless(&mut g.aux(display_id, host), msg, u32::from(attempts.max(1)), cancelled)?;
+    if sent {
+        io.clock.tx_begin(host.now_ms());
+    } else {
+        debug(host, format_args!("{}: tx cancelled before SEND", who));
+    }
+    Ok(sent)
 }
 
 /// The adapter's registration is gone (the registry unregistered it, or the daemon stops). With

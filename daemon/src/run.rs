@@ -1,42 +1,54 @@
 // SPDX-License-Identifier: MIT
 
-//! `run`: the daemon's service (design `docs/reports/userspace-only-option.md` §1, §5.2, §9). One
-//! thread polls the control device and the RM event fd, hands the module's requests to the shared
-//! engine ([`DaemonPort::request`]) and runs the engine when its delay is up. The engine scans,
-//! probes and polls the adapters; it reports the displays to the daemon's display registry,
-//! which registers their CEC adapters through the control device ([`CtlRegistrar`]).
+//! `run`: the daemon's service (design `docs/reports/serio-cec-design.md` §2, §3.3, §4, §7.3).
+//! One thread polls the holder's socket and the RM event fd, hands what the holder sends to the
+//! shared engine ([`DaemonPort::holder_events`]) and runs the engine when its delay is up. The
+//! engine scans, probes and polls the adapters; it reports the displays to the daemon's display
+//! registry, which opens a holder port for each ([`HolderRegistrar`]).
 //!
 //! - **DP IRQ events** name their GPU by the event object's handle; one whose handle names no
 //!   GPU polls every adapter of every GPU.
 //! - **System resume:** `CLOCK_MONOTONIC` stops during suspend, `CLOCK_BOOTTIME` does not. When
 //!   their difference grew by at least [`sys::RESUME_GAP_MS`] since the last wake, the engine
 //!   rescans, probes again and polls at once ([`Signals::resume`]).
+//! - **The daemon gate** (§3.3): after every engine run and batch of holder messages, `U gen`
+//!   goes out for each port death an RM call has returned since ([`HolderLink::answer_rm`]).
+//! - **RM calls** are counted ([`nvctl::rm_calls`], §6.2); with `-v` the loop logs the last
+//!   minute's when it wakes after the minute is up (no timer of its own).
 //! - **Start-up:** the NVIDIA device nodes may not exist yet at boot (nvidia-modprobe creates
-//!   them); the daemon waits up to [`NODE_WAIT_MS`] in all for them ([`NodeWait`]).
-//! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle, then the control device
-//!   closes; the module keeps the adapters for `NVDPCEC_ORPHAN_GRACE_MS` and hands them to a
-//!   restarted daemon. A stop during start-up exits at once.
+//!   them); the daemon waits up to [`NODE_WAIT_MS`] in all for them ([`NodeWait`]). It connects
+//!   to the holder only once a GPU is set up: a connected daemon has 10 s to re-open the holder's
+//!   ports before the holder closes them as orphans (§2.2), and the first scan opens them.
+//! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle; the holder keeps every port
+//!   and `/dev/cecN` for a restarted daemon (§4). A stop during start-up exits at once.
 //!
-//! Exit codes: 0 after SIGINT/SIGTERM; 1 when the control device fails (the module went away:
-//! systemd decides); 2 when the daemon can't start (not root, no RM or its nodes still missing
-//! after the wait, no usable GPU, no control device), which systemd's restart covers.
+//! Exit codes (§7.3, `crate::exit`): 0 after SIGINT/SIGTERM; 1 for a `poll()` error,
+//! `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hanging up or breaking the protocol, or its
+//! socket's output over the cap; 2 when this system can't be served (not root, no NVIDIA driver
+//! or an unsupported one, no NVIDIA GPU); 3 when the holder speaks another protocol major; 4 when
+//! it's not ready yet (device nodes still missing, no GPU drives a display yet, the holder's
+//! socket missing or not answering).
 
 use std::io::ErrorKind;
+use std::path::Path;
+use std::time::Duration;
 
-use crate::ctl_dev::{self, CtlDevice, CtlRegistrar, READ_BATCH};
 use crate::discover;
+use crate::exit;
+use crate::holder_link::{HolderLink, HolderRegistrar, HELLO_TIMEOUT};
+use crate::holder_proto::{SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
 use crate::host::UserHost;
-use crate::nvctl::{IoctlRm, NodeWait, NODE_WAIT_MS};
+use crate::nvctl::{self, IoctlRm, NodeWait, OpenError, RmCalls, NODE_WAIT_MS};
 use crate::port::DaemonPort;
 use crate::registry::DisplayRegistry;
 use crate::shared::engine::{Engine, Signals};
 use crate::shared::host::{Clock, Host, Level};
 use crate::shared::rm::session::Session;
 use crate::shared::rm::RmClient;
-use crate::shared::uapi::{
-    NvdpcecRequest, NVDPCEC_ORPHAN_GRACE_MS, NVDPCEC_UAPI_VERSION_MAJOR, NVDPCEC_UAPI_VERSION_MINOR,
-};
-use crate::sys;
+use crate::sys::{self, PollFd};
+
+/// How often `-v` logs the RM calls.
+const CALL_LOG_MS: u64 = 60_000;
 
 /// A session of `rm`, built in place on the heap (about 3 KiB with room for every GPU; design
 /// §7.3).
@@ -74,40 +86,46 @@ pub(crate) fn require_root<H: Host>(host: &H) -> bool {
 }
 
 /// The service (module documentation), with an unregister delay of `unregister_delay_s` seconds
-/// ([`discover::unregister_delay_ms`]); returns the exit code.
-pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
+/// ([`discover::unregister_delay_ms`]) and, with `snoop`, monitor-all whenever an adapter is
+/// enabled; returns the exit code.
+pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
     if !require_root(host) {
-        return 2;
+        return exit::PERMANENT;
     }
     // Before the wait for the device nodes, so that a stop ends it.
     if let Err(e) = sys::on_terminate() {
         host.log(Level::Err, format_args!("sigaction: {e}"));
-        return 1;
+        return exit::FAILURE;
     }
     let stopped = || {
         host.log(Level::Info, format_args!("stopped during start-up"));
-        0
+        exit::STOPPED
     };
-    let Ok(rm) = IoctlRm::open(host, true, NodeWait::until(host.now_ms() + NODE_WAIT_MS)) else {
-        return if sys::terminated() { stopped() } else { 2 };
+    let rm = match IoctlRm::open(host, true, NodeWait::until(host.now_ms() + NODE_WAIT_MS)) {
+        Ok(rm) => rm,
+        Err(e) if e == OpenError::Stopped || sys::terminated() => return stopped(),
+        Err(e) => return e.exit_code(),
     };
     let session = boxed_session(rm);
     let mut engine = boxed_engine::<IoctlRm>();
-    // GPUs first: with none usable, exit 2 before touching /dev/nvidia-dp-cec, so systemd's
-    // restarts while the driver comes up don't churn the control device. `IoctlRm` lists GPUs
-    // once at open, so none can appear later.
+    // `IoctlRm` lists GPUs once at open, so none can appear later; one that isn't usable yet
+    // may be after a restart.
     if engine.attach_gpus(&session, host) == 0 {
         if sys::terminated() {
             return stopped();
         }
-        host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
-        return 2;
+        host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display yet"));
+        return exit::TRANSIENT;
     }
-    let Ok(dev) = CtlDevice::open() else {
-        return 2;
+    let link = match HolderLink::connect(Path::new(SOCKET_PATH), HELLO_TIMEOUT) {
+        Ok(l) => l,
+        Err(e) => {
+            host.log(Level::Err, format_args!("holder {SOCKET_PATH}: {e}"));
+            return e.exit_code();
+        }
     };
     let delay = discover::unregister_delay_ms(unregister_delay_s);
-    let mut registry = Box::new(DisplayRegistry::new(CtlRegistrar::new(dev), delay));
+    let mut registry = Box::new(DisplayRegistry::new(HolderRegistrar::new(link), delay));
     let delay = match delay {
         Some(ms) => format!("{} s", ms / 1000),
         None => "never".to_owned(),
@@ -115,47 +133,90 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     host.log(
         Level::Info,
         format_args!(
-            "nvidia-dp-cecd running (NVIDIA driver {}, interface \
-             {NVDPCEC_UAPI_VERSION_MAJOR}.{NVDPCEC_UAPI_VERSION_MINOR}, \
-             unregister delay {delay})",
-            session.rm().version()
+            "nvidia-dp-cecd running (NVIDIA driver {}, holder protocol {VERSION_MAJOR}.{VERSION_MINOR}, \
+             unregister delay {delay}{})",
+            session.rm().version(),
+            if snoop { ", monitor-all" } else { "" }
         ),
     );
-    let rc = serve(&session, &mut engine, &mut registry, host);
-    host.log(
-        Level::Info,
-        format_args!(
-            "stopping; the module keeps the CEC adapters for {} s for a restarted daemon",
-            NVDPCEC_ORPHAN_GRACE_MS / 1000
-        ),
-    );
+    let rc = serve(&session, &mut engine, &mut registry, host, snoop);
+    host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
     DaemonPort { registry: &mut registry, session: &session, host }.idle_all();
+    // Best effort: transmit results and the like still queued.
+    let _ = registry.registrar().link.borrow_mut().flush();
     rc
 }
 
-/// The loop until SIGINT/SIGTERM (0) or a control-device or poll failure (1).
+/// The `-v` log of the RM calls per [`CALL_LOG_MS`].
+struct CallLog {
+    since: u64,
+    base: RmCalls,
+}
+
+impl CallLog {
+    fn new(now: u64) -> Self {
+        CallLog { since: now, base: nvctl::rm_calls() }
+    }
+
+    /// Logs the calls since the last line once [`CALL_LOG_MS`] passed, with `-v`.
+    fn tick(&mut self, now: u64, host: &UserHost) {
+        let elapsed = now.saturating_sub(self.since);
+        if elapsed < CALL_LOG_MS || !host.log_enabled(Level::Debug) {
+            return;
+        }
+        let calls = nvctl::rm_calls();
+        let d = calls.since(&self.base);
+        host.log(
+            Level::Debug,
+            format_args!(
+                "RM calls in the last {} s: {} (AUX {}, connect state {}, EDID {}, other {})",
+                elapsed / 1000,
+                d.total(),
+                d.aux,
+                d.connect_state,
+                d.edid,
+                d.other
+            ),
+        );
+        *self = CallLog { since: now, base: calls };
+    }
+}
+
+/// The loop until SIGINT/SIGTERM (0) or a failure (1, logged).
 fn serve(
     session: &Session<IoctlRm>,
     engine: &mut Engine<IoctlRm>,
-    registry: &mut DisplayRegistry<CtlRegistrar>,
+    registry: &mut DisplayRegistry<HolderRegistrar>,
     host: &UserHost,
+    snoop: bool,
 ) -> u8 {
     let sig = Signals::new();
     // None when NV_ESC_ALLOC_OS_EVENT failed: then that fd is never polled.
     let rm_fd = session.rm().event_fd();
-    let mut reqs = [NvdpcecRequest::default(); READ_BATCH];
     let mut run_at = 0u64;
     let mut boot_offset = sys::boot_offset_ms();
+    let mut calls = CallLog::new(host.now_ms());
     while !sys::terminated() {
+        let (link_fd, wants_write) = {
+            let mut link = registry.registrar().link.borrow_mut();
+            let failed = link.failure().or_else(|| link.flush().err());
+            if let Some(e) = failed {
+                host.log(Level::Err, format_args!("holder {SOCKET_PATH}: {e}"));
+                return exit::FAILURE;
+            }
+            (link.fd(), link.wants_write())
+        };
         let now = host.now_ms();
-        let ready = match sys::poll2(registry.registrar().dev.fd(), rm_fd, run_at.saturating_sub(now)) {
-            Ok(r) => r,
+        let mut fds = [PollFd::new(link_fd, wants_write), PollFd::new(rm_fd.unwrap_or(-1), false)];
+        match sys::poll_fds(&mut fds, Some(Duration::from_millis(run_at.saturating_sub(now)))) {
+            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 host.log(Level::Err, format_args!("poll: {e}"));
-                return 1;
+                return exit::FAILURE;
             }
-        };
+        }
+        let [holder, rm] = fds;
         let now = host.now_ms();
         let offset = sys::boot_offset_ms();
         if let Some(slept) = sys::slept_ms(boot_offset, offset) {
@@ -164,16 +225,11 @@ fn serve(
             run_at = now;
         }
         boot_offset = offset;
-        if ready.cec_hangup {
-            // The module is going away: exit, and let systemd decide.
-            host.log(Level::Err, format_args!("/dev/nvidia-dp-cec: POLLERR/POLLHUP"));
-            return 1;
-        }
-        if ready.rm_hangup {
+        if rm.hangup() {
             host.log(Level::Err, format_args!("/dev/nvidiactl: POLLERR/POLLHUP"));
-            return 1;
+            return exit::FAILURE;
         }
-        if ready.rm {
+        if rm.readable() {
             let ev = session.rm().drain_events(|h| session.gpu_for_event(h));
             for gpu in ev.dp_irq_targets() {
                 if host.log_enabled(Level::Debug) {
@@ -193,33 +249,30 @@ fn serve(
                 run_at = now;
             }
         }
-        if ready.cec {
-            let batch = match registry.registrar().dev.read_requests(&mut reqs) {
-                Ok(b) => b,
+        if holder.readable() || holder.hangup() {
+            let read = registry.registrar().link.borrow_mut().read();
+            match read {
+                Ok(true) => {}
+                Ok(false) => {
+                    host.log(Level::Err, format_args!("holder {SOCKET_PATH}: hung up (nvidia-dp-cec-holder.service)"));
+                    return exit::FAILURE;
+                }
                 Err(e) => {
-                    host.log(Level::Err, format_args!("/dev/nvidia-dp-cec: read: {e}"));
-                    return 1;
+                    host.log(Level::Err, format_args!("holder {SOCKET_PATH}: read: {e}"));
+                    return exit::FAILURE;
                 }
-            };
-            let mut port = DaemonPort { registry: &mut *registry, session, host };
-            for r in batch {
-                match ctl_dev::request(r) {
-                    Some(q) => port.request(r.id, q),
-                    None => {
-                        if host.log_enabled(Level::Debug) {
-                            host.log(Level::Debug, format_args!("adapter {}: unknown request type {}", r.id, r.type_));
-                        }
-                    }
-                }
-                // A kick, as the CEC callbacks of a kernel driver would.
-                run_at = now;
             }
+            DaemonPort { registry: &mut *registry, session, host }.holder_events(snoop, &sig, boot_offset);
+            // A kick, as the CEC callbacks of a kernel driver would.
+            run_at = now;
         }
         if host.now_ms() >= run_at {
             let d = engine.run(session, &sig, &mut DaemonPort { registry: &mut *registry, session, host }, host);
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }
+        registry.registrar().link.borrow_mut().answer_rm(nvctl::rm_calls().total());
+        calls.tick(host.now_ms(), host);
     }
-    0
+    exit::STOPPED
 }

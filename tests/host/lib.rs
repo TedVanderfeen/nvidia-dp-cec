@@ -5,9 +5,8 @@
 //! that `nvctl.rs` logs through, is compiled but not run: `allow(dead_code)`),
 //! and of the holder's files (design `docs/reports/serio-cec-design.md` §10.1):
 //! `holder_proto.rs`, `pulse8.rs`, `holder.rs`'s state core and
-//! `holder_link.rs`, whose I/O parts are compiled but not run as well.
-//! `build.rs` compiles `uapi_offsets.c` against the uapi header for
-//! `test_uapi`.
+//! `holder_link.rs` (over a socket pair; its connect is compiled but not run).
+//! `build.rs` sets the build id that `holder.rs` reads.
 //! The fakes of the shared interfaces (design §3.1): `fake` (DPCD, `Host`),
 //! `fake_rm` (`RmClient`), `fake_port` (`CecPort`), `fake_registrar`
 //! (`Registrar`).
@@ -86,6 +85,8 @@ mod test_engine;
 #[cfg(test)]
 mod test_holder;
 #[cfg(test)]
+mod test_holder_link;
+#[cfg(test)]
 mod test_holder_proto;
 #[cfg(test)]
 mod test_nvctl;
@@ -103,7 +104,5 @@ mod test_scan;
 mod test_sys;
 #[cfg(test)]
 mod test_tunnel;
-#[cfg(test)]
-mod test_uapi;
 #[cfg(test)]
 mod test_version;

@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-//! `nvidia-dp-cecd`: NVIDIA RM access, display discovery, CEC tunnelling and CEC adapter
-//! registration for nvidia-dp-cec.ko, which only creates the adapters and passes CEC requests
-//! through (design `docs/reports/userspace-only-option.md` §1), plus read-only and debug
-//! commands.
+//! `nvidia-dp-cecd`: CEC over DisplayPort for the NVIDIA driver, without a kernel module (design
+//! `docs/reports/serio-cec-design.md`). One binary, two processes, plus read-only and debug
+//! commands:
 //!
+//! - `hold`: the port holder ([`holder::main`]): one emulated Pulse-Eight dongle per display on a
+//!   pty with the `serport` line discipline, so the in-tree `pulse8-cec` registers its
+//!   `/dev/cecN`. No NVIDIA access.
+//! - `run [--unregister-delay S|never] [--snoop]`: the daemon ([`run::run`]): NVIDIA RM access,
+//!   display discovery, CEC tunnelling, and a holder port per CEC-capable display.
+//! - `resume-barrier`, `status`: the holder's one-shot clients ([`holder::barrier`],
+//!   [`holder::status`]).
 //! - `probe` (default): connected DisplayPort displays, their CEC tunnelling and DRM connector
 //!   ([`cmd::probe`]).
-//! - `run [--unregister-delay S]`: the service ([`run::run`]).
 //! - `bench [MS [S]]`: CPU cost of polling an adapter.
 //! - `test-tx`: one CEC round trip on the first CEC-capable adapter ([`cmd::test_tx`]).
 //!
-//! Exit codes: 0 success, 1 failure while running (or `test-tx`: the TV did not answer), 2 cannot
-//! start or bad usage.
+//! Exit codes: `run`'s are design §7.3 ([`exit`]): 0 stopped, 1 runtime failure, 2 permanent
+//! (bad usage included), 3 holder protocol mismatch, 4 not ready yet. `status`: 4 when no holder
+//! answers. The other commands: 0 success, 1 failure while running (or `test-tx`: the TV did not
+//! answer), 2 cannot start or bad usage.
 //!
 //! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
 //! source. The daemon is the only user of `shared/`, so an unused item, in `shared/` or in the
@@ -24,30 +31,20 @@
 mod shared;
 
 mod cmd;
-mod ctl_dev;
 mod discover;
 mod drm;
+mod exit;
 mod holder;
+mod holder_link;
+mod holder_proto;
 mod host;
 mod nvctl;
 mod port;
+mod pulse8;
 mod registry;
 mod run;
 mod sys;
 mod version;
-
-// The holder protocol, its daemon end and the dongle emulator (design
-// `docs/reports/serio-cec-design.md` §2.6): `todo!()` scaffolds until §12 steps 3 and 5. The
-// `allow`s go once `hold` and `run` reach every item (steps 4 and 5).
-#[allow(dead_code)]
-mod holder_link;
-#[allow(dead_code)]
-mod holder_proto;
-#[allow(dead_code)]
-mod pulse8;
-// The `allow` goes when `run` returns them (§12 step 5).
-#[allow(dead_code)]
-mod exit;
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -68,11 +65,18 @@ Usage: nvidia-dp-cecd [-v] [COMMAND]
 Commands:
   probe   List connected DisplayPort displays and their CEC tunneling
           support (read-only; default)
-  run [--unregister-delay SECONDS]
-          Service: register a CEC adapter with nvidia-dp-cec.ko for each
+  run [--unregister-delay SECONDS|never] [--snoop]
+          Service: open a port in the holder (a /dev/cecN) for each
           CEC-capable display and relay CEC traffic until SIGTERM. A display
-          that stays disconnected for SECONDS (default 5; 0: at once;
-          1000 or more: never) loses its adapter
+          that stays disconnected for SECONDS (default 60; 0: at once;
+          1000 or more, or never: never) loses its port. --snoop: monitor
+          all CEC traffic while an adapter is enabled (debugging)
+  hold    Service: the port holder, which keeps one emulated Pulse-Eight
+          dongle (a /dev/cecN) per display that run asks for
+  resume-barrier
+          After a system resume: wait (at most 2 s) until the re-created
+          /dev/cecN are open again; always exits 0
+  status  Show the holder's protocol, build and ports
   bench [INTERVAL_MS [SECONDS]]
           Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per
           interval (default 20 ms for 30 s) on the first CEC-capable adapter,
@@ -88,7 +92,7 @@ Options:
 
 fn usage_error() -> u8 {
     eprint!("{USAGE}");
-    2
+    exit::PERMANENT
 }
 
 fn main() -> ExitCode {
@@ -100,8 +104,9 @@ fn main() -> ExitCode {
 fn cli(mut args: impl Iterator<Item = String>) -> u8 {
     let mut words = Vec::new();
     let mut options = true;
-    // `run --unregister-delay S` (or `=S`).
+    // `run --unregister-delay S` (or `=S`; `never` as 1000 or more), `run --snoop`.
     let mut unregister_delay: Option<u32> = None;
+    let mut snoop = false;
     while let Some(a) = args.next() {
         if options && a == "--" {
             options = false;
@@ -110,13 +115,16 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
                 Some((_, v)) => Some(v.to_owned()),
                 None => args.next(),
             };
-            match value.and_then(|v| v.parse().ok()) {
+            let seconds = |v: String| if v == "never" { Some(discover::NEVER_UNREGISTER_S) } else { v.parse().ok() };
+            match value.and_then(seconds) {
                 Some(s) => unregister_delay = Some(s),
                 None => {
-                    eprintln!("nvidia-dp-cecd: --unregister-delay needs a number of seconds");
+                    eprintln!("nvidia-dp-cecd: --unregister-delay needs a number of seconds or never");
                     return usage_error();
                 }
             }
+        } else if options && a == "--snoop" {
+            snoop = true;
         } else if options && a.len() > 1 && a.starts_with('-') {
             for c in a.chars().skip(1) {
                 match c {
@@ -139,8 +147,8 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
     let cmd = words.next().unwrap_or("probe");
     let rest: Vec<&str> = words.collect();
     let host = UserHost::new();
-    if unregister_delay.is_some() && cmd != "run" {
-        eprintln!("nvidia-dp-cecd: --unregister-delay is an option of run");
+    if (unregister_delay.is_some() || snoop) && cmd != "run" {
+        eprintln!("nvidia-dp-cecd: --unregister-delay and --snoop are options of run");
         return usage_error();
     }
     match (cmd, rest.as_slice()) {
@@ -161,6 +169,7 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
         ("run", []) => run::run(
             &host,
             unregister_delay.unwrap_or((discover::UNREGISTER_DELAY_MS / 1000) as u32),
+            snoop,
         ),
         (other, []) => {
             host.log(Level::Err, format_args!("unknown command '{other}'"));

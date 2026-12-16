@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-# The daemon (design docs/reports/userspace-only-option.md §1): NVIDIA RM access through
-# /dev/nvidiactl, display discovery, CEC tunnelling and the registration of nvidia-dp-cec.ko's CEC
-# adapters, plus the probe, bench and test-tx commands. No dependencies: the FFI std lacks is
-# hand-written in src/sys.rs (AGENTS.md rule 7).
+# nvidia-dp-cecd (design docs/reports/serio-cec-design.md): the port holder (hold), which keeps
+# one emulated Pulse-Eight dongle per display, and the daemon (run): NVIDIA RM access through
+# /dev/nvidiactl, display discovery, CEC tunnelling and a holder port per CEC-capable display;
+# plus the resume-barrier, status, probe, bench and test-tx commands. No dependencies: the FFI
+# std lacks is hand-written in src/sys.rs (AGENTS.md rule 7).
 # Build: make (dynamic, build/nvidia-dp-cecd) or make static (musl).
 [package]
 name = "nvidia-dp-cecd"

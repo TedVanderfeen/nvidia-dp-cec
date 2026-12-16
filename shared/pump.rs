@@ -51,7 +51,7 @@
 //!         misrouted |= pump.adapter_polled(signalled, ev.any(), &mut a.irq);
 //!         found |= ev.any();
 //!     }
-//!     if a.clock.tx_expired(now) { a.clock.tx_end(); /* tx_done(NVDPCEC_TX_ERROR) */ }
+//!     if a.clock.tx_expired(now) { a.clock.tx_end(); /* tx_done(TX_ERROR) */ }
 //! }
 //! if due.poll { match pump.polled(found, misrouted, irq_log.pending()) { /* log a verdict */ } }
 //! schedule this work at pump.next_wake(now, act_after_this_run);

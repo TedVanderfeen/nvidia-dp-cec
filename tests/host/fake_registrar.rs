@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Fake `Registrar`: records every effect of registration in order, answers the DRM connector
-//! lookup from a table, holds the module's orphaned connector-less adapters for re-attach, and
-//! fails registrations and re-attaches on request.
+//! lookup from a table, and fails registrations on request.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::discover::{Connector, Lookup, NAME_LEN, UNREGISTER_DELAY_MS};
-use crate::shared::dpcd::{DP_CEC_MULTIPLE_LA_CAPABLE, DP_CEC_SNOOPING_CAPABLE};
 use crate::registry::{DisplayRegistry, Registrar};
 use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts};
 use crate::shared::host::{Level, PciAddr};
@@ -37,12 +35,12 @@ pub(crate) fn registry_with_delay(delay: Option<u64>) -> Box<DisplayRegistry<Fak
 /// One effect, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
-    Register { id: AdapterId, serial: u32, gpu: usize, facts: DisplayFacts, name: String, conn: Option<Connector> },
-    /// An orphan without connector info was taken over (`NVDPCEC_ADD_REATTACH_ONLY`).
-    Reattach { id: AdapterId, serial: u32, gpu: usize, name: String },
+    Register { id: AdapterId, serial: u32, gpu: usize, facts: DisplayFacts, name: String },
     /// Registration failed with this errno.
     RegisterFailed { id: AdapterId, err: i32 },
     Unregister { id: AdapterId, serial: u32, idle: bool },
+    /// The holder's `F` for it: forgotten without a close.
+    OpenFailed { id: AdapterId, serial: u32 },
     PhysAddr { id: AdapterId, pa: u16 },
     Received { id: AdapterId, msg: Vec<u8> },
     TxDone { id: AdapterId, status: u32 },
@@ -56,17 +54,10 @@ pub(crate) struct FakeRegistrar {
     /// Lookup answers by (PCI, non-empty EDID); anything else is `Err(Lookup::NotFound)`, as
     /// `drm::find_connector` answers for an unknown EDID, and always for an empty one.
     pub(crate) connectors: BTreeMap<((u32, u32, u32), Vec<u8>), Result<Connector, Lookup>>,
-    /// Lookup answer for every GPU without a DRM card yet (`Err(Lookup::NoDevice)`).
+    /// Lookup answer for every GPU without a DRM card (`Err(Lookup::NoDevice)`).
     pub(crate) no_device: Vec<PciAddr>,
     /// `register` fails with this negative errno while set.
     pub(crate) register_err: Option<i32>,
-    /// The module's orphaned adapters without connector info, by the facts they were registered
-    /// with; `reattach` takes one whose PCI address, display id and CEC caps match.
-    pub(crate) orphans: Vec<DisplayFacts>,
-    /// `reattach` fails with this negative errno while set.
-    pub(crate) reattach_err: Option<i32>,
-    /// Number of `reattach` calls.
-    pub(crate) reattaches: std::cell::Cell<u32>,
     /// Number of `find_connector` calls.
     pub(crate) lookups: std::cell::Cell<u32>,
     /// Log messages so far.
@@ -97,6 +88,11 @@ impl FakeRegistrar {
     pub(crate) fn logged(&self, level: Level, text: &str) -> bool {
         self.logs.borrow().iter().any(|(l, m)| *l == level && m.contains(text))
     }
+
+    /// Takes `a` off the live list, checking it is the registered one.
+    fn take_live(&mut self, a: &FakeAdapter) {
+        assert_eq!(self.live.remove(&a.id.0.get()), Some(a.serial), "dropping an adapter that is not registered");
+    }
 }
 
 impl Registrar for FakeRegistrar {
@@ -114,7 +110,7 @@ impl Registrar for FakeRegistrar {
         self.connectors.get(&((pci.domain, pci.bus, pci.devfn), edid.to_vec())).copied().unwrap_or(Err(Lookup::NotFound))
     }
 
-    fn register(&mut self, id: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN], conn: Option<&Connector>) -> Result<FakeAdapter, i32> {
+    fn register(&mut self, id: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN]) -> Result<FakeAdapter, i32> {
         if let Some(err) = self.register_err {
             self.effects.push(Effect::RegisterFailed { id, err });
             return Err(err);
@@ -124,34 +120,18 @@ impl Registrar for FakeRegistrar {
         let end = name.iter().position(|&b| b == 0).expect("name is NUL-terminated");
         let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
         self.live.insert(id.0.get(), self.serial);
-        self.effects.push(Effect::Register { id, serial: self.serial, gpu, facts: *d, name, conn: conn.copied() });
+        self.effects.push(Effect::Register { id, serial: self.serial, gpu, facts: *d, name });
         Ok(FakeAdapter { id, serial: self.serial, io: RefCell::default() })
     }
 
-    fn reattach(&mut self, id: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN]) -> Result<Option<FakeAdapter>, i32> {
-        self.reattaches.set(self.reattaches.get() + 1);
-        if let Some(err) = self.reattach_err {
-            return Err(err);
-        }
-        // As the module: the key (PCI, display id) and the caps it registers from (snooping,
-        // multiple LA) must be equal; the identity only reaches the status text.
-        let caps = |f: &DisplayFacts| f.cec_cap & (DP_CEC_SNOOPING_CAPABLE | DP_CEC_MULTIPLE_LA_CAPABLE);
-        let Some(i) = self.orphans.iter().position(|o| o.pci == d.pci && o.display_id == d.display_id && caps(o) == caps(d)) else {
-            return Ok(None);
-        };
-        self.orphans.remove(i);
-        assert!(!self.live.contains_key(&id.0.get()), "adapter {} registered twice", id.0.get());
-        self.serial += 1;
-        let end = name.iter().position(|&b| b == 0).expect("name is NUL-terminated");
-        let name = String::from_utf8(name[..end].to_vec()).expect("name is UTF-8");
-        self.live.insert(id.0.get(), self.serial);
-        self.effects.push(Effect::Reattach { id, serial: self.serial, gpu, name });
-        Ok(Some(FakeAdapter { id, serial: self.serial, io: RefCell::default() }))
+    fn unregister(&mut self, a: FakeAdapter, idle: bool) {
+        self.take_live(&a);
+        self.effects.push(Effect::Unregister { id: a.id, serial: a.serial, idle });
     }
 
-    fn unregister(&mut self, a: FakeAdapter, idle: bool) {
-        assert_eq!(self.live.remove(&a.id.0.get()), Some(a.serial), "unregistering an adapter that is not registered");
-        self.effects.push(Effect::Unregister { id: a.id, serial: a.serial, idle });
+    fn open_failed(&mut self, a: FakeAdapter) {
+        self.take_live(&a);
+        self.effects.push(Effect::OpenFailed { id: a.id, serial: a.serial });
     }
 
     fn set_phys_addr(&mut self, a: &FakeAdapter, pa: u16) {

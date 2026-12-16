@@ -201,7 +201,7 @@ impl Role {
 }
 
 impl TxStatus {
-    /// The engine's `NVDPCEC_TX_*` values: OK 0, ERROR 1, NACK 2.
+    /// The engine's `tunnel::TX_*` values: OK 0, ERROR 1, NACK 2.
     fn byte(self) -> u8 {
         match self {
             TxStatus::Ok => 0,

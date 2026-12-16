@@ -12,16 +12,18 @@ use crate::fake::{rm, Fake, FakeHost, NACK};
 use crate::fake_port::{FakePort, RegistryPort, Report};
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
-use crate::discover::{CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
+use crate::discover::UNREGISTER_DELAY_MS;
 use crate::registry::DisplayRegistry;
 use crate::shared::aux::AuxError;
 use crate::shared::dpcd::*;
-use crate::shared::engine::{adapter_release, adapter_request, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals};
+use crate::shared::engine::{
+    adapter_release, adapter_request, adapter_transmit, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals,
+};
 use crate::shared::host::{Level, PciAddr};
 use crate::shared::pump::{IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
 use crate::shared::rm::session::Session;
 use crate::shared::rm::EventKind;
-use crate::shared::uapi::{NVDPCEC_TX_ERROR, NVDPCEC_TX_OK};
+use crate::shared::tunnel::{TX_ERROR, TX_OK};
 
 const TV: u32 = 0x0100;
 const TV2: u32 = 0x0200;
@@ -122,10 +124,18 @@ impl Rig {
         self.port.id_of(PCI, display_id).expect("the display has an adapter")
     }
 
-    fn request(&mut self, display_id: u32, req: Request<'_>) -> Result<(), AuxError> {
+    fn request(&mut self, display_id: u32, req: Request) -> Result<(), AuxError> {
         let id = self.id(display_id);
         let mut io = self.port.io(id).unwrap();
         adapter_request(&self.s, 0, display_id, &mut io, req, &self.host)
+    }
+
+    /// The framework's transmit of `msg` with `attempts` on `display_id`'s adapter, never
+    /// cancelled; whether it was sent.
+    fn transmit(&mut self, display_id: u32, attempts: u8, msg: &[u8]) -> Result<bool, AuxError> {
+        let id = self.id(display_id);
+        let mut io = self.port.io(id).unwrap();
+        adapter_transmit(&self.s, 0, display_id, &mut io, msg, attempts, || false, &self.host)
     }
 
     /// Enables tunnelling of `display_id` with logical address 4.
@@ -142,7 +152,7 @@ impl Rig {
     }
 
     /// A CEC framework request on display [`TV`]'s registered adapter `id`.
-    fn registry_request(&self, reg: &DisplayRegistry<FakeRegistrar>, id: u32, req: Request<'_>) -> Result<(), AuxError> {
+    fn registry_request(&self, reg: &DisplayRegistry<FakeRegistrar>, id: u32, req: Request) -> Result<(), AuxError> {
         let a = reg.adapter(AdapterId::new(id).unwrap()).expect("adapter registered");
         adapter_request(&self.s, 0, TV, &mut a.io.borrow_mut(), req, &self.host)
     }
@@ -255,7 +265,7 @@ fn transmit_result_is_reported_once() {
     r.run();
     r.enable(TV);
     r.host.set_now(100);
-    r.request(TV, Request::Transmit { attempts: 0, msg: &[0x40, 0x04] }).unwrap();
+    r.transmit(TV, 0, &[0x40, 0x04]).unwrap();
     assert!(r.host.logged(Level::Debug, "display 0x100: tx 40:04 (0 attempts)"));
     // at least one attempt, buffer then info
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
@@ -263,11 +273,11 @@ fn transmit_result_is_reported_once() {
     assert_eq!(r.run_at(100), POLL_MS);
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(100 + POLL_MS);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_OK]);
+    assert_eq!(r.tx_done(), [TX_OK]);
     // no transmit pending any more: a later result is not reported
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(100 + 2 * STATE_CHECK_MS);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_OK]);
+    assert_eq!(r.tx_done(), [TX_OK]);
 }
 
 #[test]
@@ -276,11 +286,11 @@ fn transmit_without_result_times_out() {
     r.run();
     r.enable(TV);
     r.host.set_now(100);
-    r.request(TV, Request::Transmit { attempts: 3, msg: &[0x40, 0x04] }).unwrap();
+    r.transmit(TV, 3, &[0x40, 0x04]).unwrap();
     r.run_at(100 + TX_TIMEOUT_MS);
     assert!(r.tx_done().is_empty());
     r.run_at(101 + TX_TIMEOUT_MS);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_ERROR]);
+    assert_eq!(r.tx_done(), [TX_ERROR]);
     assert!(r.host.logged(Level::Warn, "GPU 0000:01:00.0 display 0x100: no transmit result from the adapter"));
 }
 
@@ -289,14 +299,14 @@ fn disable_with_a_transmit_pending_fails_it_from_the_next_run() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.request(TV, Request::Transmit { attempts: 1, msg: &[0x40, 0x04] }).unwrap();
+    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
     r.request(TV, Request::Enable(false)).unwrap();
     assert!(r.tx_done().is_empty());
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
     r.run_at(1);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_ERROR]);
+    assert_eq!(r.tx_done(), [TX_ERROR]);
     r.run_at(2);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_ERROR]);
+    assert_eq!(r.tx_done(), [TX_ERROR]);
 }
 
 #[test]
@@ -304,11 +314,34 @@ fn a_new_transmit_ends_the_pending_one_silently() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.request(TV, Request::Transmit { attempts: 1, msg: &[0x40, 0x04] }).unwrap();
-    r.request(TV, Request::Transmit { attempts: 1, msg: &[0x40, 0x8f] }).unwrap();
+    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
+    r.transmit(TV, 1, &[0x40, 0x8f]).unwrap();
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(POLL_MS);
-    assert_eq!(r.tx_done(), [NVDPCEC_TX_OK]);
+    assert_eq!(r.tx_done(), [TX_OK]);
+}
+
+#[test]
+fn a_transmit_cancelled_after_its_buffer_is_never_sent_nor_reported() {
+    // The holder's K (or a resume) seen between the TX buffer and the SEND write (R7).
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
+    let id = r.id(TV);
+    let sent = {
+        let mut io = r.port.io(id).unwrap();
+        adapter_transmit(&r.s, 0, TV, &mut io, &[0x40, 0x8f], 1, || true, &r.host).unwrap()
+    };
+    assert!(!sent);
+    // The new frame is in the buffer, but the SEND write is the first transmit's.
+    assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_TX_MESSAGE_BUFFER), f.at(DP_CEC_TX_MESSAGE_BUFFER + 1))), (0x40, 0x8f));
+    assert_eq!(r.dpcd(TV, |f| f.writes.iter().filter(|w| w.0 == DP_CEC_TX_MESSAGE_INFO).count()), 1);
+    // Nothing is pending: neither the first transmit's result nor a timeout is reported.
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert!(r.tx_done().is_empty());
 }
 
 #[test]
@@ -627,7 +660,7 @@ fn release_idles_the_adapter_and_a_new_registration_takes_over() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.request(TV, Request::Transmit { attempts: 1, msg: &[0x40, 0x04] }).unwrap();
+    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
     let old = r.id(TV);
     {
         let mut io = r.port.io(old).unwrap();
@@ -667,19 +700,12 @@ fn effects(reg: &mut DisplayRegistry<FakeRegistrar>) -> Vec<Effect> {
 }
 
 #[test]
-fn registry_registers_once_the_connector_is_known_and_unregisters_a_gone_display() {
+fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     let mut reg = registry();
-    // No DRM connector has the EDID yet: nothing registered, the registry's rescan request is
-    // the next run.
-    assert_eq!(r.run_registry(&mut reg, 0), CONNECTOR_RESCAN_MS);
-    assert_eq!(effects(&mut reg), []);
-    // nvidia-drm has read the EDID by the requested scan.
     reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
-    assert_eq!(r.run_registry(&mut reg, CONNECTOR_RESCAN_MS), RESCAN_MS);
-    assert!(
-        matches!(&effects(&mut reg)[..], [Effect::Register { gpu: 0, conn: Some(_), name, .. }] if name == "NVIDIA DP-1")
-    );
+    assert_eq!(r.run_registry(&mut reg, 0), RESCAN_MS);
+    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { gpu: 0, name, .. }] if name == "NVIDIA DP-1"));
     r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
 
     // Unplugged: the adapter is still serviced during the unregister delay.
@@ -711,29 +737,22 @@ fn registry_registers_once_the_connector_is_known_and_unregisters_a_gone_display
 }
 
 #[test]
-fn registry_late_connector_moves_the_engine_to_the_new_adapter() {
+fn registry_late_connector_keeps_the_adapter_the_engine_services() {
+    // R1: registered without a DRM connector at once, and kept when one shows up later.
     let mut r = Rig::new(vec![cec_display(TV)]);
     let mut reg = registry();
     r.run_registry(&mut reg, 0);
-    // No connector within the wait: registered without connector info, and enabled.
-    r.run_registry(&mut reg, CONNECTOR_WAIT_MS);
-    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { conn: None, .. }]));
+    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { name, .. }] if name == "NVIDIA DP 0x100"));
     r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
     r.registry_request(&reg, 1, Request::LogAddrMask(1 << 4)).unwrap();
 
-    // The connector shows up: the next scan registers the display again, under id 2.
     reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
-    let t = CONNECTOR_WAIT_MS + RESCAN_MS;
+    r.sig.hotplug();
+    let t = RESCAN_MS;
     r.run_registry(&mut reg, t);
-    assert!(matches!(
-        &effects(&mut reg)[..],
-        [Effect::Unregister { serial: 1, idle: true, .. }, Effect::Register { id, conn: Some(_), .. }] if id.0.get() == 2
-    ));
-    assert!(reg.adapter(AdapterId::new(1).unwrap()).is_none());
+    assert_eq!(effects(&mut reg), []);
 
-    // The framework enables the new adapter; what the TV sends reaches it.
-    r.registry_request(&reg, 2, Request::Enable(true)).unwrap();
-    r.registry_request(&reg, 2, Request::LogAddrMask(1 << 4)).unwrap();
+    // What the TV sends reaches the same adapter.
     r.dpcd(TV, |f| {
         f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
         f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
@@ -742,7 +761,7 @@ fn registry_late_connector_moves_the_engine_to_the_new_adapter() {
     });
     let at = r.sig.dp_irq(0, TV, t + 100);
     r.run_registry(&mut reg, at);
-    assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(2).unwrap(), msg: vec![0x04, 0x8f] }]);
+    assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(1).unwrap(), msg: vec![0x04, 0x8f] }]);
 }
 
 #[test]
@@ -784,7 +803,7 @@ fn disable_failures_on_a_gone_display_are_debug_and_the_rest_warnings() {
         assert_eq!(req.failure_level(true), Level::Debug, "{req:?}");
         assert_eq!(req.failure_level(false), Level::Warn, "{req:?} on a connected display");
     }
-    for req in [Request::Enable(true), Request::MonitorAll(true), Request::LogAddrMask(0x8010), Request::Transmit { attempts: 1, msg: &[0x40, 0x04] }] {
+    for req in [Request::Enable(true), Request::MonitorAll(true), Request::LogAddrMask(0x8010)] {
         assert_eq!(req.failure_level(true), Level::Warn, "{req:?}");
         assert_eq!(req.failure_level(false), Level::Warn, "{req:?}");
     }

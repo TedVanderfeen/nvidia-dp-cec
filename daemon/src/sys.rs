@@ -36,9 +36,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-// The holder's items carry `#[allow(dead_code)]` until `hold` reaches them (serio design §12
-// step 4); the daemon builds with `#![deny(dead_code)]`.
-
 /// `O_RDWR` (`asm-generic/fcntl.h`; x86_64 and aarch64, glibc and musl alike).
 const O_RDWR: c_int = 0o2;
 /// `O_NOCTTY` (`asm-generic/fcntl.h`): a tty opened by the holder, a session leader under
@@ -323,7 +320,8 @@ impl PollFd {
         self.revents & POLLIN != 0
     }
 
-    /// `POLLOUT`.
+    /// `POLLOUT`. Only `tests/host/test_sys.rs` asks: both loops write what waits on every
+    /// iteration anyway.
     #[allow(dead_code)]
     pub(crate) fn writable(&self) -> bool {
         self.revents & POLLOUT != 0
@@ -346,28 +344,6 @@ pub(crate) fn poll_fds(fds: &mut [PollFd], timeout: Option<Duration>) -> io::Res
         return Err(io::Error::last_os_error());
     }
     Ok(n as usize)
-}
-
-/// What [`poll2`] found.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Ready {
-    /// The control device is readable.
-    pub(crate) cec: bool,
-    /// The control device reports an error or hang-up (`POLLERR`/`POLLHUP`/`POLLNVAL`).
-    pub(crate) cec_hangup: bool,
-    /// The RM event fd is readable.
-    pub(crate) rm: bool,
-    /// The RM event fd reports an error or hang-up.
-    pub(crate) rm_hangup: bool,
-}
-
-/// [`poll_fds`] for `POLLIN` on `cec` and, when given, `rm` (an RM fd without armed OS events
-/// is never polled), for at most `timeout_ms`.
-pub(crate) fn poll2(cec: RawFd, rm: Option<RawFd>, timeout_ms: u64) -> io::Result<Ready> {
-    let mut fds = [PollFd::new(cec, false), PollFd::new(rm.unwrap_or(-1), false)];
-    poll_fds(&mut fds, Some(Duration::from_millis(timeout_ms)))?;
-    let [c, r] = fds;
-    Ok(Ready { cec: c.readable(), cec_hangup: c.hangup(), rm: r.readable(), rm_hangup: r.hangup() })
 }
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
@@ -407,7 +383,6 @@ pub(crate) fn terminated() -> bool {
 /// inherits it and no signal reaches it before `f` runs. A SIGTERM for the process then never
 /// ends a port reader's `read()` (its port would die) or the PA worker's ioctl (serio design
 /// §2.2); the freezer still ends both, since its wake-up is no signal.
-#[allow(dead_code)]
 pub(crate) fn spawn_signals_blocked<F, T>(name: String, f: F) -> io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -446,7 +421,6 @@ pub(crate) fn rusage_self() -> io::Result<Rusage> {
 }
 
 /// A pty (serio design §2.2). Both ends are close-on-exec and opened with `O_NOCTTY`.
-#[allow(dead_code)]
 pub(crate) struct Pty {
     /// Non-blocking: the holder's main thread never blocks on it.
     pub(crate) master: File,
@@ -456,7 +430,6 @@ pub(crate) struct Pty {
     pub(crate) index: u32,
 }
 
-#[allow(dead_code)]
 impl Pty {
     /// `posix_openpt()`, `unlockpt()`, `TIOCGPTN`, then opens `/dev/pts/N`.
     pub(crate) fn open() -> io::Result<Self> {
@@ -511,7 +484,6 @@ pub(crate) fn serio_tag(pts: u32) -> Option<(u8, u8)> {
 /// Opens a `/dev/cecN` node to keep (serio design §2.5), close-on-exec and non-blocking: on a
 /// blocking fd `CEC_ADAP_S_PHYS_ADDR` also waits for the logical-address claim
 /// (`cec_adap_s_phys_addr()`), whose polls the holder itself answers.
-#[allow(dead_code)]
 pub(crate) fn open_cec(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(path)
 }
@@ -519,7 +491,6 @@ pub(crate) fn open_cec(path: &Path) -> io::Result<File> {
 /// `CEC_ADAP_S_PHYS_ADDR` with `pa` on the kept fd [`open_cec`] returned. It blocks until
 /// `pulse8-cec`'s commands for it are answered; on an adapter that has gone it fails with
 /// `ENODEV` at once (`cec_is_registered()`).
-#[allow(dead_code)]
 pub(crate) fn cec_set_phys_addr(node: &File, pa: u16) -> io::Result<()> {
     let mut v = pa;
     // SAFETY: CEC_ADAP_S_PHYS_ADDR reads a __u16.
@@ -527,28 +498,18 @@ pub(crate) fn cec_set_phys_addr(node: &File, pa: u16) -> io::Result<()> {
 }
 
 /// inotify event bits (`uapi/linux/inotify.h`; glibc and musl `sys/inotify.h`).
-#[allow(dead_code)]
 pub(crate) const IN_ATTRIB: u32 = 0x0000_0004;
-#[allow(dead_code)]
 pub(crate) const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-#[allow(dead_code)]
 pub(crate) const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
-#[allow(dead_code)]
 pub(crate) const IN_OPEN: u32 = 0x0000_0020;
-#[allow(dead_code)]
 pub(crate) const IN_MOVED_TO: u32 = 0x0000_0080;
-#[allow(dead_code)]
 pub(crate) const IN_CREATE: u32 = 0x0000_0100;
-#[allow(dead_code)]
 pub(crate) const IN_DELETE: u32 = 0x0000_0200;
 /// The queue overflowed: events were lost (the event's watch is -1).
-#[allow(dead_code)]
 pub(crate) const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 /// The watch is gone: removed, or its file deleted or unmounted. Its last event.
-#[allow(dead_code)]
 pub(crate) const IN_IGNORED: u32 = 0x0000_8000;
 /// `inotify_add_watch()` flag: fail unless the path is a directory.
-#[allow(dead_code)]
 pub(crate) const IN_ONLYDIR: u32 = 0x0100_0000;
 
 /// The read buffer of [`Inotify`]: one read needs room for `size_of::<inotify_event>() +
@@ -556,18 +517,15 @@ pub(crate) const IN_ONLYDIR: u32 = 0x0100_0000;
 const INOTIFY_BUF: usize = 4096;
 
 /// An inotify watch descriptor.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Watch(pub(crate) c_int);
 
 /// One inotify fd (serio design §2.5), non-blocking and close-on-exec, with its read buffer.
-#[allow(dead_code)]
 pub(crate) struct Inotify {
     file: File,
     buf: Box<[u8]>,
 }
 
-#[allow(dead_code)]
 impl Inotify {
     /// `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)`.
     pub(crate) fn new() -> io::Result<Self> {
@@ -619,7 +577,6 @@ impl Inotify {
 }
 
 /// One inotify event.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InotifyEvent<'a> {
     pub(crate) watch: Watch,
@@ -630,14 +587,12 @@ pub(crate) struct InotifyEvent<'a> {
 }
 
 /// The events of one inotify read ([`inotify_events`]).
-#[allow(dead_code)]
 pub(crate) struct InotifyEvents<'a> {
     rest: &'a [u8],
 }
 
 /// The events in `buf`, what one `read()` of an inotify fd returned: whole `struct
 /// inotify_event`s, each followed by its NUL-padded name.
-#[allow(dead_code)]
 pub(crate) fn inotify_events(buf: &[u8]) -> InotifyEvents<'_> {
     InotifyEvents { rest: buf }
 }
@@ -665,7 +620,6 @@ impl<'a> Iterator for InotifyEvents<'a> {
 /// `sd_notify(0, state)` without libsystemd (`sd_notify(3)`; serio design §7.1): `state`, such as
 /// `READY=1` or `STOPPING=1`, as one datagram to the socket in `$NOTIFY_SOCKET`. Nothing when the
 /// variable is unset (not started by systemd as `Type=notify`).
-#[allow(dead_code)]
 pub(crate) fn sd_notify(state: &str) -> io::Result<()> {
     match env::var_os("NOTIFY_SOCKET") {
         Some(addr) => notify_socket(&addr, state),
@@ -676,7 +630,6 @@ pub(crate) fn sd_notify(state: &str) -> io::Result<()> {
 /// [`sd_notify`] to `addr`, in `$NOTIFY_SOCKET`'s form: an `AF_UNIX` path, or `@` and an
 /// abstract name. `ErrorKind::Unsupported` for anything else (systemd's `vsock:` form is for
 /// guests of a VM).
-#[allow(dead_code)]
 pub(crate) fn notify_socket(addr: &OsStr, state: &str) -> io::Result<()> {
     let to = match addr.as_bytes() {
         [b'/', ..] => SocketAddr::from_pathname(addr)?,

@@ -13,23 +13,115 @@
 //!
 //! The service starts while nvidia-modprobe may still be creating the device nodes
 //! (`/dev/nvidiactl`, then each `/dev/nvidiaN`): with a [`NodeWait`] budget, every node the RM
-//! set-up opens is retried while it doesn't exist yet ([`NodeWait::open`]).
+//! set-up opens is retried while it doesn't exist yet ([`NodeWait::open`]). A failed open says
+//! whether it is permanent or worth a restart ([`OpenError`], serio design §7.3).
+//!
+//! Every `NV_ESC_RM_CONTROL` that returns is counted by kind ([`rm_calls`], serio design §6.2):
+//! `run -v` logs them per minute, and the holder's daemon gate waits for one (§3.3).
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::cmd::Card;
+use crate::exit;
 use crate::host::{log, UserHost};
 use crate::shared::attach::MAX_GPUS;
 use crate::shared::host::{Host, Level, PciAddr};
-use crate::shared::rm::abi::{Nvos00Params, Nvos54Params, Nvos64Params, RmParams, NV_OK};
+use crate::shared::rm::abi::{
+    Nvos00Params, Nvos54Params, Nvos64Params, RmParams, SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL,
+    NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, NV_OK,
+};
 use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient, EINTR};
-use crate::shared::uapi::{ioc, IOC_READ, IOC_WRITE};
 use crate::sys;
 use crate::version::driver_version;
+
+// asm-generic/ioctl.h encoding (x86_64, arm64): dir << 30 | size << 16 | type << 8 | nr.
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+/// `_IOC(dir, ty, nr, size)`.
+const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
+    (dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | nr
+}
+
+/// Why [`IoctlRm::open`] failed (logged), as `run`'s exit code says it (serio design §7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// A SIGINT or SIGTERM ended the wait for the device nodes.
+    Stopped,
+    /// This system can't be served: no NVIDIA driver, a driver older than
+    /// [`MIN_DRIVER_MAJOR`] or with an RM ABI the daemon doesn't know, no NVIDIA GPU listed.
+    Permanent,
+    /// Not ready yet: a device node still missing after the wait (or refused by a cgroup device
+    /// rule made before the driver registered its major), the GPU attach or the RM client failed.
+    Transient,
+}
+
+impl OpenError {
+    /// `run`'s exit code.
+    pub(crate) fn exit_code(self) -> u8 {
+        match self {
+            OpenError::Stopped => exit::STOPPED,
+            OpenError::Permanent => exit::PERMANENT,
+            OpenError::Transient => exit::TRANSIENT,
+        }
+    }
+}
+
+/// The RM controls counted by kind ([`rm_calls`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RmCalls {
+    /// `NV0073_CTRL_CMD_DP_AUXCH_CTRL`: one per AUX transaction.
+    pub(crate) aux: u64,
+    /// `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` of the running branch.
+    pub(crate) connect_state: u64,
+    /// `NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2`.
+    pub(crate) edid: u64,
+    /// Every other control.
+    pub(crate) other: u64,
+}
+
+impl RmCalls {
+    pub(crate) fn total(&self) -> u64 {
+        self.aux + self.connect_state + self.edid + self.other
+    }
+
+    /// The calls since `earlier`, a reading of the same counters.
+    pub(crate) fn since(&self, earlier: &RmCalls) -> RmCalls {
+        RmCalls {
+            aux: self.aux.wrapping_sub(earlier.aux),
+            connect_state: self.connect_state.wrapping_sub(earlier.connect_state),
+            edid: self.edid.wrapping_sub(earlier.edid),
+            other: self.other.wrapping_sub(earlier.other),
+        }
+    }
+}
+
+/// Which of [`RmCalls`]' counters control `cmd` goes to: 0 AUX, 1 connect state, 2 EDID, 3
+/// other. `connect_state` is the running branch's `GET_CONNECT_STATE` id (`SystemCtrl`).
+pub(crate) fn call_kind(cmd: u32, connect_state: u32) -> usize {
+    match cmd {
+        NV0073_CTRL_CMD_DP_AUXCH_CTRL => 0,
+        NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2 => 2,
+        c if c == connect_state => 1,
+        _ => 3,
+    }
+}
+
+/// The counters of [`call_kind`]'s kinds; one process, one RM client at a time.
+static CALLS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// The running branch's `GET_CONNECT_STATE` id, set by [`IoctlRm::open`].
+static CONNECT_STATE_CMD: AtomicU32 = AtomicU32::new(0);
+
+/// The RM controls that returned since the start, by kind.
+pub(crate) fn rm_calls() -> RmCalls {
+    let get = |i: usize| CALLS[i].load(Ordering::Relaxed);
+    RmCalls { aux: get(0), connect_state: get(1), edid: get(2), other: get(3) }
+}
 
 /// The oldest driver branch whose ioctl ABI matches (module documentation).
 pub(crate) const MIN_DRIVER_MAJOR: u32 = 535;
@@ -105,6 +197,16 @@ impl NodeWait {
 fn open_failed(path: &str, e: &io::Error) {
     if e.kind() != io::ErrorKind::Interrupted {
         log(Level::Err, format_args!("{path}: {e}"));
+    }
+}
+
+/// [`open_failed`] for a device node of [`IoctlRm::open`]: a stop, or not there yet.
+fn node_failed(path: &str, e: &io::Error) -> OpenError {
+    open_failed(path, e);
+    if e.kind() == io::ErrorKind::Interrupted {
+        OpenError::Stopped
+    } else {
+        OpenError::Transient
     }
 }
 
@@ -276,7 +378,9 @@ impl Calls {
             params_size: size_of::<P>() as u32,
             status: 0,
         };
-        match nv_ioctl(self.ctl, NV_ESC_RM_CONTROL, &mut p) {
+        let res = nv_ioctl(self.ctl, NV_ESC_RM_CONTROL, &mut p);
+        CALLS[call_kind(cmd, CONNECT_STATE_CMD.load(Ordering::Relaxed))].fetch_add(1, Ordering::Relaxed);
+        match res {
             Ok(()) => p.status,
             Err(e) => {
                 log(Level::Err, format_args!("RM control {cmd:#010x}: ioctl failed: {e}"));
@@ -352,7 +456,7 @@ impl IoctlRm {
     /// Opens the RM (module documentation); `events`: also set up OS events (`run`). Missing
     /// device nodes are waited for as `wait` says, here and in [`RmClient::open_gpu`]; a SIGINT or
     /// SIGTERM ends the wait. Failures are logged, except a stop.
-    pub(crate) fn open(host: &UserHost, events: bool, wait: NodeWait) -> Result<Self, ()> {
+    pub(crate) fn open(host: &UserHost, events: bool, wait: NodeWait) -> Result<Self, OpenError> {
         let mut wait = wait;
         let (version, major) = read_driver_version(host, &mut wait)?;
         if major < MIN_DRIVER_MAJOR {
@@ -360,12 +464,13 @@ impl IoctlRm {
                 Level::Err,
                 format_args!("NVIDIA driver {version} is too old: {MIN_DRIVER_MAJOR} or newer is required"),
             );
-            return Err(());
+            return Err(OpenError::Permanent);
         }
+        CONNECT_STATE_CMD.store(SystemCtrl::for_major(major).get_connect_state, Ordering::Relaxed);
         const CTL: &str = "/dev/nvidiactl";
         let ctl = wait
             .open(host, &sys::terminated, CTL, || OpenOptions::new().read(true).write(true).open(CTL))
-            .map_err(|e| open_failed(CTL, &e))?;
+            .map_err(|e| node_failed(CTL, &e))?;
         let fd = ctl.as_raw_fd();
 
         let mut ver = NvIoctlRmApiVersion {
@@ -377,12 +482,13 @@ impl IoctlRm {
         let checked = nv_ioctl(fd, NV_ESC_CHECK_VERSION_STR, &mut ver);
         if checked.is_err() || ver.reply != NV_RM_API_VERSION_REPLY_RECOGNIZED {
             host.log(Level::Err, format_args!("RM API version check for {version} failed"));
-            return Err(());
+            return Err(OpenError::Permanent);
         }
 
         let mut infos = [NO_CARD; MAX_GPUS];
         nv_ioctl(fd, NV_ESC_CARD_INFO, &mut infos).map_err(|e| {
             host.log(Level::Err, format_args!("card info: {e}"));
+            OpenError::Permanent
         })?;
         let listed = infos.iter().filter(|c| c.valid != 0);
         let minors: Vec<u32> = listed.clone().map(|c| c.minor_number).collect();
@@ -400,13 +506,14 @@ impl IoctlRm {
             .collect();
         if cards.is_empty() {
             host.log(Level::Err, format_args!("no NVIDIA GPU found"));
-            return Err(());
+            return Err(OpenError::Permanent);
         }
 
         let mut ids: Vec<u32> = cards.iter().map(|c| c.gpu_id).collect();
         nv_ioctl_raw(fd, NV_ESC_ATTACH_GPUS_TO_FD, ids.as_mut_ptr().cast(), ids.len() * size_of::<u32>()).map_err(
             |e| {
                 host.log(Level::Err, format_args!("attach GPUs: {e}"));
+                OpenError::Transient
             },
         )?;
 
@@ -424,7 +531,7 @@ impl IoctlRm {
         let res = nv_ioctl(fd, NV_ESC_RM_ALLOC, &mut client);
         if res.is_err() || client.status != NV_OK {
             host.log(Level::Err, format_args!("RM client alloc failed (status {:#x})", client.status));
-            return Err(());
+            return Err(OpenError::Transient);
         }
         let mut rm = IoctlRm {
             ctl,
@@ -545,24 +652,25 @@ impl Drained {
 }
 
 /// The driver version from the first line of `/proc/driver/nvidia/version`, waited for as `wait`
-/// says; failures logged, except a stop.
-fn read_driver_version(host: &UserHost, wait: &mut NodeWait) -> Result<(String, u32), ()> {
+/// says; failures logged, except a stop. Still missing after the wait: no NVIDIA driver, which a
+/// restart doesn't change.
+fn read_driver_version(host: &UserHost, wait: &mut NodeWait) -> Result<(String, u32), OpenError> {
     const PATH: &str = "/proc/driver/nvidia/version";
     let mut line = String::new();
     let read = wait.open(host, &sys::terminated, PATH, || File::open(PATH)).and_then(|f| BufReader::new(f).read_line(&mut line));
     match read {
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(()),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(OpenError::Stopped),
         Err(e) => {
             host.log(Level::Err, format_args!("cannot read {PATH} (is the NVIDIA driver loaded?): {e}"));
-            return Err(());
+            return Err(OpenError::Permanent);
         }
     }
     match driver_version(&line) {
         Some((v, major)) if v.len() < NV_RM_API_VERSION_STRING_LENGTH => Ok((v.to_owned(), major)),
         _ => {
             host.log(Level::Err, format_args!("cannot parse the driver version from {PATH}"));
-            Err(())
+            Err(OpenError::Permanent)
         }
     }
 }

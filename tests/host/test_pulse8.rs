@@ -141,12 +141,16 @@ fn replays_the_round_2_rig_start() {
     let mut events = Vec::new();
     for line in R2_RIG_START.lines() {
         if let Some(r) = line.strip_prefix("tx result ") {
-            let seq = fw.tx_in_flight().expect("a transmit in flight");
+            // The seq of the last transmit the firmware passed on.
+            let seq: u8 = events
+                .iter()
+                .rev()
+                .find_map(|e: &String| e.strip_prefix("Transmit { seq: ")?.split(',').next()?.parse().ok())
+                .expect("a transmit in flight");
             let mut out = Vec::new();
             assert!(fw.tx_result(seq, status(r.parse().unwrap()), &mut out));
             // The driver's code, in hex: 0x10 acknowledged, 0x12 not acknowledged.
             events.push(format!("result {:02x?}", driver_read(&out)));
-            assert_eq!(fw.tx_in_flight(), None);
             continue;
         }
         let (cmd, want) = line.split_once("] <- ").unwrap();
@@ -268,12 +272,10 @@ fn transmit_results_map_to_the_drivers_codes() {
 fn exactly_one_result_per_transmit() {
     let mut fw = Firmware::new();
     let first = transmit(&mut fw, &[0x44], false);
-    assert_eq!(fw.tx_in_flight(), Some(first));
     assert_eq!(result(&mut fw, first.wrapping_add(1), TxStatus::Ok), None);
     assert_eq!(result(&mut fw, first, TxStatus::Nack), Some(0x12));
     // A second result for the same transmit (the holder's bound, then the daemon's).
     assert_eq!(result(&mut fw, first, TxStatus::Ok), None);
-    assert_eq!(fw.tx_in_flight(), None);
     // A transmit that replaces one still in flight: the old one's result is late.
     let a = transmit(&mut fw, &[0x44], false);
     let b = transmit(&mut fw, &[0x40, 0x8f], false);
@@ -292,7 +294,8 @@ fn reset_keeps_the_sequence_counter() {
     fw.reset();
     assert!(!fw.controlled());
     assert_eq!(fw.ack_mask(), 0);
-    assert_eq!(fw.tx_in_flight(), None);
+    // The reset dropped the transmit in flight.
+    assert_eq!(result(&mut fw, old, TxStatus::Ok), None);
     let new = transmit(&mut fw, &[0x44], false);
     assert_ne!(new, old);
     assert_eq!(result(&mut fw, old, TxStatus::Ok), None);

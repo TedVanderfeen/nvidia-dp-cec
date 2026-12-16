@@ -307,11 +307,6 @@ impl Firmware {
         true
     }
 
-    /// The transmit waiting for its result.
-    pub(crate) fn tx_in_flight(&self) -> Option<u8> {
-        self.in_flight.map(|(seq, _)| seq)
-    }
-
     /// The cached `SET_CONTROLLED`.
     pub(crate) fn controlled(&self) -> bool {
         self.controlled

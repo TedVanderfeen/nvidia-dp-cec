@@ -162,3 +162,23 @@ fn other_notifiers_are_ignored() {
     d.add(NV2080_NOTIFIERS_HOTPLUG.wrapping_add(1000), None);
     assert_eq!(d, Drained::default());
 }
+
+#[test]
+fn rm_calls_are_counted_by_kind_with_the_running_branchs_connect_state_id() {
+    use crate::nvctl::{call_kind, RmCalls};
+    use crate::shared::rm::abi::{SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
+    for major in [550, 620] {
+        let ctrl = SystemCtrl::for_major(major);
+        let other_branch = SystemCtrl::for_major(if major < 555 { 620 } else { 550 });
+        let kind = |cmd| call_kind(cmd, ctrl.get_connect_state);
+        assert_eq!(kind(NV0073_CTRL_CMD_DP_AUXCH_CTRL), 0, "{major}");
+        assert_eq!(kind(ctrl.get_connect_state), 1, "{major}");
+        assert_eq!(kind(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2), 2, "{major}");
+        assert_eq!(kind(ctrl.get_supported), 3, "{major}");
+        assert_eq!(kind(other_branch.get_connect_state), 3, "{major}: another branch's id is no connect state");
+    }
+    let before = RmCalls { aux: 10, connect_state: 2, edid: 1, other: 0 };
+    let after = RmCalls { aux: 70, connect_state: 14, edid: 13, other: 1 };
+    assert_eq!(after.since(&before), RmCalls { aux: 60, connect_state: 12, edid: 12, other: 1 });
+    assert_eq!(after.since(&before).total(), 85);
+}

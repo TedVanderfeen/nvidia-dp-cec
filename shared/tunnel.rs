@@ -37,7 +37,14 @@
 
 use super::aux::{self, AuxBackend, AuxError};
 use super::dpcd::*;
-use super::uapi::{NVDPCEC_TX_ERROR, NVDPCEC_TX_NACK, NVDPCEC_TX_OK};
+
+/// The engine's transmit results, as [`TxResult::status`] gives them to `CecPort::tx_done`: the
+/// frame was acknowledged.
+pub(crate) const TX_OK: u32 = 0;
+/// Line error or no result, retries exhausted.
+pub(crate) const TX_ERROR: u32 = 1;
+/// Not acknowledged, retries exhausted.
+pub(crate) const TX_NACK: u32 = 2;
 
 /// CEC broadcast logical address; its mask bit is always set (F11).
 pub(crate) const CEC_LOG_ADDR_BROADCAST: u32 = 15;
@@ -55,14 +62,13 @@ pub(crate) enum TxResult {
 }
 
 impl TxResult {
-    /// `enum nvdpcec_tx_status`, the `status` of a uapi `NVDPCEC_EVT_TX_DONE` record;
-    /// `None` for [`TxResult::None`].
+    /// [`TX_OK`], [`TX_ERROR`] or [`TX_NACK`]; `None` for [`TxResult::None`].
     pub(crate) const fn status(self) -> Option<u32> {
         match self {
             TxResult::None => None,
-            TxResult::Ok => Some(NVDPCEC_TX_OK),
-            TxResult::Error => Some(NVDPCEC_TX_ERROR),
-            TxResult::Nack => Some(NVDPCEC_TX_NACK),
+            TxResult::Ok => Some(TX_OK),
+            TxResult::Error => Some(TX_ERROR),
+            TxResult::Nack => Some(TX_NACK),
         }
     }
 }
@@ -156,14 +162,29 @@ pub(crate) fn idle<B: AuxBackend + ?Sized>(b: &mut B) -> Result<(), AuxError> {
 /// total attempt count (at least 1); the adapter takes `min(5, attempts - 1)`
 /// retries. The result arrives through [`poll`].
 pub(crate) fn transmit<B: AuxBackend + ?Sized>(b: &mut B, msg: &[u8], attempts: u32) -> Result<(), AuxError> {
+    transmit_unless(b, msg, attempts, || false).map(drop)
+}
+
+/// [`transmit`], asking `cancelled` between the buffer write and the `SEND` write: when it says
+/// so, nothing is sent and the result is `Ok(false)` (the daemon's check for the holder's `K`
+/// and for a resume since it took the frame, serio design R7).
+pub(crate) fn transmit_unless<B: AuxBackend + ?Sized>(
+    b: &mut B,
+    msg: &[u8],
+    attempts: u32,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<bool, AuxError> {
     if msg.is_empty() || msg.len() > DP_CEC_MAX_MESSAGE_LEN || attempts < 1 {
         return Err(AuxError::Inval);
     }
     let retries = (attempts - 1).min(5) as u8;
     aux::write(b, DP_CEC_TX_MESSAGE_BUFFER, msg)?;
+    if cancelled() {
+        return Ok(false);
+    }
     // msg.len() is 1..=16, so len - 1 fits the 4-bit length field.
     let info = (msg.len() - 1) as u8 | retries << DP_CEC_TX_RETRY_COUNT_SHIFT | DP_CEC_TX_MESSAGE_SEND;
-    aux::write(b, DP_CEC_TX_MESSAGE_INFO, &[info])
+    aux::write(b, DP_CEC_TX_MESSAGE_INFO, &[info]).map(|()| true)
 }
 
 /// Read and acknowledge `DP_CEC_TUNNELING_IRQ_FLAGS`; fetch a received message

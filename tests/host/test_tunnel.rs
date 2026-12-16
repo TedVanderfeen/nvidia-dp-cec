@@ -7,7 +7,6 @@ use crate::shared::aux::{AuxError, MAX_REPLY_TIMEOUTS, MAX_RETRIES};
 use crate::shared::dpcd::*;
 use crate::shared::rm::abi::{NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, NV_OK};
 use crate::shared::tunnel::*;
-use crate::shared::uapi::*;
 
 const CTL: u32 = DP_CEC_TUNNELING_CONTROL;
 const FLAGS: u32 = DP_CEC_TUNNELING_IRQ_FLAGS;
@@ -161,11 +160,11 @@ fn poll_rx_and_tx_together() {
 }
 
 #[test]
-fn tx_result_maps_to_uapi_status() {
+fn tx_result_maps_to_the_engine_codes() {
     assert_eq!(TxResult::None.status(), None);
-    assert_eq!(TxResult::Ok.status(), Some(NVDPCEC_TX_OK));
-    assert_eq!(TxResult::Error.status(), Some(NVDPCEC_TX_ERROR));
-    assert_eq!(TxResult::Nack.status(), Some(NVDPCEC_TX_NACK));
+    assert_eq!(TxResult::Ok.status(), Some(TX_OK));
+    assert_eq!(TxResult::Error.status(), Some(TX_ERROR));
+    assert_eq!(TxResult::Nack.status(), Some(TX_NACK));
 }
 
 #[test]
