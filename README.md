@@ -111,21 +111,20 @@ kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 On the test rig (RTX 5060, open driver 620.85.02 with
 `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 with kernel 7.2.15,
 Chrontel CH7218 adapter, TCL TV) it passed: migration from the
-kernel-module version, uninstall and re-install with `install.sh`; both
-units confined with no denials; daemon restarts and a daemon-only upgrade
-on the same `/dev/cec0`; holder restarts; five suspends with the resume
-barrier and the TV wake sent after each, and the logical address back
-after a suspend with the TV in standby; idle CPU equal to the
-kernel-module version; no kernel warning. The holder's barrier after a
-suspend and its detection of consumers the node watch missed came later
-and have not yet run there.
+kernel-module version, uninstall and re-install with `install.sh`, and an
+in-place upgrade; both units confined with no denials; starting at boot,
+with cecd claiming its logical address on the new `/dev/cec0`; daemon
+restarts and a daemon-only upgrade on the same `/dev/cec0`; holder
+restarts; suspends with the resume barrier and the TV wake sent after
+each, and the logical address back after a suspend with the TV in
+standby; idle CPU equal to the kernel-module version; no kernel warning.
 
-Not tested on hardware: starting at boot; round-trip times; the TV
-remote's keys and TV volume through Steam; HDMI replug; several HDMI
-displays; suspend through `nvidia-suspend.service`; the Arch package on a
-machine; other distributions; the closed driver; drivers 535–550; more
-than one GPU; `cec-compliance`; long-running use; adapters without
-DisplayPort IRQ events (polling).
+Not tested on hardware: round-trip times; the TV remote's keys and TV
+volume through Steam; HDMI replug; several HDMI displays; suspend through
+`nvidia-suspend.service`; the Arch package on a machine; other
+distributions; the closed driver; drivers 535–550; more than one GPU;
+`cec-compliance`; long-running use; adapters without DisplayPort IRQ
+events (polling).
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
