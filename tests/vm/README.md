@@ -91,7 +91,10 @@ probes PASS only with the fix:
 
 `dp-cec-fake/` is a test module that runs the kernel's `drm_dp_cec.c` on an emulated DPCD and
 logs every access to 0x3001; the probes need `CONFIG_DRM_DISPLAY_DP_AUX_CEC` (Debian 6.12 and the
-host, not the debug kernel or Ubuntu's 5.15).
+host, not the debug kernel or Ubuntu's 5.15). With no arguments it runs those two kernels. The
+holder doesn't use monitor-all; the test stays until the patch
+([`docs/reports/draft-cec-monitor-all-bug.md`](../../docs/reports/draft-cec-monitor-all-bug.md))
+is upstream (tracker F88).
 
 ## Requirements and cache
 

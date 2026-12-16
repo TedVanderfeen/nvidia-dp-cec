@@ -89,7 +89,7 @@ D27, D39):
   access (D27). It worked on the rig, but every install still built a kernel
   module per kernel, which meant kernel headers, Secure Boot signing and a
   rebuild after every SteamOS update. Its last tree is tag `c-module-final`;
-  this branch removes `kmod/` and `include/uapi/`.
+  the module (`kmod/`, `include/uapi/`) was deleted after it.
 - The dongle emulation removes the kernel build (D39–D50). A prototype
   measured the same round trips as the C module within the TV's jitter
   (`<Give Device Power Status>` 189–200 ms against 185–194 ms), a holder at 0
@@ -486,7 +486,7 @@ branch they are used with. The hard rules behind this are in
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([above](#the-daemon))|
 |`shared/`|The engine and the RM, AUX and tunneling logic of the daemon ([above](#the-shared-engine))|
 |`tests/host/`|The host test crate, with every fake|
-|`tests/vm/`|The holder's VM test (`make vmtest`) and the before/after test of a CEC core fix (`cec-monitor-all.sh`)|
+|`tests/vm/`|The holder's VM test (`make vmtest`) and the before/after test of a CEC core fix (`cec-monitor-all.sh`, kept until the fix is upstream)|
 |`packaging/`|The units and the resume barrier, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/` ([packaging](#packaging))|
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
@@ -594,19 +594,29 @@ the kernel's side have no host test; the VM test covers them.
 make vmtest
 ```
 
-`tests/vm/` boots kernels with virtme-ng, among them the host kernel and a
-debug kernel (KASAN, lockdep, `CONFIG_DEBUG_KOBJECT_RELEASE`), and runs the
-real `nvidia-dp-cecd hold` against the kernel's `serport` and `pulse8-cec`,
-with a fake daemon and a fake CEC bus in place of the GPU and `cec-ctl` as
-the CEC application: node creation and physical address, a logical-address
-claim and round trip, HPD bounces, freezes (`pm_test=freezer`) with
-re-creation on the same minor, the daemon gate and its races, the transmit
-bound, the hold and a taken transmit at disconnect, `status` and
-`resume-barrier`, the inotify events the holder relies on; and a systemd
-suite with the units from `packaging/`: start order, holder crash recovery
-through `Wants=`, and the exit codes. Any kernel warning or new taint fails
-the run. No root needed; everything is fetched or built under
-`~/.cache/vmtest`. Kernels, scenarios and timings:
+`tests/vm/` builds the daemon and boots four kernels with virtme-ng: the
+host kernel, a debug kernel (mainline with KASAN, lockdep,
+`CONFIG_DEBUG_KOBJECT_RELEASE`), Debian 13's 6.12 and Ubuntu 22.04's 5.15
+(the floor). Each runs two suites on the host's userspace:
+
+- the main suite: the real `nvidia-dp-cecd hold` against the kernel's
+  `serport` and `pulse8-cec`, with a fake daemon and a fake CEC bus in place
+  of the GPU, and `cec-ctl` as the CEC application: node creation and
+  physical address, a logical-address claim and round trip, daemon restarts
+  on the same node, HPD bounces, freezes (`pm_test=freezer`) with
+  re-creation on the same minor (not checked on the debug kernel, whose
+  `DEBUG_KOBJECT_RELEASE` frees minors late), the daemon gate and its
+  races, the transmit bound, the hold and a taken transmit at disconnect,
+  the 64 KiB client cap, `status`, every `resume-barrier` row and the seat
+  gate, the inotify events the holder relies on, and libcec's `cec-client`
+  across a daemon restart and a freeze;
+- the systemd suite (`vng --systemd`), with the units from `packaging/` as
+  written: the modules loaded by the holder unit, start order, a real
+  `systemctl suspend` with the barrier drop-in, holder crash recovery
+  through `Wants=`, the exit codes, and the real daemon without a GPU.
+
+Any kernel warning or new taint fails the run. No root needed; everything
+is fetched or built under `~/.cache/vmtest`. Kernels, scenarios and timings:
 [`tests/vm/README.md`](../tests/vm/README.md).
 
 Also:
@@ -636,10 +646,12 @@ Nothing is built per kernel.
   outside the sandbox; no path, so systemd finds `modprobe` in `/usr/bin` or
   `/usr/sbin`; D41); `Restart=on-failure`, `RestartSec=1`;
   `RuntimeDirectory=nvidia-dp-cec` (0700); `Wants=` and `Before=` the
-  daemon. Confined to `CAP_SYS_ADMIN` (for `TIOCSETD`), `DevicePolicy=closed`
-  with only `/dev/ptmx`, `char-pts` and `char-cec`, `AF_UNIX` only,
-  `PrivateNetwork=yes`, `ProtectSystem=strict`, `ProtectKernelModules=yes`
-  and a `@system-service` syscall filter.
+  daemon; `Wants=` and `After=` `modprobe@cec.service`, because systemd
+  resolves `DeviceAllow=char-cec` from `/proc/devices` when the unit
+  starts, before `ExecStartPre=` (F95). Confined to `CAP_SYS_ADMIN` (for
+  `TIOCSETD`), `DevicePolicy=closed` with only `/dev/ptmx`, `char-pts` and
+  `char-cec`, `AF_UNIX` only, `PrivateNetwork=yes`, `ProtectSystem=strict`,
+  `ProtectKernelModules=yes` and a `@system-service` syscall filter.
 - `nvidia-dp-cecd.service`: `Requires=` and `After=` the holder;
   `Restart=on-failure` with `RestartSec=2`, `RestartSteps=5`,
   `RestartMaxDelaySec=60` (systemd 254) and `RestartPreventExitStatus=2 3`.

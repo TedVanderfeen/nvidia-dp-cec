@@ -104,10 +104,12 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
 The host tests (`make test`) cover the holder, its protocol, the emulated
 dongle and the daemon; the VM test (`make vmtest`,
 [`tests/vm/README.md`](tests/vm/README.md)) runs the holder against the
-kernel's `serport` and `pulse8-cec`, and both units under systemd. Neither
-needs a GPU. This version has not yet run on the test rig: RTX 5060, open
-driver 620.85.02 with `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8
-(kernel 7.2.15), Chrontel CH7218 adapter, TCL TV.
+kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
+`cec-client`, and both units under systemd, on four kernels from Ubuntu
+22.04's 5.15 to 7.3. Neither needs a GPU. This version has not yet run on
+the test rig: RTX 5060, open driver 620.85.02 with
+`NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 (kernel 7.2.15),
+Chrontel CH7218 adapter, TCL TV.
 
 Not tested on hardware: install, update, migration from the kernel-module
 version and uninstall with `install.sh`; both units confined; daemon and

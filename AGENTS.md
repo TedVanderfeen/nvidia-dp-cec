@@ -68,7 +68,7 @@ invariants:
 
 |Component|Minimum|
 |---|---|
-|Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is the oldest kernel `make vmtest` passes on; Ubuntu 22.04's 5.15 is the target (design §9.1)|
+|Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is Ubuntu 22.04's 5.15, the oldest kernel `make vmtest` runs (design §9.1)|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
 |systemd|254 for the daemon unit's `RestartSteps=`/`RestartMaxDelaySec=` (older versions skip them and retry every 2 s); Ubuntu 22.04's 249 is the oldest the units target|
 |Toolchain|Rust 1.82 (`daemon/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31) until the fold (D46)|
@@ -85,8 +85,8 @@ invariants:
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation; `planning/` holds the implementation tracker, `reports/` the designs, reviews and drafts|
 
-`kmod/` and `include/uapi/`, the C module of the previous design, are removed
-in this branch; its last tree is tag `c-module-final`. File-level detail:
+The C module of the previous design (`kmod/`, `include/uapi/`) exists only
+in tag `c-module-final`. File-level detail:
 [`docs/development.md`](docs/development.md#layout).
 
 ## Hard rules
@@ -133,7 +133,9 @@ in this branch; its last tree is tag `c-module-final`. File-level detail:
      `NoNewPrivileges=yes`, `DevicePolicy=closed` with only `/dev/ptmx`,
      `char-pts` and `char-cec`, `RestrictAddressFamilies=AF_UNIX`,
      `PrivateNetwork=yes`, `ProtectKernelModules=yes` (the modules load in
-     the `+` `ExecStartPre=`).
+     the `+` `ExecStartPre=`). `char-cec` only works with `cec` loaded
+     before the unit starts: keep `Wants=`/`After=modprobe@cec.service`
+     (F95).
    - `packaging/nvidia-dp-cecd.service`:
      `CapabilityBoundingSet=CAP_SYS_ADMIN`, `NoNewPrivileges=yes`,
      `DevicePolicy=closed` with only `char-nvidia` and
