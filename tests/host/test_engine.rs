@@ -8,7 +8,7 @@
 
 use std::alloc::{alloc, handle_alloc_error, Layout};
 
-use crate::fake::{Fake, FakeHost, NACK};
+use crate::fake::{rm, Fake, FakeHost, NACK};
 use crate::fake_port::{FakePort, RegistryPort, Report};
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
@@ -322,6 +322,18 @@ fn monitor_all_is_applied_only_while_enabled() {
 }
 
 #[test]
+fn monitor_all_requests_log_at_debug() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.host.debug = true;
+    r.run();
+    r.enable(TV);
+    r.request(TV, Request::MonitorAll(true)).unwrap();
+    assert!(r.host.logged(Level::Debug, "GPU 0000:01:00.0 display 0x100: monitor-all on"));
+    r.request(TV, Request::MonitorAll(false)).unwrap();
+    assert!(r.host.logged(Level::Debug, "GPU 0000:01:00.0 display 0x100: monitor-all off"));
+}
+
+#[test]
 fn irq_polls_only_the_adapter_it_names() {
     let mut r = Rig::new(vec![cec_display(TV), cec_display(TV2)]);
     r.run();
@@ -453,23 +465,69 @@ fn without_dp_irq_events_the_engine_polls() {
     assert_eq!(r.run_at(10), POLL_MS);
 }
 
+/// Warnings about failed polls.
+fn poll_warnings(host: &FakeHost) -> Vec<String> {
+    host.logs.borrow().iter().filter(|(l, m)| *l == Level::Warn && m.contains("poll failed")).map(|(_, m)| m.clone()).collect()
+}
+
+/// RM's status for AUX to a display that dropped HPD (hardware recheck, B2b).
+const RM_AUX_DEAD: u32 = 0xffff;
+
 #[test]
-fn poll_failures_are_logged_once_and_the_recovery_counted() {
+fn a_lone_poll_failure_is_debug_and_the_recovery_counted() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.host.debug = true;
+    r.run();
+    r.enable(TV);
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0)]));
+    r.run_at(10);
+    assert!(r.host.logged(
+        Level::Debug,
+        "GPU 0000:01:00.0 display 0x100: poll failed (EIO: RM status 0xffff; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
+    ));
+    r.run_at(10 + STATE_CHECK_MS);
+    assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 1 errors"));
+    assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
+}
+
+#[test]
+fn a_lone_poll_failure_before_the_display_goes_logs_no_warning() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.dpcd(TV, |f| f.script(&[NACK; 8]));
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0); 8]));
     r.run_at(10);
+    // RM's hotplug event: the scan finds the display gone, then the framework disables it
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug();
+    r.run_at(300);
+    let _ = r.request(TV, Request::Enable(false));
     r.run_at(10 + STATE_CHECK_MS);
-    let warns = r.host.logs.borrow().iter().filter(|(l, m)| *l == Level::Warn && m.contains("poll failed")).count();
-    assert_eq!(warns, 1);
-    assert!(r.host.logged(
-        Level::Warn,
-        "GPU 0000:01:00.0 display 0x100: poll failed (EIO: reply NACK; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
-    ));
-    r.dpcd(TV, |f| f.script.clear());
     r.run_at(10 + 2 * STATE_CHECK_MS);
-    assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 2 errors"));
+    assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
+}
+
+#[test]
+fn poll_failures_warn_at_the_second_in_a_row_and_the_recovery_counted() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    // three failed polls: a plain one, then two state checks (block read, single read each)
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0), NACK, NACK, NACK, NACK]));
+    r.run_at(10);
+    assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
+    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(10 + 2 * STATE_CHECK_MS);
+    assert_eq!(
+        poll_warnings(&r.host),
+        [
+            "GPU 0000:01:00.0 display 0x100: poll failed twice in a row \
+             (first: EIO: RM status 0xffff; 1 attempt, 0 RM retry hints, 0.0 ms slept; \
+             second: EIO: reply NACK; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
+        ]
+    );
+    r.run_at(10 + 3 * STATE_CHECK_MS);
+    assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 3 errors"));
 }
 
 #[test]

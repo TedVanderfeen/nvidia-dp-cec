@@ -112,7 +112,10 @@ pub(crate) struct AdapterIo {
     /// Tunnelling was disabled with a transmit pending: the next run reports it as failed
     /// (a callback must not report synchronously).
     tx_abort: bool,
+    /// Failed polls since the last successful one.
     poll_errors: u32,
+    /// The first failure of the current run of poll errors, kept for the warning at the second.
+    first_poll_error: Option<AuxError>,
 }
 
 /// An inbound request of the CEC framework: a uapi request record.
@@ -609,6 +612,7 @@ fn service<R: RmClient, H: Host>(
                         format_args!("{}: polling recovered after {} errors", who, io.poll_errors),
                     );
                     io.poll_errors = 0;
+                    io.first_poll_error = None;
                 }
                 let ev = s.ev;
                 if ev.rx_overflow {
@@ -623,9 +627,27 @@ fn service<R: RmClient, H: Host>(
                 out.rx = Some(ev);
             }
             Err(e) => {
-                // Once per run of errors, with what the first failed transfer saw.
-                if io.poll_errors == 0 {
-                    host.log(Level::Warn, format_args!("{}: poll failed ({})", who, e));
+                // A lone failure is debug: AUX dies at an HPD drop before RM's hotplug event
+                // (hardware recheck, B2b), and the next poll recovers or the scan finds the
+                // display gone. The second in a row warns, once per run of errors, with what
+                // both failed transfers saw (F63: errors at suspend entry).
+                match io.poll_errors {
+                    0 => {
+                        debug(host, format_args!("{}: poll failed ({})", who, e));
+                        io.first_poll_error = Some(e);
+                    }
+                    1 => {
+                        if let Some(first) = io.first_poll_error.take() {
+                            host.log(
+                                Level::Warn,
+                                format_args!(
+                                    "{}: poll failed twice in a row (first: {}; second: {})",
+                                    who, first, e
+                                ),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 io.poll_errors = io.poll_errors.saturating_add(1);
             }
@@ -677,11 +699,9 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
         Request::MonitorAll(on) => {
             io.ctl.snoop = on;
             io.clock.state_written(host.now_ms());
-            if io.ctl.enabled {
-                tunnel::apply_control(&mut aux, &io.ctl)
-            } else {
-                Ok(())
-            }
+            let res = if io.ctl.enabled { tunnel::apply_control(&mut aux, &io.ctl) } else { Ok(()) };
+            debug(host, format_args!("{}: monitor-all {}", who, if on { "on" } else { "off" }));
+            res
         }
         Request::LogAddrMask(mask) => {
             io.ctl.mask = mask;
