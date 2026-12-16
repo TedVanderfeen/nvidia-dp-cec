@@ -94,6 +94,12 @@ every update, and keeps only an allowlist of `/etc`. The script:
 To update, pull the new version and run `packaging/steamos/install.sh`
 again.
 
+Upgrading from an install made in the podman container: the script removes
+the `localhost/nvidia-dp-cec-build` image, but not untagged older builds of
+it, which carry no label to find them by. Check `podman images --filter
+dangling=true` for them (about 1 GB each, based on Arch Linux), then remove
+every untagged image with `podman image prune`.
+
 **After a SteamOS update that brings a new kernel, run
 `packaging/steamos/install.sh` again.** Until then the module does not load
 (`systemctl status nvidia-dp-cec-load` shows a failed assertion), CEC is off,
