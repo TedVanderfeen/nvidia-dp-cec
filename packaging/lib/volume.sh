@@ -5,10 +5,11 @@
 #
 # The WirePlumber drop-in for TV volume over HDMI-CEC (tracker F48), for
 # SteamOS's cec-audio-control. It hands the volume to the TV, which only
-# works with CEC, so it exists only while the module is loaded. Runs as root.
+# works with CEC, so it exists only while CEC is available. Runs as root.
 #  start USER   (nvidia-dp-cec-volume@USER.service) write the drop-in with
-#               USER's cec-audio-control socket if nvidia-dp-cec.ko is
-#               loaded, remove it otherwise; restart USER's WirePlumber
+#               USER's cec-audio-control socket if nvidia-dp-cec-holder.service
+#               is enabled and the kernel has pulse8-cec, remove it
+#               otherwise; restart USER's WirePlumber
 #  stop         (the same unit) remove the drop-in
 #  disable-all  disable and stop every volume instance and restart their
 #               users' WirePlumber (package removal, uninstall)
@@ -26,12 +27,15 @@ dropin() {
 start() {
 	local user=$1 uid
 	need_layout
-	if [ -d /sys/module/$MODNAME ]; then
+	if ! systemctl is-enabled -q "$HOLDER_UNIT" 2>/dev/null; then
+		say "$HOLDER_UNIT is not enabled: no TV volume drop-in"
+		run rm -f "$(dropin)"
+	elif ! modinfo -n pulse8-cec >/dev/null 2>&1; then
+		say "kernel $(uname -r) has no pulse8-cec (CONFIG_USB_PULSE8_CEC): no TV volume drop-in"
+		run rm -f "$(dropin)"
+	else
 		uid=$(id -u "$user") || die "no such user: $user"
 		sed "s/@UID@/$uid/g" "$SHAREDIR/$WP_CONF" | put "$(dropin)" 0644
-	else
-		say "$MODNAME is not loaded: no TV volume drop-in"
-		run rm -f "$(dropin)"
 	fi
 	# a running WirePlumber reads drop-ins only at start (not running yet at boot)
 	if [ "$(id -u)" = 0 ]; then

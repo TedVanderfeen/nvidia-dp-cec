@@ -1,26 +1,38 @@
 # SPDX-License-Identifier: MIT
 # shellcheck shell=bash disable=SC2034 # globals for the scripts that source this file
 #
-# Shared by the install logic of both systems (sourced; bash): lib/swap.sh,
+# Shared by the install logic of both systems (sourced; bash): lib/restart.sh,
 # lib/volume.sh and packaging/steamos/install.sh. The caller sets PROG and,
 # when it runs as a normal user, SUDO=sudo.
 
 NAME=nvidia-dp-cec
-MODNAME=nvidia_dp_cec
+HOLDER_UNIT=nvidia-dp-cec-holder.service
 DAEMON_UNIT=nvidia-dp-cecd.service
-LOAD_UNIT=nvidia-dp-cec-load.service
+# The in-tree modules the holder unit loads (ExecStartPre=+modprobe)
+KERNEL_MODULES=(serport pulse8-cec)
+# The resume barrier (design docs/reports/serio-cec-design.md §3.5): this
+# drop-in in each sleep service's .service.d directory
+BARRIER_CONF=90-nvidia-dp-cec.conf
+SLEEP_SERVICES=(systemd-suspend.service systemd-hibernate.service
+	systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service)
 WP_CONF=90-nvidia-dp-cec-volume.conf
+# The C-module install that the migration replaces (§8.5): its module and
+# SteamOS's unit that loaded it
+LEGACY_MODNAME=nvidia_dp_cec
+LEGACY_LOAD_UNIT=nvidia-dp-cec-load.service
 # SteamOS's cec-audio-control (Valve, holo repository): TV volume over CEC
 CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 
-# The installed layout, filled in by the PKGBUILD's package(): arch or
-# steamos, this directory and the volume drop-in template's. A checkout copy
-# keeps the placeholders; only the layout-independent modes run from there.
+# The installed layout, filled in by the PKGBUILD's package() and
+# packaging/steamos/install.sh: arch or steamos, this directory, the volume
+# drop-in template's and the daemon binary. A checkout copy keeps the
+# placeholders; only the layout-independent modes run from there.
 LAYOUT='@LAYOUT@'
 LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
-# SteamOS: the persistent tree (module per kernel release, daemon, this
-# library)
+DAEMON='@DAEMON@'
+# SteamOS: the persistent tree (daemon, this library, the volume template;
+# the C-module install also kept its modules here)
 STEAMOS_DIR=/home/.nvidia-dp-cec
 
 DRY_RUN=0
@@ -120,6 +132,13 @@ user_systemctl() {
 	else
 		return 1
 	fi
+}
+
+# kernel_has_modules: the running kernel has serport and pulse8-cec (built in
+# or as modules); without them the holder unit fails (CONFIG_SERIO_SERPORT,
+# CONFIG_USB_PULSE8_CEC)
+kernel_has_modules() {
+	modinfo -n "${KERNEL_MODULES[@]}" >/dev/null 2>&1
 }
 
 # stop_cec_users: stop what keeps /dev/cecN open (tracker F21), cecd and the

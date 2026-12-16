@@ -6,21 +6,21 @@
 #   sudo systemctl enable --now nvidia-dp-cec-volume@USER.service
 #
 # The drop-in hands the volume to the TV (default-sink-volume = 1.0), which
-# only works with CEC, so it exists only while the module is loaded: at boot
-# this writes it if nvidia-dp-cec.ko is loaded and removes it otherwise (a
-# kernel the module was not built for); stopping removes it. Removing the
+# only works with CEC, so it exists only while CEC is available: at boot this
+# writes it if nvidia-dp-cec-holder.service is enabled and the kernel has
+# pulse8-cec, and removes it otherwise; stopping removes it. Removing the
 # package (Arch) or packaging/steamos/install.sh --uninstall stops and
 # disables every instance. Enable one instance only: the drop-in names one
 # user's socket, as in Valve's own profile. The PKGBUILD (Arch) or
 # packaging/steamos/install.sh fills in the directory of volume.sh.
 
 [Unit]
-Description=nvidia-dp-cec: TV volume over HDMI-CEC for %i (WirePlumber drop-in while the module is loaded)
+Description=nvidia-dp-cec: TV volume over HDMI-CEC for %i (WirePlumber drop-in while CEC is available)
 ConditionPathExists=/usr/lib/systemd/user/cec-audio-control.socket
 RequiresMountsFor=@LIBDIR@
-# After the module is loaded (modules-load.d, or the SteamOS load unit), and
-# after SteamOS regenerates /run/wireplumber (wireplumber-sysconf.service)
-After=systemd-modules-load.service nvidia-dp-cec-load.service wireplumber-sysconf.service
+# After the holder (it loads pulse8-cec), and after SteamOS regenerates
+# /run/wireplumber (wireplumber-sysconf.service)
+After=nvidia-dp-cec-holder.service wireplumber-sysconf.service
 Before=display-manager.service
 
 [Service]

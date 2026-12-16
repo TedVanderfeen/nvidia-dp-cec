@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# nvidia-dp-cec-holder: keeps one emulated Pulse-Eight CEC dongle per display that
+# nvidia-dp-cecd asks for. Each is a pty with the serport line discipline, so the in-tree
+# pulse8-cec driver registers its /dev/cecN. It makes no GPU access: nvidia-dp-cecd carries the
+# CEC traffic. Restarting it re-creates every /dev/cecN; restarting nvidia-dp-cecd doesn't.
+# Arch: the nvidia-dp-cec package enables it. SteamOS: packaging/steamos/install.sh enables it
+# and fills in the daemon's path, making only /home/.nvidia-dp-cec visible (read-only) under
+# ProtectHome.
+
+[Unit]
+Description=nvidia-dp-cec port holder (Pulse-Eight emulation for nvidia-dp-cecd)
+Before=nvidia-dp-cecd.service
+# Starts the daemon with the holder, and again after systemd restarts a crashed holder
+# (whose restart stops the daemon through the daemon's Requires=)
+Wants=nvidia-dp-cecd.service
+
+[Service]
+Type=notify
+# serport and pulse8-cec: loaded before the first TIOCSETD, so neither dev.tty.ldisc_autoload
+# nor CAP_SYS_MODULE matters; "+" runs modprobe outside the sandbox below. No path: systemd
+# finds modprobe in /usr/bin or /usr/sbin (systemd.service(5), "Command lines")
+ExecStartPre=+modprobe -a serport pulse8-cec
+ExecStart=@DAEMON@ hold
+Restart=on-failure
+RestartSec=1
+RuntimeDirectory=nvidia-dp-cec
+RuntimeDirectoryMode=0700
+
+User=root
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/ptmx rw
+DeviceAllow=char-pts rw
+DeviceAllow=char-cec rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

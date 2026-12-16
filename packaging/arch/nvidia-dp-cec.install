@@ -1,7 +1,26 @@
 # SPDX-License-Identifier: MIT
-# nvidia-dp-cec scriptlet. The module itself is built and removed by Arch's
-# dkms hooks, and 95-nvidia-dp-cec-swap.hook swaps a loaded module or
-# restarts the daemon after an upgrade (post_upgrade runs before both).
+# nvidia-dp-cec scriptlet (design docs/reports/serio-cec-design.md §8.1). The
+# units start at boot (WantedBy=multi-user.target), enabled here.
+# 95-nvidia-dp-cec-restart.hook restarts a changed holder or daemon after an
+# upgrade, and replaces a loaded nvidia-dp-cec.ko of the C-module package
+# (post_install and post_upgrade run before it).
+
+_units() {
+	echo nvidia-dp-cec-holder.service nvidia-dp-cecd.service
+}
+
+# A running systemd (not a chroot)
+_booted() {
+	[ -d /run/systemd/system ]
+}
+
+# The kernel check: a warning, not an error, as another kernel may have them
+_kernel_check() {
+	modinfo -n serport pulse8-cec >/dev/null 2>&1 && return 0
+	echo "==> WARNING: kernel $(uname -r) has no serport or pulse8-cec module"
+	echo "    (CONFIG_SERIO_SERPORT, CONFIG_USB_PULSE8_CEC): nvidia-dp-cec-holder.service"
+	echo "    fails to start on it."
+}
 
 _volume_hint() {
 	[ -e /usr/lib/systemd/user/cec-audio-control.socket ] || return 0
@@ -10,22 +29,44 @@ _volume_hint() {
 }
 
 post_install() {
-	echo "==> nvidia-dp-cec loads at boot (modules-load.d), and udev starts its daemon"
-	echo "    (nvidia-dp-cecd.service) when the module's /dev/nvidia-dp-cec appears."
-	echo "    A loaded nvidia-dp-cec-dkms module is swapped at the end of this transaction;"
-	echo "    otherwise, to load it now: sudo modprobe nvidia_dp_cec"
+	_kernel_check
+	# shellcheck disable=SC2046 # two unit names
+	systemctl enable $(_units)
+	# with a loaded nvidia-dp-cec.ko the hook starts them once it is unloaded
+	if _booted && [ ! -d /sys/module/nvidia_dp_cec ]; then
+		# shellcheck disable=SC2046
+		systemctl start $(_units) ||
+			echo "==> WARNING: could not start them: see journalctl -u nvidia-dp-cec-holder -u nvidia-dp-cecd"
+	fi
 	_volume_hint
 }
 
-# The drop-in must not outlive the module: stop (removes it) and disable every
-# volume instance, then let WirePlumber drop it. The daemon goes with the
-# package: it cannot work without the module's control device.
+post_upgrade() {
+	_kernel_check
+	if [ -d /sys/module/nvidia_dp_cec ]; then
+		# from the C-module package: the hook unloads its module and starts these
+		# shellcheck disable=SC2046
+		systemctl enable $(_units)
+	elif ! systemctl is-enabled -q nvidia-dp-cec-holder.service 2>/dev/null; then
+		echo "==> nvidia-dp-cec-holder.service is not enabled. To run nvidia-dp-cec:"
+		echo "      sudo systemctl enable --now nvidia-dp-cec-holder.service nvidia-dp-cecd.service"
+	fi
+}
+
+# The volume drop-in must not outlive CEC: stop (removes it) and disable every
+# volume instance, then let WirePlumber drop it. Stopping the holder removes
+# every /dev/cecN.
 pre_remove() {
 	/usr/lib/nvidia-dp-cec/volume.sh disable-all
-	[ -d /run/systemd/system ] || return 0
-	systemctl stop nvidia-dp-cecd.service 2>/dev/null || true
+	if _booted; then
+		# shellcheck disable=SC2046
+		systemctl disable --now $(_units) || true
+	else
+		# shellcheck disable=SC2046
+		systemctl disable $(_units) || true
+	fi
 }
 
 post_remove() {
-	echo "==> nvidia_dp_cec stays loaded until reboot or: sudo modprobe -r nvidia_dp_cec"
+	echo "==> serport and pulse8-cec stay loaded until reboot or: sudo modprobe -r pulse8-cec serport"
 }

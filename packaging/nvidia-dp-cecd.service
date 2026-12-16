@@ -1,42 +1,53 @@
 # SPDX-License-Identifier: MIT
 # nvidia-dp-cecd: finds the NVIDIA GPUs' DisplayPort displays behind a
-# CEC-capable DP-to-HDMI adapter, registers each with nvidia-dp-cec.ko (which
-# creates its /dev/cecN) and carries the CEC traffic over DisplayPort AUX
-# through the NVIDIA driver. Every install runs it: the module does no GPU
-# access of its own. When the daemon stops or crashes, the module keeps the
-# adapters for 10 s, so a restart (RestartSec=5) re-attaches the same
-# /dev/cecN. Arch: the nvidia-dp-cec package's udev rule starts it when the
-# module's /dev/nvidia-dp-cec appears. SteamOS: packaging/steamos/install.sh
-# enables it and fills in the daemon's path, making only /home/.nvidia-dp-cec
-# visible (read-only) under ProtectHome. Arch: to change the unregister delay
-# for a display that went away (default 5 s), use a drop-in that resets
-# ExecStart= and runs the daemon with "run --unregister-delay SECONDS".
+# CEC-capable DP-to-HDMI adapter, asks nvidia-dp-cec-holder.service for an
+# emulated Pulse-Eight dongle per display (whose /dev/cecN the in-tree
+# pulse8-cec driver registers) and carries the CEC traffic over DisplayPort
+# AUX through the NVIDIA driver. The holder keeps every /dev/cecN while the
+# daemon stops, crashes or restarts, so a restart re-attaches the same nodes.
+# Arch: the nvidia-dp-cec package enables it. SteamOS:
+# packaging/steamos/install.sh enables it and fills in the daemon's path,
+# making only /home/.nvidia-dp-cec visible (read-only) under ProtectHome.
+# Arch: to change the unregister delay for a display that went away (default
+# 60 s), use a drop-in that resets ExecStart= and runs the daemon with
+# "run --unregister-delay SECONDS".
 #
 # The daemon needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA
 # driver grants that per ioctl through capable(CAP_SYS_ADMIN). It opens
 # /proc/driver/nvidia/version, /dev/nvidiactl, /dev/nvidiaN (major 195:
-# "nvidia" in /proc/devices, "nvidia-frontend" in older drivers such as 535)
-# and /dev/nvidia-dp-cec, and reads /sys/class/drm (each card's device link,
-# each connector's edid and connector_id) to find a display's DRM connector.
-# Nothing else.
+# "nvidia" in /proc/devices, "nvidia-frontend" in older drivers such as 535),
+# connects to the holder's /run/nvidia-dp-cec/holder.sock, and reads
+# /sys/class/drm (each card's device link, each connector's edid and
+# connector_id) to name a display's DRM connector in its log. Nothing else.
 
 [Unit]
 Description=nvidia-dp-cecd (DisplayPort CEC tunneling for the NVIDIA driver)
-After=systemd-modules-load.service nvidia-dp-cec-load.service nvidia-persistenced.service
-# No module, no work: skip instead of failing in a loop (e.g. on SteamOS
-# after an OS update, until the module is rebuilt)
-ConditionPathExists=/dev/nvidia-dp-cec
+# Useless without the holder. An explicit holder restart restarts the daemon,
+# which re-opens every port; a holder stop stops it; after a holder crash the
+# holder's Wants= brings it back
+Requires=nvidia-dp-cec-holder.service
+After=nvidia-dp-cec-holder.service nvidia-persistenced.service
 
 [Service]
 Type=exec
 ExecStart=@DAEMON@ run
+# Exit codes (design docs/reports/serio-cec-design.md §7.3): 0 stopped, 1
+# runtime failure, 2 this system can't be served (not root, bad command line,
+# unsupported NVIDIA driver, no NVIDIA GPU), 3 the holder speaks another
+# protocol major (restart the holder), 4 not ready yet (NVIDIA nodes missing,
+# no GPU drives a display yet, no holder). 1 and 4 are retried with a growing
+# delay; 2 and 3 are not.
 Restart=on-failure
-# 5 s: a crashed daemon is running again (5 s plus start-up) within the
-# module's 10 s orphan grace, so it re-attaches the same /dev/cecN (tracker
-# D32, F84); and restarts 5 s apart stay under systemd's default start limit
-# (5 starts in 10 s)
-RestartSec=5
+# 2 s growing to 60 s over 5 restarts: a GPU that comes up late is picked up
+# quickly, and a machine where it never does costs one attempt a minute;
+# starts stay under systemd's default start limit (5 starts in 10 s).
+# RestartSteps= and RestartMaxDelaySec= need systemd 254; older versions
+# ignore them and retry every 2 s until the start limit stops it
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+RestartPreventExitStatus=2 3
 
 User=root
 CapabilityBoundingSet=CAP_SYS_ADMIN
@@ -44,12 +55,12 @@ NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=char-nvidia rw
 DeviceAllow=char-nvidia-frontend rw
-DeviceAllow=/dev/nvidia-dp-cec rw
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
-RestrictAddressFamilies=none
+# connect() to the holder's socket
+RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

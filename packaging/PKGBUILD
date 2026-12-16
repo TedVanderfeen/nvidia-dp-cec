@@ -2,15 +2,16 @@
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
 # Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
 #
-# The Arch Linux package of nvidia-dp-cec (tracker D27, D34), built from this
-# checkout: run makepkg in packaging/. It packages the committed HEAD;
-# uncommitted changes are not included. One package, nvidia-dp-cec:
-# - the module's sources for DKMS (kmod/nvidia-dp-cec.c, kmod/Makefile,
-#   include/uapi/), which builds it for every installed kernel with that
-#   kernel's C compiler;
-# - the daemon (/usr/bin/nvidia-dp-cecd), its unit and the udev rule
-#   that starts it when the module's /dev/nvidia-dp-cec appears;
-# - the in-place swap hook and the install logic (/usr/lib/nvidia-dp-cec);
+# The Arch Linux package of nvidia-dp-cec (design
+# docs/reports/serio-cec-design.md §8.1), built from this checkout: run
+# makepkg in packaging/. It packages the committed HEAD; uncommitted changes
+# are not included. One package, nvidia-dp-cec, with no kernel part: the
+# kernel's own serport and pulse8-cec provide /dev/cecN.
+# - the daemon (/usr/bin/nvidia-dp-cecd) and its two units, the port holder
+#   (nvidia-dp-cec-holder.service, which loads serport and pulse8-cec) and
+#   the daemon (nvidia-dp-cecd.service), enabled by the scriptlet;
+# - the resume barrier, a drop-in for each sleep service;
+# - the restart hook and the install logic (/usr/lib/nvidia-dp-cec);
 # - the TV volume unit and its WirePlumber drop-in template.
 # SteamOS does not use this file: packaging/steamos/install.sh builds and
 # lays out its install itself.
@@ -30,8 +31,9 @@ arch=(x86_64)
 url='https://github.com/TedVanderfeen/nvidia-dp-cec'
 license=('GPL-2.0-only OR MIT' 'MIT')
 # libgcc_s.so.1 (the unwinder Rust's std links) is in libgcc since Arch
-# split gcc-libs; bash and kmod run the install logic
-depends=(dkms glibc libgcc bash kmod)
+# split gcc-libs; bash runs the install logic; kmod's modprobe and modinfo
+# load the modules (the holder unit) and check for them (the scriptlet)
+depends=(glibc libgcc bash kmod)
 makedepends=(git rust)
 install=arch/nvidia-dp-cec.install
 options=(!debug)
@@ -44,26 +46,6 @@ prepare() {
 
 build() {
 	cd "$pkgname"
-	# Secure Boot: stop here, on the machine the package is for, when a
-	# kernel DKMS will build for (dkms.conf's BUILD_EXCLUSIVE_CONFIG) refuses
-	# unsigned modules and DKMS has no enrolled signing key
-	# (docs/install.md). pacman cannot abort the install from the package's
-	# own scriptlets or hooks.
-	local k targets=()
-	for k in /usr/lib/modules/*/build/.config; do
-		if grep -Eqs '^CONFIG_CEC_CORE=[ym]$' "$k" && grep -Eqs '^CONFIG_AUXILIARY_BUS=[ym]$' "$k"; then
-			k=${k%/build/.config}
-			targets+=("${k##*/}" "$k/build")
-		fi
-	done
-	# shellcheck source=packaging/lib/secure_boot.sh
-	. packaging/lib/secure_boot.sh
-	dkms_signing_key
-	if [ ${#targets[@]} -gt 0 ] && signing_abort "$DKMS_KEY" "$DKMS_CERT" "${targets[@]}"; then
-		error "$ABORT_MESSAGE"
-		[ -z "$KEY_NOTE" ] || plain "$KEY_NOTE"
-		return 1
-	fi
 	# the daemon, dynamic: Arch has glibc and libgcc (tracker P1)
 	make
 }
@@ -75,30 +57,30 @@ check() {
 
 package() {
 	cd "$pkgname"
-	local src="$pkgdir/usr/src/$pkgname-$pkgver" lib=/usr/lib/nvidia-dp-cec f mode
-	install -Dm 0644 -t "$src/kmod" kmod/nvidia-dp-cec.c kmod/Makefile
-	install -Dm 0644 -t "$src/include/uapi" include/uapi/*.h
-	sed "s/@PKGVER@/$pkgver/" packaging/arch/dkms.conf >"$src/dkms.conf"
-	echo nvidia_dp_cec | install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/nvidia-dp-cec.conf"
-
-	install -Dm 0755 build/nvidia-dp-cecd "$pkgdir/usr/bin/nvidia-dp-cecd"
-	sed "s|@DAEMON@|/usr/bin/nvidia-dp-cecd|g" packaging/nvidia-dp-cecd.service |
-		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cecd.service"
-	install -Dm 0644 packaging/arch/90-nvidia-dp-cecd.rules \
-		"$pkgdir/usr/lib/udev/rules.d/90-nvidia-dp-cecd.rules"
+	local daemon=/usr/bin/nvidia-dp-cecd units=/usr/lib/systemd/system lib=/usr/lib/nvidia-dp-cec f mode svc
+	install -Dm 0755 build/nvidia-dp-cecd "$pkgdir$daemon"
+	for f in nvidia-dp-cec-holder.service nvidia-dp-cecd.service; do
+		sed "s|@DAEMON@|$daemon|g" "packaging/$f" | install -Dm 0644 /dev/stdin "$pkgdir$units/$f"
+	done
+	# the resume barrier (no modules-load.d file: the holder unit loads the
+	# modules)
+	for svc in systemd-suspend systemd-hibernate systemd-hybrid-sleep systemd-suspend-then-hibernate; do
+		sed "s|@DAEMON@|$daemon|g" packaging/90-nvidia-dp-cec.conf |
+			install -Dm 0644 /dev/stdin "$pkgdir$units/$svc.service.d/90-nvidia-dp-cec.conf"
+	done
 
 	# the install logic, with the Arch layout filled in
-	for f in common swap volume; do
+	for f in common restart volume; do
 		mode=0644
 		[ ! -x "packaging/lib/$f.sh" ] || mode=0755
 		sed -e "s|@LAYOUT@|arch|g" -e "s|@LIBDIR@|$lib|g" -e "s|@SHAREDIR@|/usr/share/nvidia-dp-cec|g" \
-			"packaging/lib/$f.sh" | install -Dm "$mode" /dev/stdin "$pkgdir$lib/$f.sh"
+			-e "s|@DAEMON@|$daemon|g" "packaging/lib/$f.sh" | install -Dm "$mode" /dev/stdin "$pkgdir$lib/$f.sh"
 	done
-	sed "s|@LIBDIR@|$lib|g" packaging/arch/95-nvidia-dp-cec-swap.hook |
-		install -Dm 0644 /dev/stdin "$pkgdir/usr/share/libalpm/hooks/95-nvidia-dp-cec-swap.hook"
+	sed "s|@LIBDIR@|$lib|g" packaging/arch/95-nvidia-dp-cec-restart.hook |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/share/libalpm/hooks/95-nvidia-dp-cec-restart.hook"
 
 	sed "s|@LIBDIR@|$lib|g" packaging/nvidia-dp-cec-volume@.service |
-		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-volume@.service"
+		install -Dm 0644 /dev/stdin "$pkgdir$units/nvidia-dp-cec-volume@.service"
 	install -Dm 0644 packaging/90-nvidia-dp-cec-volume.conf \
 		"$pkgdir/usr/share/nvidia-dp-cec/90-nvidia-dp-cec-volume.conf"
 
