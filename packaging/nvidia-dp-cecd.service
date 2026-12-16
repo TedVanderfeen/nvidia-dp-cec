@@ -19,8 +19,8 @@
 # /proc/driver/nvidia/version, /dev/nvidiactl, /dev/nvidiaN (major 195:
 # "nvidia" in /proc/devices, "nvidia-frontend" in older drivers such as 535),
 # connects to the holder's /run/nvidia-dp-cec/holder.sock, and reads
-# /sys/class/drm (each card's device link, each connector's edid and
-# connector_id) to name a display's DRM connector in its log. Nothing else.
+# /sys/class/drm (each card's device link, each connector's edid) to name a
+# display's DRM connector in its log. Nothing else.
 
 [Unit]
 Description=nvidia-dp-cecd (DisplayPort CEC tunneling for the NVIDIA driver)

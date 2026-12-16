@@ -134,7 +134,7 @@ fn print_display<W: Write>(
     }
 
     match connector() {
-        Ok(c) => writeln!(out, "    DRM connector: {} (card {}, connector id {})", name_str(&c.name), c.card_no, c.id)?,
+        Ok(c) => writeln!(out, "    DRM connector: {} (card {})", name_str(&c.name), c.card_no)?,
         Err(why) => writeln!(
             out,
             "    DRM connector: {}",
@@ -142,7 +142,6 @@ fn print_display<W: Write>(
                 Lookup::NoDevice => "none (no DRM device for this GPU)",
                 Lookup::NotFound => "not found (no connector has this EDID)",
                 Lookup::Ambiguous => "ambiguous (several connectors have this EDID)",
-                Lookup::NoConnectorId => "unknown (the kernel has no connector_id in sysfs, before Linux 6.5)",
             }
         )?,
     }

@@ -68,7 +68,7 @@ fn register_effect(n: u32, serial: u32, gpu: usize, facts: DisplayFacts, name: &
 fn registered() -> (Box<Registry>, DisplayFacts, Vec<u8>) {
     let mut r = registry();
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
     assert_eq!(r.display_seen(0, &d, &e), Some(id(1)));
     assert_eq!(r.scan_done(0), None);
     effects(&mut r);
@@ -79,10 +79,10 @@ fn registered() -> (Box<Registry>, DisplayFacts, Vec<u8>) {
 fn registers_at_once_with_the_connector() {
     let mut r = registry();
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
     assert_eq!(r.display_seen(0, &d, &e), Some(id(1)));
     assert_eq!(effects(&mut r), [register_effect(1, 1, 0, d, "NVIDIA DP-1"), Effect::PhysAddr { id: id(1), pa: 0x1000 }]);
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector 95"));
+    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"));
     assert!(r.registrar().logged(
         Level::Info,
         "NVIDIA DP-1: DP-HDMI branch OUI 001cf8 id \"175\" hw 0x10 fw 0x1.0x2, DPCD rev 0x12, CEC caps 0x3"
@@ -113,7 +113,6 @@ fn registers_at_once_without_a_connector_and_keeps_the_adapter_when_one_shows_up
         (None, "no DRM connector has its EDID"),
         (Some(Err(Lookup::NoDevice)), "no DRM device"),
         (Some(Err(Lookup::Ambiguous)), "several DRM connectors have its EDID"),
-        (Some(Err(Lookup::NoConnectorId)), "the kernel has no DRM connector_id in sysfs (before Linux 6.5)"),
     ] {
         let mut r = registry();
         let (d, e) = (facts(PCI, 0x100), edid(0x1000));
@@ -132,7 +131,7 @@ fn registers_at_once_without_a_connector_and_keeps_the_adapter_when_one_shows_up
         assert!(r.registrar().logged(Level::Info, &format!("NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, {why}")));
 
         r.registrar_mut().no_device.clear();
-        r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, 95, "DP-1")));
+        r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
         for t in [500, 10_000, 60_000] {
             assert_eq!(r.display_seen(1, &d, &e), Some(id(1)));
             assert_eq!(r.scan_done(t), None);
@@ -280,7 +279,7 @@ fn holder_open_failure_is_retried_at_the_next_scan_with_one_log_line() {
     r.open_failed(id(2), EACCES);
     assert_eq!(r.display_seen(0, &d, &e), Some(id(3)));
     assert_eq!(count(&r, Level::Warn, "the holder could not open its port"), 1);
-    assert_eq!(count(&r, Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector 95"), 1);
+    assert_eq!(count(&r, Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"), 1);
 
     // Attached at last: logged once.
     r.attached(id(3));

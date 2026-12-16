@@ -105,8 +105,6 @@ pub(crate) fn name_str(name: &[u8]) -> &str {
 pub(crate) struct Connector {
     /// N of `/sys/class/drm/cardN`.
     pub(crate) card_no: u32,
-    /// Its `connector_id`.
-    pub(crate) id: u32,
     /// Connector name such as `"DP-1"`, NUL-terminated.
     pub(crate) name: [u8; 32],
 }
@@ -124,8 +122,6 @@ pub(crate) enum Lookup {
     NotFound,
     /// Several connectors have it.
     Ambiguous,
-    /// One connector has it, but the kernel has no `connector_id` sysfs attribute (before 6.5).
-    NoConnectorId,
 }
 
 /// How long a registered display has been missing from the scans.

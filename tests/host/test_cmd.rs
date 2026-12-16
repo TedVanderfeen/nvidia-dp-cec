@@ -89,7 +89,7 @@ fn probe_prints_gpus_displays_and_adapters() {
     let connector = |pci: PciAddr, edid: &[u8]| {
         looked_up.borrow_mut().push((pci, edid.len()));
         if edid == tv_edid().as_slice() {
-            Ok(Connector { card_no: 0, id: 95, name: *b"DP-1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" })
+            Ok(Connector { card_no: 0, name: *b"DP-1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" })
         } else {
             Err(Lookup::NotFound)
         }
@@ -102,7 +102,7 @@ fn probe_prints_gpus_displays_and_adapters() {
          GPU 0000:01:00.0 [10de:2684]\n\
          \x20 DP display 0x00000100: DPCD 1.4, adapter 7218 (OUI 001cf8, HW 1.0, FW 1.2 / 0x01.0x02) -> HDMI\n\
          \x20   CEC tunneling: yes, snooping\n\
-         \x20   DRM connector: DP-1 (card 0, connector id 95)\n\
+         \x20   DRM connector: DP-1 (card 0)\n\
          \x20   EDID: 256 bytes, manufacturer TCL, CEC physical address 2.0.0.0\n\
          \x20 DP display 0x00000200: DPCD unreadable (Input/output error)\n\
          \x20 DP display 0x00000400: DPCD 1.2, sink unnamed (OUI 000000, HW 0.0, FW 0.0 / 0x00.0x00)\n\
@@ -131,7 +131,6 @@ fn probe_says_why_a_display_has_no_drm_connector() {
     for (why, line) in [
         (Lookup::NoDevice, "DRM connector: none (no DRM device for this GPU)"),
         (Lookup::Ambiguous, "DRM connector: ambiguous (several connectors have this EDID)"),
-        (Lookup::NoConnectorId, "DRM connector: unknown (the kernel has no connector_id in sysfs, before Linux 6.5)"),
     ] {
         let mut out = Vec::new();
         probe(&mut out, "620.85.02", &cards, &s, &|_, _| Err(why), &host).unwrap();

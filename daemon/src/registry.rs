@@ -236,7 +236,7 @@ impl<R: Registrar> DisplayRegistry<R> {
                         d.pci,
                         d.display_id,
                         c.card_no,
-                        c.id
+                        name_str(&c.name)
                     ),
                 );
                 None
@@ -244,7 +244,6 @@ impl<R: Registrar> DisplayRegistry<R> {
             Err(Lookup::NoDevice) => Some("no DRM device"),
             Err(Lookup::NotFound) => Some("no DRM connector has its EDID"),
             Err(Lookup::Ambiguous) => Some("several DRM connectors have its EDID"),
-            Err(Lookup::NoConnectorId) => Some("the kernel has no DRM connector_id in sysfs (before Linux 6.5)"),
         };
         if let Some(why) = why {
             reg.log(level, format_args!("{}: GPU {} display {:#x}, {}", name_str(&name), d.pci, d.display_id, why));

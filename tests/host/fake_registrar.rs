@@ -68,8 +68,8 @@ pub(crate) struct FakeRegistrar {
 }
 
 /// A connector named `name` (e.g. `"DP-1"`) on card `card_no`.
-pub(crate) fn connector(card_no: u32, id: u32, name: &str) -> Connector {
-    let mut c = Connector { card_no, id, name: [0; 32] };
+pub(crate) fn connector(card_no: u32, name: &str) -> Connector {
+    let mut c = Connector { card_no, name: [0; 32] };
     c.name[..name.len()].copy_from_slice(name.as_bytes());
     c
 }

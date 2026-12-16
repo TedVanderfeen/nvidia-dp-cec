@@ -36,7 +36,7 @@ NVIDIA driver 620.85.02
 GPU 0000:01:00.0 [10de:2d05]
   DP display 0x00000200: DPCD 1.2, adapter CH7218 (OUI 2b02f0, HW 4.4, FW 112.40 / 0x70.0x28) -> HDMI
     CEC tunneling: yes, snooping, multiple logical addresses
-    DRM connector: DP-1 (card 0, connector id 1147)
+    DRM connector: DP-1 (card 0)
     EDID: 512 bytes, manufacturer TCL, CEC physical address 2.0.0.0
 1 CEC-capable adapter found
 ```
@@ -283,7 +283,7 @@ The daemon:
 
 ```
 nvidia-dp-cecd running (NVIDIA driver 620.85.02, holder protocol 1.0, unregister delay 60 s)
-NVIDIA DP-1: GPU 0000:01:00.0 display 0x200, DRM card0 connector 1147
+NVIDIA DP-1: GPU 0000:01:00.0 display 0x200, DRM card0 connector DP-1
 NVIDIA DP-1: holder port new
 NVIDIA DP-1: physical address 2.0.0.0 (TCL)
 NVIDIA DP-1: /dev/cec0

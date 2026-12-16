@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The sysfs DRM connector lookup (`daemon/src/drm.rs`, design §2.3) over temporary
-//! `/sys/class/drm` trees: the match, each `Lookup` reason, `NoConnectorId` included.
+//! `/sys/class/drm` trees: the match, with and without `connector_id` (Linux 6.5), and each
+//! `Lookup` reason.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -75,11 +76,26 @@ fn finds_the_one_connector_of_the_gpu_with_the_edid() {
     let t = Tree::new("match");
     // card1-DP-2 shows the same EDID, but on the other GPU.
     let c = find_connector(t.root(), GPU1, TV).unwrap();
-    assert_eq!((c.card_no, c.id, name_str(&c.name)), (0, 95, "DP-1"));
+    assert_eq!((c.card_no, name_str(&c.name)), (0, "DP-1"));
     let c = find_connector(t.root(), GPU1, MONITOR).unwrap();
-    assert_eq!((c.card_no, c.id, name_str(&c.name)), (0, 96, "HDMI-A-1"));
+    assert_eq!((c.card_no, name_str(&c.name)), (0, "HDMI-A-1"));
     let c = find_connector(t.root(), GPU2, TV).unwrap();
-    assert_eq!((c.card_no, c.id, name_str(&c.name)), (1, 7, "DP-2"));
+    assert_eq!((c.card_no, name_str(&c.name)), (1, "DP-2"));
+}
+
+#[test]
+fn a_kernel_without_connector_id_still_names_the_connector() {
+    // Before Linux 6.5 (Ubuntu 22.04's 5.15, Debian 12's 6.1) sysfs has no `connector_id`.
+    let t = Tree::new("noid");
+    for c in ["card0-DP-1", "card0-HDMI-A-1", "card1-DP-2", "card1-DP-3"] {
+        fs::remove_file(t.root().join(c).join("connector_id")).unwrap();
+    }
+    let c = find_connector(t.root(), GPU1, TV).unwrap();
+    assert_eq!((c.card_no, name_str(&c.name)), (0, "DP-1"));
+    let c = find_connector(t.root(), GPU2, TV).unwrap();
+    assert_eq!((c.card_no, name_str(&c.name)), (1, "DP-2"));
+    t.connector("card0-DP-4", TV, None);
+    assert_eq!(find_connector(t.root(), GPU1, TV), Err(Lookup::Ambiguous));
 }
 
 #[test]
@@ -111,17 +127,4 @@ fn several_connectors_with_the_edid_are_ambiguous() {
     t.card(2, "0000:01:00.0");
     t.connector("card2-DP-1", MONITOR, Some("5\n"));
     assert_eq!(find_connector(t.root(), GPU1, MONITOR), Err(Lookup::Ambiguous));
-}
-
-#[test]
-fn a_kernel_without_connector_id_is_no_connector_id() {
-    let t = Tree::new("noid");
-    fs::remove_file(t.root().join("card0-DP-1/connector_id")).unwrap();
-    assert_eq!(find_connector(t.root(), GPU1, TV), Err(Lookup::NoConnectorId));
-    // An unparsable one says the same.
-    fs::write(t.root().join("card0-HDMI-A-1/connector_id"), "x\n").unwrap();
-    assert_eq!(find_connector(t.root(), GPU1, MONITOR), Err(Lookup::NoConnectorId));
-    // Ambiguity is decided first: waiting would not help either way.
-    t.connector("card0-DP-4", TV, None);
-    assert_eq!(find_connector(t.root(), GPU1, TV), Err(Lookup::Ambiguous));
 }

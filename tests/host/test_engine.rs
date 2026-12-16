@@ -703,7 +703,7 @@ fn effects(reg: &mut DisplayRegistry<FakeRegistrar>) -> Vec<Effect> {
 fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     let mut reg = registry();
-    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
+    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, "DP-1")));
     assert_eq!(r.run_registry(&mut reg, 0), RESCAN_MS);
     assert!(matches!(&effects(&mut reg)[..], [Effect::Register { gpu: 0, name, .. }] if name == "NVIDIA DP-1"));
     r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
@@ -746,7 +746,7 @@ fn registry_late_connector_keeps_the_adapter_the_engine_services() {
     r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
     r.registry_request(&reg, 1, Request::LogAddrMask(1 << 4)).unwrap();
 
-    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, 95, "DP-1")));
+    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, "DP-1")));
     r.sig.hotplug();
     let t = RESCAN_MS;
     r.run_registry(&mut reg, t);
