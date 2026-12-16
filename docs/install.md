@@ -90,10 +90,10 @@ every update, and keeps only an allowlist of `/etc`. The script:
    the first two, and `nvidia-dp-cec-volume@deck.service` when
    cec-audio-control is installed;
 5. loads the module if none is loaded. If an older build is loaded, it swaps
-   it, stopping the daemon, cecd and cec-audio-control while it does
-   (they keep `/dev/cecN` open) and starting them again. If only the daemon
-   changed, it restarts only the daemon; `/dev/cecN` stays and cecd notices
-   nothing.
+   it, stopping `nvidia-dp-cecd`, cecd and cec-audio-control while it does
+   (they keep `/dev/cecN` open) and starting them again. If only
+   `nvidia-dp-cecd` changed, it restarts only `nvidia-dp-cecd`; `/dev/cecN`
+   stays and cecd notices nothing.
 
 It ends with `installed nvidia-dp-cec <version> for <kernel>` and the
 commands to check the result.
@@ -135,9 +135,9 @@ It builds one package, `nvidia-dp-cec`:
 
 **To update,** `git pull`, then `makepkg -si`. When the module is loaded and
 the new build changed it, `95-nvidia-dp-cec-swap.hook` swaps it in place,
-stopping cecd, cec-audio-control and the daemon while it does and starting
-them again. When only the daemon changed, the hook restarts only the daemon,
-and `/dev/cecN` stays. By hand:
+stopping cecd, cec-audio-control and `nvidia-dp-cecd` while it does and
+starting them again. When only `nvidia-dp-cecd` changed, the hook restarts
+only `nvidia-dp-cecd`, and `/dev/cecN` stays. By hand:
 `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`.
 
 ## TV volume
@@ -266,8 +266,8 @@ signature too.
 ## Uninstalling
 
 - **SteamOS:** `bash install.sh --uninstall` (`--dry-run` shows what it
-  would do). It stops cecd, cec-audio-control and the daemon, unloads the
-  module, disables the volume instances (removing the drop-in) and the
+  would do). It stops cecd, cec-audio-control and `nvidia-dp-cecd`, unloads
+  the module, disables the volume instances (removing the drop-in) and the
   units, deletes `/home/.nvidia-dp-cec` and the units in
   `/etc/systemd/system`, and starts cecd again.
 - **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops the daemon, disables
@@ -329,10 +329,10 @@ Common failures:
 |The kernel logs `daemon speaks interface X.Y, module speaks 0.3`, and the daemon `module rejected interface 0.3: …`|The loaded module and the daemon come from different builds. Arch: `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`, or reboot. SteamOS: run the install script again|
 |No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or the daemon isn't running (`systemctl status nvidia-dp-cecd`)|
 |`/dev/cecN` without DRM connector info, so cecd ignores it|A new display waits 10 s for nvidia-drm to show its EDID, then registers without the connector and registers again once the connector appears. `probe`'s `DRM connector:` line says why none is found. Kernels before 6.5 have no `connector_id` in sysfs, so `/dev/cecN` never has connector info there|
-|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open, or the daemon holds `/dev/nvidia-dp-cec`: stop them first (the install script and `95-nvidia-dp-cec-swap.hook` do this)|
+|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open, or `nvidia-dp-cecd` holds `/dev/nvidia-dp-cec`: stop them first (the install script and `95-nvidia-dp-cec-swap.hook` do this)|
 |No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
 |The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
-|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the daemon gives up its adapter 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
+|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and `nvidia-dp-cecd` gives up its adapter 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
 |`cec-ctl -M` shows only messages to and from this PC|See [Monitor-all started on a configured adapter](#monitor-all-started-on-a-configured-adapter)|
 
 ### Keeping `/dev/cecN` while the display is gone

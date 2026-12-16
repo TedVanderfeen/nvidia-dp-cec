@@ -5,14 +5,14 @@
 #
 # Swaps nvidia-dp-cec.ko in place, the one owner of every module and daemon
 # restart. Runs as root; --dry-run prints what it would do.
-#  unload             stop the daemon, cecd and cec-audio-control (they keep
-#                     /dev/cecN open, tracker F21), unload the module
+#  unload             stop nvidia-dp-cecd, cecd and cec-audio-control (they
+#                     keep /dev/cecN open, tracker F21), unload the module
 #  reload             load the module (Arch: modprobe, SteamOS: the load
-#                     unit), start the daemon and the enabled TV volume
+#                     unit), start nvidia-dp-cecd and the enabled TV volume
 #                     instances, then cecd where unload stopped it
 #  reload-if-changed  unload and reload if the loaded module is not the
 #                     installed build (srcversion). Else, if only the
-#                     daemon's binary was replaced, restart the daemon and
+#                     binary of nvidia-dp-cecd was replaced, restart it and
 #                     nothing else: the restart falls within the module's
 #                     10 s orphan grace, so /dev/cecN stays and cecd keeps
 #                     it open. Run by 95-nvidia-dp-cec-swap.hook (Arch) and
@@ -31,8 +31,8 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # (a separate run on SteamOS: install.sh copies the new files in between)
 STATE=/run/nvidia-dp-cec-cecd-stopped
 
-# unload: stop the daemon and the CEC users, then rmmod, retrying while cecd
-# (D-Bus activated) might come back in between
+# unload: stop nvidia-dp-cecd and the CEC users, then rmmod, retrying while
+# cecd (D-Bus activated) might come back in between
 unload() {
 	local i holders
 	if [ ! -d /sys/module/$MODNAME ]; then

@@ -5,11 +5,11 @@
 # 70-dkms-install.hook (the new module is built and installed by then).
 # swap.sh reload-if-changed swaps only a loaded module whose build
 # (srcversion) differs from the installed one, and stops cecd,
-# cec-audio-control and the daemon around it; otherwise it restarts a daemon
-# whose binary was replaced, within the module's 10 s orphan grace, so
-# /dev/cecN stays. It owns every module and daemon restart: the scriptlet's
-# post_upgrade runs before DKMS and this hook. Silent when the transaction
-# removed nvidia-dp-cec itself.
+# cec-audio-control and nvidia-dp-cecd around it; otherwise it restarts
+# nvidia-dp-cecd when its binary was replaced, within the module's 10 s
+# orphan grace, so /dev/cecN stays. It owns every module and nvidia-dp-cecd
+# restart: the scriptlet's post_upgrade runs before DKMS and this hook.
+# Silent when the transaction removed nvidia-dp-cec itself.
 
 [Trigger]
 Operation = Install

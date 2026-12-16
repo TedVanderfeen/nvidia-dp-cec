@@ -513,7 +513,7 @@ SteamOS):
 |---|---|
 |`common.sh`|Output and dry run, privileged file operations, session users, `user_systemctl`, stopping and starting cecd and cec-audio-control, restarting WirePlumber|
 |`secure_boot.sh`|The signing abort (`signing_abort`) and the module signature checks; run by the PKGBUILD's `build()` and by `install.sh`, not installed|
-|`swap.sh`|`unload`, `reload`, `reload-if-changed`, `start-cecd`, with `--dry-run`. `reload-if-changed` swaps a loaded module whose srcversion differs from the installed one, stopping the daemon, cecd and cec-audio-control around it; when only the daemon's binary was replaced, it restarts only the daemon, within the orphan grace, so `/dev/cecN` stays|
+|`swap.sh`|`unload`, `reload`, `reload-if-changed`, `start-cecd`, with `--dry-run`. `reload-if-changed` swaps a loaded module whose srcversion differs from the installed one, stopping `nvidia-dp-cecd`, cecd and cec-audio-control around it; when only the binary of `nvidia-dp-cecd` was replaced, it restarts only `nvidia-dp-cecd`, within the orphan grace, so `/dev/cecN` stays|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 
 |What|Arch (`packaging/PKGBUILD`)|SteamOS (`packaging/steamos/install.sh`)|

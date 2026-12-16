@@ -57,11 +57,11 @@ Chrontel CH7218 adapter, TCL TV.
 
 |Area|Result|
 |---|---|
-|SteamOS install|Install over a previous version, dry run, update of the daemon alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
+|SteamOS install|Install over a previous version, dry run, update of `nvidia-dp-cecd` alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
 |`/dev/cec0`|Appears with the DRM connector and the TV's physical address; cecd claims its logical address|
 |CEC traffic|`cec-ctl` queries to the TV (power status, OSD name, CEC version, audio status) answer in 18–55 ms; TV standby and wake over CEC work|
-|Daemon restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. A daemon stopped for longer than 10 s loses the adapter, and cecd finds the new one when it starts|
-|Unloading|`rmmod` is refused while cecd or the daemon holds the module, and works once they stop|
+|`nvidia-dp-cecd` restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. When `nvidia-dp-cecd` stays stopped for longer than 10 s, the adapter goes, and cecd finds the new one once `nvidia-dp-cecd` starts again|
+|Unloading|`rmmod` is refused while cecd or `nvidia-dp-cecd` holds the module, and works once they stop|
 |Suspend and resume|No AUX errors at suspend entry; CEC resumes within milliseconds of wake-up|
 |Idle CPU|About 0.17 % of one core, waking on DisplayPort IRQ events|
 |Monitor-all|`cec-ctl -M` shows other devices' traffic only when it starts before the adapter is configured, or after the next TV power cycle, because of a bug in the kernel's CEC core; normal use doesn't need it. See [the install guide](docs/install.md#monitor-all-started-on-a-configured-adapter)|
