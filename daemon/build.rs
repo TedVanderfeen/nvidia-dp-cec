@@ -9,8 +9,21 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// The holder's sources: a change in any of them changes the id.
-const HOLDER_SOURCES: [&str; 4] = ["src/holder.rs", "src/holder_proto.rs", "src/pulse8.rs", "src/sys.rs"];
+/// What `hold` is built from, relative to this crate: the command line that dispatches to it,
+/// every module it reaches, and the manifests (the workspace's holds the release profile). A
+/// change in any of them changes the id.
+const HOLDER_SOURCES: [&str; 10] = [
+    "src/main.rs",
+    "src/holder.rs",
+    "src/holder_proto.rs",
+    "src/pulse8.rs",
+    "src/sys.rs",
+    "src/host.rs",
+    "src/exit.rs",
+    "../shared/host.rs",
+    "Cargo.toml",
+    "../Cargo.toml",
+];
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;

@@ -40,6 +40,7 @@ PA = 0x2000
 PA_INVALID = 0xFFFF
 LA4_MASK = 1 << 4
 CEC_ADAP_G_PHYS_ADDR = 0x80026101  # _IOR('a', 1, __u16)
+CEC_ADAP_S_LOG_ADDRS = 0xC05C6104  # _IOWR('a', 4, struct cec_log_addrs), 92 bytes
 
 # inotify
 IN_ATTRIB, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_OPEN = 0x4, 0x8, 0x10, 0x20
@@ -517,6 +518,76 @@ def ptrace_kick(tid):
     check(libc.ptrace(16, tid, None, None) == 0, f"PTRACE_ATTACH: errno {ctypes.get_errno()}")
     os.waitpid(tid, 0x40000000)  # __WALL
     check(libc.ptrace(17, tid, None, None) == 0, f"PTRACE_DETACH: errno {ctypes.get_errno()}")
+
+
+def claim_playback(fd):
+    """CEC_ADAP_S_LOG_ADDRS on fd, as cecd configures its adapter: a playback device, CEC 1.4.
+    Blocks until LA 4 is claimed (or the PA is still invalid)."""
+    la = struct.pack("<4sHBBII15s4s4s4s48sx", b"", 0, 5, 1, 0xFFFFFFFF, 0, b"vmtest",
+                     bytes([4, 0, 0, 0]), bytes([3, 0, 0, 0]), bytes([0x10, 0, 0, 0]), b"")
+    fcntl.ioctl(fd, CEC_ADAP_S_LOG_ADDRS, la)
+
+
+def open_before_watch(pid, trigger, timeout):
+    """Holds the holder's main thread (pid) at its inotify_add_watch() of a new /dev/cecN by
+    syscall tracing (x86_64) and opens the node then: an open the holder's watch can't see, as
+    by a consumer that opens the node on its /dev IN_CREATE before the watch exists (the holder
+    opens its own fd first). trigger() starts the node's creation once the trace runs. Returns
+    (node, fd)."""
+    import ctypes
+    PTRACE_SYSCALL, PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT = 24, 17, 0x4206, 0x4207
+    PTRACE_GET_SYSCALL_INFO, PTRACE_O_TRACESYSGOOD, WALL = 0x420E, 1, 0x40000000
+    NR_INOTIFY_ADD_WATCH = 254
+    check(os.uname().machine == "x86_64", "syscall numbers are x86_64's")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    libc.ptrace.restype = ctypes.c_long
+
+    def stopped(deadline):
+        """The tracee's next stop: its wait status. Polled, so that the scenario never hangs."""
+        while True:
+            wpid, st = os.waitpid(pid, WALL | os.WNOHANG)
+            if wpid:
+                check(os.WIFSTOPPED(st), f"holder ended while traced: status {st:#x}")
+                return st
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.0002)
+
+    check(libc.ptrace(PTRACE_SEIZE, pid, None, PTRACE_O_TRACESYSGOOD) == 0,
+          f"PTRACE_SEIZE: errno {ctypes.get_errno()}")
+    try:
+        libc.ptrace(PTRACE_INTERRUPT, pid, None, None)
+        check(stopped(time.monotonic() + 5) is not None, "PTRACE_INTERRUPT: no stop")
+        trigger()
+        end = time.monotonic() + timeout
+        info_buf = ctypes.create_string_buffer(88)
+        sig = 0
+        while True:
+            libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
+            sig = 0
+            st = stopped(end)
+            if st is None:
+                libc.ptrace(PTRACE_INTERRUPT, pid, None, None)
+                stopped(time.monotonic() + 5)
+                raise Fail("the holder added no watch on a new node")
+            s = os.WSTOPSIG(st)
+            if s == signal.SIGTRAP | 0x80:
+                libc.ptrace(PTRACE_GET_SYSCALL_INFO, pid, ctypes.c_void_p(88), info_buf)
+                if info_buf.raw[0] != 1:  # PTRACE_SYSCALL_INFO_ENTRY
+                    continue
+                nr, _, path_at = struct.unpack_from("<QQQ", info_buf.raw, 24)
+                if nr != NR_INOTIFY_ADD_WATCH:
+                    continue
+                with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+                    mem.seek(path_at)
+                    path = mem.read(64).split(b"\0", 1)[0].decode(errors="replace")
+                if re.fullmatch(r"/dev/cec\d+", path):
+                    return path, os.open(path, os.O_RDWR)
+            elif st >> 16 == 0:  # a signal-delivery stop: deliver it
+                sig = s
+    finally:
+        libc.ptrace(PTRACE_DETACH, pid, None, None)
 
 
 def seat(active):
@@ -1250,6 +1321,69 @@ def sc_barrier_cap():
         check(d.wait_node(1, 5 * SLOW), "no node after the U")
     finally:
         c.stop()
+
+
+@scenario("consumer_open_before_watch")
+def sc_consumer_open_before_watch():
+    """A consumer that opens a new node before the holder's watch exists (its IN_OPEN missed)
+    and configures it, as cecd on udev's add: the holder counts it as a consumer at the next
+    death, so the barrier waits for the new node instead of answering "no consumer"."""
+    live(seats=True)
+    d = G.daemon
+    seat(True)
+
+    def recreate():
+        d.send(b"C", 1)
+        d.send(b"O", 1, KEY.encode())
+
+    node, fd = open_before_watch(G.holder.p.pid, recreate, 10 * SLOW)
+    try:
+        claim_playback(fd)
+        check(wait_for(lambda: status_mask(node) == LA4_MASK, 5 * SLOW),
+              f"LA 4 not claimed on {node}: {cec_status(node)!r}")
+        line = port_line()
+        check(line.endswith(" opens 0"), f"the holder saw the open: {line}")
+        m = d.mark()
+        freeze()
+        died_and_back(d, m)
+    finally:
+        os.close(fd)
+    rc, outcome, waited, took = barrier()
+    info(f"{node} opened before the watch, LA 4 claimed; barrier after the freeze: {outcome}, "
+         f"holder {waited} ms")
+    check(outcome == "a new node was not opened within 300 ms", outcome)
+
+
+@scenario("consumer_open_new_node_before_watch")
+def sc_consumer_open_new_node_before_watch():
+    """After a death with a consumer, the consumer opens the re-created node before the
+    holder's watch exists and configures it: the barrier counts that as the node's open."""
+    live(seats=True)
+    d = G.daemon
+    seat(True)
+    c = Consumer(reopen=False)
+    try:
+        d.up = 0.3  # the node comes after the trace runs
+        m = d.mark()
+        freeze()
+        check(d.wait("D", m, timeout=5 * SLOW), "no D")
+        res = {}
+        bt = threading.Thread(target=lambda: res.update(r=barrier()), daemon=True)
+        bt.start()
+        node, fd = open_before_watch(G.holder.p.pid, lambda: None, 5 * SLOW)
+        try:
+            claim_playback(fd)
+            bt.join(5 * SLOW)
+            line = port_line()
+        finally:
+            os.close(fd)
+    finally:
+        c.stop()
+    check("r" in res, "the barrier did not return")
+    rc, outcome, waited, took = res["r"]
+    info(f"{node} opened before the watch and configured; barrier: {outcome}, holder {waited} ms")
+    check(line.endswith(" opens 0"), f"the holder saw the open: {line}")
+    check(outcome == "every new node was opened by its consumer" and waited < 1500, f"{outcome}, {waited} ms")
 
 
 @scenario("seat_gate_waits")

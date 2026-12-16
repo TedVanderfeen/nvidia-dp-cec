@@ -58,6 +58,8 @@ Main suite:
 | `libcec` | libcec 8.1.7's `cec-client`: registers and keeps PA 2.0.0.0, `tx 40:8f` answered; a daemon restart goes unnoticed; a freeze ends its connection and it registers again on the re-created node |
 | `status_live` | `nvidia-dp-cecd status`: both version lines with the same build id, the port line |
 | `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_opened`, `barrier_not_opened`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of §3.5's table, with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that keeps the node open and re-opens it 50 ms after it appears |
+| `consumer_open_before_watch` | a consumer opens a new node while the holder is held (syscall tracing) at its node watch, so its `IN_OPEN` is missed (`status`: `opens 0`), and claims LA 4 on that fd: the next freeze's barrier waits for the new node ("not opened within 300 ms", not "no consumer") |
+| `consumer_open_new_node_before_watch` | after a death with a consumer, the re-created node is opened the same way before the watch and configured: the barrier answers "every new node was opened" |
 | `seat_gate_waits` | seat0 lost just before the freeze: no node until it is active again (`waiting-for-seat0`); the barrier answers after 250 ms meanwhile |
 | `seat_gate_cap` | seat0 never comes back: the node after 10 s, with a warning |
 | `seat_lost_long_before` | seat0 lost more than 30 s before the death: no wait |

@@ -27,6 +27,18 @@
 //! - **Clients** (§2.4): one daemon at a time, handles from the daemon, `F errno` when a port
 //!   can't be created (R4), orphans closed 10 s after a daemon connects; the barrier's answer
 //!   (§3.5, [`BarrierOutcome`]) and the status lines.
+//! - **Consumers the node watch missed**: another process can open a new `/dev/cecN` between its
+//!   creation and the holder's watch. `pulse8-cec` enables the adapter and sets a non-zero ack
+//!   mask only for a consumer that configured it (logical addresses or monitor-all; the holder's
+//!   own PA ioctl claims nothing), so an adapter configured since the port's last death counts
+//!   as an open node at the next death and as the new node's first open for the barrier. Sticky
+//!   until the death: the dying adapter unconfigures and disables itself through the pty
+//!   (`cec_devnode_unregister`) before its reader returns.
+//! - **Suspends** (§3.5): the shell compares `CLOCK_BOOTTIME − CLOCK_MONOTONIC` after every
+//!   `poll()` ([`sys::slept_ms`]); after a suspend the barrier also waits, within its cap, for the
+//!   death of every port that was live at it, since a reader's wake datagram can come after the
+//!   barrier's `W`. Without a suspend seen, a death makes it wait [`BARRIER_GRACE_MS`] for the
+//!   other live ports' deaths.
 //!
 //! Structure: [`Core`] is the pure state machine, fed the clock (`CLOCK_MONOTONIC` ms, which
 //! stops during suspend), socket bytes, pty bytes, reader deaths, inotify events and seat0's
@@ -86,6 +98,10 @@ pub(crate) const BARRIER_SEAT_MS: Ms = 250;
 pub(crate) const BARRIER_SETTLE_MS: Ms = 20;
 pub(crate) const BARRIER_UNOPENED_MS: Ms = 300;
 pub(crate) const BARRIER_CAP_MS: Ms = 1500;
+/// Without a suspend seen, the barrier waits this long after `W` for the deaths of the live
+/// ports when another port died: an undetected sleep (shorter than [`sys::RESUME_GAP_MS`], or a
+/// freeze without one).
+pub(crate) const BARRIER_GRACE_MS: Ms = 100;
 /// How long the one-shot clients wait for the holder (§3.5: the barrier's own 2 s cap).
 const CLIENT_WAIT: Duration = Duration::from_secs(2);
 
@@ -243,6 +259,11 @@ struct Port {
     /// A connected daemon hasn't re-opened it: closed then.
     orphan_at: Option<Ms>,
     death: Option<Death>,
+    /// Live at the last suspend the holder saw, and its death hasn't come yet.
+    due: bool,
+    /// A consumer configured the current adapter (module documentation): `pulse8-cec` sent
+    /// `SET_CONTROLLED` 1 or a non-zero `SET_ACK_MASK` since the port's last death.
+    claimed: bool,
 }
 
 impl Port {
@@ -335,6 +356,8 @@ pub(crate) struct Core {
     seat_active: bool,
     /// When seat0 last lost its active session.
     seat_lost: Option<Ms>,
+    /// A suspend was seen since the last barrier's answer.
+    resumed: bool,
     scratch: Vec<u8>,
 }
 
@@ -350,6 +373,7 @@ impl Core {
             daemon_left: None,
             seat_active,
             seat_lost: None,
+            resumed: false,
             scratch: Vec::new(),
         }
     }
@@ -557,6 +581,8 @@ impl Core {
                     tx: None,
                     orphan_at: None,
                     death: None,
+                    due: false,
+                    claimed: false,
                 });
                 to_daemon(&mut self.clients, daemon, Some(handle), &Msg::Attached { existing: false });
             }
@@ -590,7 +616,10 @@ impl Core {
                     p.fw.tx_result(seq, status, &mut self.scratch);
                     p.to_pty(&self.scratch);
                     p.tx = None;
-                    log(Level::Debug, format_args!("{}: transmit {seq}: {status:?} after {} ms", p.key, now - t.eom));
+                    log(
+                        Level::Debug,
+                        format_args!("{}: transmit {seq}: {status:?} after {} ms", p.key, now.saturating_sub(t.eom)),
+                    );
                 }
                 _ => log(Level::Debug, format_args!("{}: late result of transmit {seq} dropped", p.key)),
             },
@@ -659,6 +688,14 @@ impl Core {
                 None => None,
             };
             p.to_pty(&self.scratch);
+            // A consumer configured the adapter; its open may have come before the node watch.
+            if matches!(event, Some(Msg::Enable { on: true } | Msg::AckMask { mask: 1.. })) {
+                p.claimed = true;
+                if let Some(n) = p.node.as_mut().filter(|n| n.opened.is_none()) {
+                    n.opened = Some(now);
+                    log(Level::Debug, format_args!("{}: {} configured by a consumer", p.key, n.path));
+                }
+            }
             if let Some(m) = event {
                 to_daemon(&mut self.clients, self.daemon, p.handle, &m);
             }
@@ -667,7 +704,7 @@ impl Core {
     }
 
     fn daemon_expected(&self, now: Ms) -> bool {
-        self.daemon.is_some() || self.daemon_left.is_some_and(|t| now - t < DAEMON_EXPECTED_MS)
+        self.daemon.is_some() || self.daemon_left.is_some_and(|t| now.saturating_sub(t) < DAEMON_EXPECTED_MS)
     }
 
     /// A transmit at `TRANSMIT_EOM`: to the daemon, held for one, or failed at once (§2.3).
@@ -721,18 +758,21 @@ impl Core {
         let Some(i) = self.port_index(id) else {
             return;
         };
-        let seat = self.seat_active || self.seat_lost.is_some_and(|t| now - t <= SEAT_WINDOW_MS);
+        let seat = self.seat_active || self.seat_lost.is_some_and(|t| now.saturating_sub(t) <= SEAT_WINDOW_MS);
         let seat_gate = seat && !self.seat_active;
         let daemon_gate = self.daemon.is_some();
         let daemon = self.daemon;
         let p = &mut self.ports[i];
-        let consumer = p.consumers > 0 || p.last_close.is_some_and(|t| now - t <= CLOSE_WINDOW_MS);
+        // A configured adapter: a consumer the node watch may have missed.
+        let consumer =
+            p.consumers > 0 || p.last_close.is_some_and(|t| now.saturating_sub(t) <= CLOSE_WINDOW_MS) || p.claimed;
         // The kept fd first: it would keep the old adapter's minor (§2.5).
         if p.node.take().is_some_and(|n| n.kept) {
             io.close_node(id);
         }
         p.consumers = 0;
         p.last_close = None;
+        p.claimed = false;
         // R7: the daemon must not send it late.
         if let Some(t) = p.tx.take() {
             if t.sent {
@@ -746,6 +786,7 @@ impl Core {
         p.gen = p.gen.wrapping_add(1);
         to_daemon(&mut self.clients, daemon, p.handle, &Msg::Died { gen: p.gen });
         p.death = Some(Death { seat, consumer });
+        p.due = false;
         log(
             Level::Info,
             format_args!(
@@ -770,7 +811,10 @@ impl Core {
         if let Some(g) = p.gate.filter(|g| !g.seat && !g.daemon) {
             p.gate = None;
             io.release(p.id);
-            log(Level::Info, format_args!("{}: registering again, {} ms after the death", p.key, now - g.died_at));
+            log(
+                Level::Info,
+                format_args!("{}: registering again, {} ms after the death", p.key, now.saturating_sub(g.died_at)),
+            );
         }
     }
 
@@ -794,7 +838,23 @@ impl Core {
         }
         to_daemon(&mut self.clients, self.daemon, p.handle, &Msg::Node { path: &path });
         log(Level::Info, format_args!("{}: {path} on {serio} (pts {})", p.key, p.pts));
-        p.node = Some(Node { path, serio: serio.to_owned(), kept, at: now, opened: None });
+        // Configured before its creation reached us: opened by a consumer already.
+        let opened = p.claimed.then_some(now);
+        p.node = Some(Node { path, serio: serio.to_owned(), kept, at: now, opened });
+        self.settle(now, io);
+    }
+
+    /// The system slept `slept` ms (the shell saw `CLOCK_BOOTTIME − CLOCK_MONOTONIC` grow): every
+    /// port live now, with no death since the last barrier, is to die at it; the barrier waits
+    /// for those deaths (§3.5). Called before any event that came after the thaw.
+    pub(crate) fn resumed(&mut self, slept: Ms, now: Ms, io: &mut impl PortIo) {
+        self.resumed = true;
+        let mut due = 0;
+        for p in &mut self.ports {
+            p.due = p.gate.is_none() && p.death.is_none();
+            due += u32::from(p.due);
+        }
+        log(Level::Info, format_args!("the system slept {slept} ms; {due} port(s) to die and register again"));
         self.settle(now, io);
     }
 
@@ -911,7 +971,22 @@ impl Core {
 
     /// The barrier rules of §3.5 for a `W` that arrived at `w`.
     fn verdict(&self, w: Ms, now: Ms) -> Verdict {
+        let cap = w + BARRIER_CAP_MS;
         let deaths = || self.ports.iter().filter_map(|p| p.death.map(|d| (p, d)));
+        // Deaths still to come: after a suspend, every port live at it (up to the cap); without
+        // one seen, the other live ports when one died (a short grace).
+        let pending = if self.resumed {
+            self.ports.iter().any(|p| p.due).then_some(cap)
+        } else if deaths().next().is_some() {
+            self.ports.iter().any(|p| p.death.is_none() && p.gate.is_none()).then_some(w + BARRIER_GRACE_MS)
+        } else {
+            None
+        };
+        match pending {
+            Some(t) if now < t => return Verdict::WaitUntil(t),
+            Some(t) if t == cap => return Verdict::Answer(BarrierOutcome::Cap),
+            _ => {}
+        }
         if deaths().next().is_none() {
             return Verdict::Answer(BarrierOutcome::NoDeath);
         }
@@ -922,7 +997,6 @@ impl Core {
         if relevant.peek().is_none() {
             return Verdict::Answer(BarrierOutcome::NoConsumer);
         }
-        let cap = w + BARRIER_CAP_MS;
         if now >= cap {
             return Verdict::Answer(BarrierOutcome::Cap);
         }
@@ -965,7 +1039,7 @@ impl Core {
                 continue;
             };
             if let Verdict::Answer(outcome) = self.verdict(w, now) {
-                let waited = now - w;
+                let waited = now.saturating_sub(w);
                 let c = &mut self.clients[ci];
                 c.wait = None;
                 c.push(0, &Msg::WaitDone { outcome, waited_ms: u16::try_from(waited).unwrap_or(u16::MAX) });
@@ -978,8 +1052,10 @@ impl Core {
             }
         }
         if answered {
+            self.resumed = false;
             for p in &mut self.ports {
                 p.death = None;
+                p.due = false;
             }
         }
         self.reap(now, io);
@@ -1264,6 +1340,7 @@ fn serve(
     let mut fds: Vec<PollFd> = Vec::new();
     let mut port_ids: Vec<u32> = Vec::new();
     let mut buf = [0; 512];
+    let mut boot_offset = sys::boot_offset_ms();
     while !sys::terminated() {
         let now = ms(t0);
         fds.clear();
@@ -1286,7 +1363,13 @@ fn serve(
             }
         }
         let now = ms(t0);
-        // Deaths first: a port's new set-up commands come after its death.
+        // A suspend first: the barrier must know of it before any event after the thaw.
+        let offset = sys::boot_offset_ms();
+        if let Some(slept) = sys::slept_ms(boot_offset, offset) {
+            core.resumed(slept, now, shell);
+        }
+        boot_offset = offset;
+        // Deaths next: a port's new set-up commands come after its death.
         if fds[1].readable() {
             let mut b = [0; 4];
             while let Ok(4) = wake.recv(&mut b) {

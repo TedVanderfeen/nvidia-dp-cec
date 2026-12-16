@@ -4,10 +4,11 @@
 //! (§7.3), handles (R5), a `K` before or while a transmit is taken (R7), `U gen` only after an RM
 //! call returned after the `D` (§3.3), the output cap (R2), and the registrar's transmit results.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::exit;
 use crate::holder_link::{ConnectError, Event, HolderLink, HolderRegistrar};
@@ -107,6 +108,26 @@ fn a_holder_that_doesnt_answer_is_exit_4() {
     let e = HolderLink::handshake(d, Duration::from_millis(50)).err().unwrap();
     assert!(matches!(e, ConnectError::NotAnswering), "{e:?}");
     assert_eq!(e.exit_code(), exit::TRANSIENT);
+}
+
+#[test]
+fn a_holder_sending_part_of_its_answer_does_not_stretch_the_wait() {
+    let (d, mut h) = UnixStream::pair().unwrap();
+    let wait = Duration::from_millis(400);
+    // The first byte of a hello reply 250 ms in, then nothing: a read that waited the whole
+    // timeout again would end at 650 ms.
+    let dribble = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        h.write_all(&[12]).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        h
+    });
+    let t = Instant::now();
+    let e = HolderLink::handshake(d, wait).err().unwrap();
+    let took = t.elapsed();
+    assert!(matches!(e, ConnectError::NotAnswering), "{e:?}");
+    assert!(took >= wait && took < Duration::from_millis(600), "{took:?}");
+    drop(dribble.join().unwrap());
 }
 
 #[test]

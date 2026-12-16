@@ -196,7 +196,7 @@ impl HolderLink {
     /// The hello on the connected `sock`, then the link, non-blocking.
     pub(crate) fn handshake(mut sock: UnixStream, timeout: Duration) -> Result<Self, ConnectError> {
         let proto = ConnectError::Protocol;
-        sock.set_read_timeout(Some(timeout)).map_err(proto)?;
+        let deadline = Instant::now() + timeout;
         sock.set_write_timeout(Some(timeout)).map_err(proto)?;
         let mut out = OutBuf::new(SOCKET_CAP);
         // Seven bytes into an empty buffer always fit.
@@ -206,8 +206,13 @@ impl HolderLink {
             return Err(ConnectError::NotAnswering);
         }
         let mut inbuf = InBuf::new();
-        let start = Instant::now();
         let (major, minor) = loop {
+            // Each read ends at the one deadline: a holder sending a byte at a time can't stretch it.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ConnectError::NotAnswering);
+            }
+            sock.set_read_timeout(Some(left)).map_err(proto)?;
             if !inbuf.fill(&mut sock).map_err(proto)? {
                 return Err(proto(io::Error::new(io::ErrorKind::UnexpectedEof, "the holder hung up")));
             }
@@ -219,9 +224,6 @@ impl HolderLink {
                     }
                     Err(e) => return Err(proto(proto_error(e))),
                 }
-            }
-            if start.elapsed() >= timeout {
-                return Err(ConnectError::NotAnswering);
             }
         };
         if major != VERSION_MAJOR {
