@@ -8,9 +8,10 @@
 # Arch: the nvidia-dp-cec package enables it. SteamOS:
 # packaging/steamos/install.sh enables it and fills in the daemon's path,
 # making only /home/.nvidia-dp-cec visible (read-only) under ProtectHome.
-# Arch: to change the unregister delay for a display that went away (default
-# 60 s), use a drop-in that resets ExecStart= and runs the daemon with
-# "run --unregister-delay SECONDS".
+# Options for "run" (--unregister-delay SECONDS|never, --snoop, -v) go in
+# NVDPCECD_OPTS through a drop-in (systemctl edit nvidia-dp-cecd), quoted as
+# Environment="NVDPCECD_OPTS=--unregister-delay 1000 -v", never in a copy of
+# ExecStart=, so a later install can change ExecStart= safely.
 #
 # The daemon needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA
@@ -31,7 +32,9 @@ After=nvidia-dp-cec-holder.service nvidia-persistenced.service
 
 [Service]
 Type=exec
-ExecStart=@DAEMON@ run
+Environment=NVDPCECD_OPTS=
+# $NVDPCECD_OPTS unbraced: split at whitespace, nothing when empty
+ExecStart=@DAEMON@ run $NVDPCECD_OPTS
 # Exit codes (design docs/reports/serio-cec-design.md §7.3): 0 stopped, 1
 # runtime failure, 2 this system can't be served (not root, bad command line,
 # unsupported NVIDIA driver, no NVIDIA GPU), 3 the holder speaks another

@@ -321,8 +321,9 @@ Common failures:
 
 ### Changing how the daemon runs
 
-The sections below change the daemon's command line with a drop-in that
-replaces its `ExecStart=`:
+The sections below add options to the daemon's `run` command. They go in
+the unit's `NVDPCECD_OPTS` variable through a drop-in, the same on SteamOS
+and Arch:
 
 ```bash
 sudo systemctl edit nvidia-dp-cecd.service
@@ -330,11 +331,11 @@ sudo systemctl edit nvidia-dp-cecd.service
 
 ```ini
 [Service]
-ExecStart=
-ExecStart=/usr/bin/nvidia-dp-cecd run --unregister-delay 1000
+Environment="NVDPCECD_OPTS=--unregister-delay 1000"
 ```
 
-On SteamOS the path is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`. Then
+Keep the quotes: without them systemd reads each space as the start of
+another variable. Several options go inside the one pair of quotes. Then
 `sudo systemctl restart nvidia-dp-cecd`; `/dev/cecN` stays across the
 restart. `sudo systemctl revert nvidia-dp-cecd` removes the drop-in.
 
@@ -365,8 +366,7 @@ For a while, run the daemon with `-v`:
 
 ```ini
 [Service]
-ExecStart=
-ExecStart=/usr/bin/nvidia-dp-cecd -v run
+Environment="NVDPCECD_OPTS=-v"
 ```
 
 It logs tunneling and monitor-all on and off, the logical-address mask,
