@@ -264,7 +264,7 @@ struct Port {
 }
 
 impl Port {
-    fn to_pty(&mut self, bytes: &[u8]) {
+    fn queue_pty(&mut self, bytes: &[u8]) {
         if self.out.push(bytes).is_err() && !self.out_full_logged {
             self.out_full_logged = true;
             log(Level::Warn, format_args!("{}: pty output over {PTY_CAP} bytes: dropping it", self.key));
@@ -598,14 +598,14 @@ impl Core {
             Msg::Rx { frame } if p.gate.is_none() => {
                 self.scratch.clear();
                 rx_frames(frame, &mut self.scratch);
-                p.to_pty(&self.scratch);
+                p.queue_pty(&self.scratch);
             }
             Msg::Rx { .. } => log(Level::Debug, format_args!("{}: frame while re-registering: dropped", p.key)),
             Msg::TxResult { seq, status } => match p.tx {
                 Some(t) if t.seq == seq && t.sent => {
                     self.scratch.clear();
                     p.fw.tx_result(seq, status, &mut self.scratch);
-                    p.to_pty(&self.scratch);
+                    p.queue_pty(&self.scratch);
                     p.tx = None;
                     log(
                         Level::Debug,
@@ -668,7 +668,7 @@ impl Core {
                 Some(Event::Transmit { seq, bcast, frame }) => {
                     let mut t = Tx { seq, bcast, frame: [0; 16], len: frame.len(), eom: now, sent: false };
                     t.frame[..frame.len()].copy_from_slice(frame);
-                    p.to_pty(&self.scratch);
+                    p.queue_pty(&self.scratch);
                     self.transmit(i, t, now);
                     continue;
                 }
@@ -678,7 +678,7 @@ impl Core {
                 }
                 None => None,
             };
-            p.to_pty(&self.scratch);
+            p.queue_pty(&self.scratch);
             // A consumer configured the adapter.
             if !p.claimed && matches!(event, Some(Msg::Enable { on: true } | Msg::AckMask { mask: 1.. })) {
                 p.claimed = true;
@@ -720,7 +720,7 @@ impl Core {
         } else {
             self.scratch.clear();
             p.fw.tx_result(t.seq, TxStatus::Error, &mut self.scratch);
-            p.to_pty(&self.scratch);
+            p.queue_pty(&self.scratch);
             log(Level::Debug, format_args!("{}: transmit {} failed: no daemon", p.key, t.seq));
         }
     }
@@ -879,7 +879,7 @@ impl Core {
             p.tx = None;
             self.scratch.clear();
             p.fw.tx_result(t.seq, TxStatus::Error, &mut self.scratch);
-            p.to_pty(&self.scratch);
+            p.queue_pty(&self.scratch);
             if t.sent {
                 to_daemon(&mut self.clients, daemon, p.handle, &Msg::Cancel { seq: t.seq });
             }
@@ -1031,7 +1031,7 @@ impl Core {
                 p.tx = None;
                 self.scratch.clear();
                 p.fw.tx_result(t.seq, TxStatus::Error, &mut self.scratch);
-                p.to_pty(&self.scratch);
+                p.queue_pty(&self.scratch);
                 log(Level::Debug, format_args!("{}: transmit {} failed: its daemon disconnected", p.key, t.seq));
             }
             if let Some(g) = &mut p.gate {
@@ -1376,11 +1376,8 @@ fn serve(
             if !fds[first_port + k].readable() {
                 continue;
             }
-            loop {
-                let r = match shell.ports.get(&id) {
-                    Some(res) => (&res.master).read(&mut buf),
-                    None => break,
-                };
+            while let Some(res) = shell.ports.get(&id) {
+                let r = (&res.master).read(&mut buf);
                 match r {
                     Ok(0) => break,
                     Ok(n) => core.pty_input(id, &buf[..n], now, shell),

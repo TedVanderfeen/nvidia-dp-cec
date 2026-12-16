@@ -220,8 +220,9 @@ git history. File-level detail:
   [`docs/development.md`](docs/development.md#tests)):
   - `pixi run check`: `make` (the daemon, warning-free; also the dead-code
     check), `make test` (every host test through cargo,
-    warnings as errors, no GPU or root needed), the shellcheck lint of the
-    packaging scripts and `python3 tools/nvaux-probe.py --help`.
+    warnings as errors, no GPU or root needed), `cargo clippy` over every
+    target with warnings as errors, the shellcheck lint of the packaging
+    scripts and `python3 tools/nvaux-probe.py --help`.
   - `make static` builds the musl binary warning-free (the musl target is
     outside pixi).
   - `make vmtest`: the holder against the kernel's `serport` and

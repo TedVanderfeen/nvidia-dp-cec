@@ -174,7 +174,8 @@ fn gpu_without_display_is_closed() {
 
 #[test]
 fn set_up_failures_skip_the_gpu_and_release_it() {
-    let cases: [(&dyn Fn(&FakeRm), &str); 4] = [
+    type Inject<'a> = &'a dyn Fn(&FakeRm);
+    let cases: [(Inject<'_>, &str); 4] = [
         (&|rm| rm.fail(Op::Control(NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2), 0x1f), "GPU 0x100: GET_ID_INFO_V2 failed (status 0x1f)"),
         (&|rm| rm.with(|s| s.open_refused.push(0x100)), &format!("GPU 0x100: open_gpu failed ({OPEN_GPU_ERR})")),
         (&|rm| rm.fail(Op::Alloc(NV01_DEVICE_0), 0x1f), "GPU 0x100: device allocation failed (status 0x1f)"),

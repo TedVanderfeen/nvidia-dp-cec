@@ -534,7 +534,7 @@ branch they are used with. The hard rules behind this are in
 ## Building
 
 ```bash
-pixi run check        # build, host tests, shellcheck, probe help: the everyday checks
+pixi run check        # build, host tests, clippy, shellcheck, probe help: the everyday checks
 make                  # build/nvidia-dp-cecd
 make static           # the same, statically linked (musl)
 make test             # host tests
@@ -554,9 +554,10 @@ single file. SteamOS gets it; Arch's package uses the dynamic one (glibc and
 
 `pixi.toml` pins the everyday tools from conda-forge: Rust, a C compiler
 (the linker), `make`, Python and shellcheck. `pixi run check` runs `make`,
-`make test`, the shellcheck lint of the packaging scripts and
+`make test`, `cargo clippy --workspace --all-targets -- -D warnings`, the
+shellcheck lint of the packaging scripts and
 `python3 tools/nvaux-probe.py --help`; the single tasks are `build`, `test`,
-`lint-shell` and `probe-help`. Binaries pixi builds carry an RPATH into
+`lint-rust`, `lint-shell` and `probe-help`. Binaries pixi builds carry an RPATH into
 `.pixi/`, so they are for development only: the Arch package and the SteamOS
 build use the system's or Valve's toolchain.
 

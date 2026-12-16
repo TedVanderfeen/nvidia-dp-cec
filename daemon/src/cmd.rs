@@ -51,6 +51,9 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
     })
 }
 
+/// Looks up the DRM connector that shows `edid` on the GPU at the PCI address.
+pub(crate) type ConnectorLookup<'a> = dyn Fn(PciAddr, &[u8]) -> Result<Connector, Lookup> + 'a;
+
 /// `probe`: every GPU the driver lists, its connected DisplayPort displays, their adapters, CEC
 /// tunnelling and DRM connector, read-only. `connector` looks up the DRM connector showing an EDID
 /// on a GPU (the daemon: `crate::drm::find_connector`).
@@ -58,7 +61,7 @@ pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,
     s: &Session<R>,
-    connector: &dyn Fn(PciAddr, &[u8]) -> Result<Connector, Lookup>,
+    connector: &ConnectorLookup<'_>,
     host: &H,
 ) -> io::Result<()> {
     let mut edid_buf = Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed());

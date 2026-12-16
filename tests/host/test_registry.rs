@@ -105,7 +105,7 @@ impl Table {
     }
 
     /// The holder sends `msg` for `port`; the daemon reads and handles it.
-    fn from_holder(&mut self, port: u8, msg: Msg<'_>) {
+    fn holder_sends(&mut self, port: u8, msg: Msg<'_>) {
         self.holder.send(port, msg);
         assert!(self.reg.link.read().unwrap());
         self.reg.holder_events(&self.s, &mut self.sig, false, sys::boot_offset_ms(), &self.host);
@@ -180,7 +180,8 @@ fn registers_at_once_with_the_connector() {
 fn registers_at_once_without_a_connector_and_keeps_the_port_when_one_shows_up() {
     // R1: no wait for the DRM connector, no registration again for it.
     let e = edid(0x1000);
-    let cases: [(&str, fn(&DrmTree, &[u8]), fn(&DrmTree, &[u8])); 3] = [
+    type Setup = fn(&DrmTree, &[u8]);
+    let cases: [(&str, Setup, Setup); 3] = [
         (
             "no DRM connector has its EDID",
             |t, _| t.card(0, "0000:01:00.0"),
@@ -260,18 +261,18 @@ fn a_failing_disable_is_debug_while_the_display_is_missing_and_a_warning_otherwi
     let (mut t, d, e) = registered();
     t.host.debug = true;
     let off = "NVIDIA DP-1: request Enable(false) failed";
-    t.from_holder(1, Msg::Enable { on: false });
+    t.holder_sends(1, Msg::Enable { on: false });
     assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 0), "connected");
     // The scan misses the display: invalid at once (the framework disables the adapter).
     t.scan_done(500);
-    t.from_holder(1, Msg::Enable { on: false });
+    t.holder_sends(1, Msg::Enable { on: false });
     assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 1), "missing");
     // Anything but a disable is a warning all the same.
-    t.from_holder(1, Msg::Enable { on: true });
+    t.holder_sends(1, Msg::Enable { on: true });
     assert!(t.host.logged(Level::Warn, "NVIDIA DP-1: request Enable(true) failed"));
     // Back.
     assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
-    t.from_holder(1, Msg::Enable { on: false });
+    t.holder_sends(1, Msg::Enable { on: false });
     assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (2, 1), "back");
 }
 
@@ -367,7 +368,7 @@ fn registration_without_a_free_handle_is_retried_and_logged_once() {
 fn holder_open_failure_is_retried_at_the_next_scan_with_one_log_line() {
     // R4: the holder's F comes after the O.
     let (mut t, d, e) = registered();
-    t.from_holder(1, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(1, Msg::OpenFailed { errno: EACCES });
     assert_eq!(t.got(), [], "no close: the holder has no port there");
     assert_eq!(t.handle(0, 0x100), None);
     assert_eq!(t.count(Level::Warn, "NVIDIA DP-1: the holder could not open its port (Permission denied"), 1);
@@ -377,25 +378,25 @@ fn holder_open_failure_is_retried_at_the_next_scan_with_one_log_line() {
     assert_eq!(t.seen(0, &d, Some(&e)), Some(2));
     assert_eq!(t.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: 0x1000 })]);
     // Failing again with the same errno logs nothing more.
-    t.from_holder(2, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(2, Msg::OpenFailed { errno: EACCES });
     assert_eq!(t.seen(0, &d, Some(&e)), Some(3));
     assert_eq!(t.count(Level::Warn, "the holder could not open its port"), 1);
     assert_eq!(t.count(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"), 1);
 
     // Attached at last: logged once.
-    t.from_holder(3, Msg::Attached { existing: false });
-    t.from_holder(3, Msg::Attached { existing: false });
+    t.holder_sends(3, Msg::Attached { existing: false });
+    t.holder_sends(3, Msg::Attached { existing: false });
     assert_eq!(t.count(Level::Info, "NVIDIA DP-1: holder port new"), 2);
     assert_eq!(t.count(Level::Info, "NVIDIA DP-1: the holder opened its port"), 1);
     // A failure after that is new again.
-    t.from_holder(3, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(3, Msg::OpenFailed { errno: EACCES });
     assert_eq!(t.count(Level::Warn, "the holder could not open its port"), 2);
 }
 
 #[test]
 fn a_display_whose_open_failed_is_forgotten_when_it_goes() {
     let (mut t, _, _) = registered();
-    t.from_holder(1, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(1, Msg::OpenFailed { errno: EACCES });
     assert_eq!(t.scan_done(500), None, "no port: nothing to wait for");
     assert_eq!(t.got(), []);
     assert!(t.reg.adapters.is_empty());
@@ -406,8 +407,8 @@ fn a_display_whose_open_failed_is_forgotten_when_it_goes() {
 fn messages_for_an_unknown_handle_are_ignored() {
     let (mut t, _, _) = registered();
     t.host.debug = true;
-    t.from_holder(7, Msg::OpenFailed { errno: EACCES });
-    t.from_holder(7, Msg::Attached { existing: true });
+    t.holder_sends(7, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(7, Msg::Attached { existing: true });
     assert_eq!(t.got(), []);
     assert_eq!(t.handle(0, 0x100), Some(1));
     assert_eq!(t.count(Level::Debug, "for unknown handle 7"), 2);
@@ -436,7 +437,7 @@ fn handles_are_fresh_per_registration_and_entries_keyed_by_gpu_and_display() {
     let mut seen = vec![1, 2];
     let mut last = 1;
     for _ in 1..10 {
-        t.from_holder(last, Msg::OpenFailed { errno: EACCES });
+        t.holder_sends(last, Msg::OpenFailed { errno: EACCES });
         last = t.seen(0, &a, Some(&e)).unwrap();
         assert!(!seen.contains(&last), "handle {last} reused");
         seen.push(last);
@@ -471,7 +472,7 @@ fn only_entries_with_a_port_are_registered() {
     assert_eq!(t.seen(0, &facts(PCI, 0x100), Some(&e)), Some(1));
     assert_eq!(t.seen(0, &facts(PCI, 0x200), Some(&e)), Some(2));
     assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(3));
-    t.from_holder(3, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(3, Msg::OpenFailed { errno: EACCES });
     let handles: Vec<Option<u8>> = t.reg.adapters.iter().map(|a| a.handle).collect();
     assert_eq!(handles, [Some(1), Some(2), None]);
     t.scan_done(0);
@@ -514,7 +515,7 @@ fn traffic_reaches_the_registered_ports_only() {
     let (mut t, _, _) = registered();
     let e = edid(0x2000);
     assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(2));
-    t.from_holder(2, Msg::OpenFailed { errno: EACCES });
+    t.holder_sends(2, Msg::OpenFailed { errno: EACCES });
     t.got();
     let Table { reg, .. } = &mut t;
     reg.adapters[0].received(&mut reg.link, &[0x04, 0x36]);
@@ -522,8 +523,8 @@ fn traffic_reaches_the_registered_ports_only() {
     assert_eq!(t.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x36] })]);
     // A transmit whose AUX fails (no GPU here) is answered with an error at once; none for a
     // handle the table doesn't have.
-    t.from_holder(1, Msg::Transmit { seq: 5, bcast: false, frame: &[0x40, 0x04] });
-    t.from_holder(2, Msg::Transmit { seq: 6, bcast: false, frame: &[0x40, 0x04] });
+    t.holder_sends(1, Msg::Transmit { seq: 5, bcast: false, frame: &[0x40, 0x04] });
+    t.holder_sends(2, Msg::Transmit { seq: 6, bcast: false, frame: &[0x40, 0x04] });
     assert_eq!(t.got(), [sent(1, Msg::TxResult { seq: 5, status: TxStatus::Error })]);
     assert!(t.host.logged(Level::Warn, "NVIDIA DP-1: transmit 5 failed"));
 }

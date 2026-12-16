@@ -112,7 +112,7 @@ fn hex_list(s: &str) -> Vec<u8> {
 }
 
 /// Feeds `bytes` to `parser` and answers each command, as the holder's main thread does.
-fn answer<'f>(parser: &mut Parser, fw: &'f mut Firmware, bytes: &[u8], reply: &mut Vec<u8>) -> Vec<String> {
+fn answer(parser: &mut Parser, fw: &mut Firmware, bytes: &[u8], reply: &mut Vec<u8>) -> Vec<String> {
     let mut events = Vec::new();
     for &b in bytes {
         if let Some(cmd) = parser.feed(b) {

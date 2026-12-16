@@ -29,7 +29,10 @@ fn card_no(name: &str) -> Option<u32> {
 /// N and `<type>-<index>` of a connector directory `cardN-<type>-<index>`.
 fn connector_dir(name: &str) -> Option<(u32, &str)> {
     let (card, conn) = name.split_once('-')?;
-    Some((card_no(card)?, conn)).filter(|_| !conn.is_empty())
+    if conn.is_empty() {
+        return None;
+    }
+    Some((card_no(card)?, conn))
 }
 
 /// Whether `root/cardN/device` links to the PCI device named `pci` (`0000:01:00.0`).

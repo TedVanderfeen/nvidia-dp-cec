@@ -615,6 +615,7 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
 /// `cancelled`. `Ok(true)`: sent, its result comes from a later run; `Ok(false)`: `cancelled`
 /// said so before the `SEND` write, nothing is pending. On an error the shell answers the
 /// transmit with [`TX_ERROR`] at once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
     s: &Session<R>,
     gpu: usize,

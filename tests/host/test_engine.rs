@@ -178,7 +178,7 @@ impl Rig {
     }
 
     /// The holder sends `msg` for `port`, which the daemon handles.
-    fn from_holder(&mut self, port: u8, msg: Msg<'_>) {
+    fn holder_sends(&mut self, port: u8, msg: Msg<'_>) {
         self.holder.send(port, msg);
         self.deliver(false);
     }
@@ -303,7 +303,7 @@ fn the_holders_transmit_goes_out_once_and_its_result_back_once() {
     r.enable(TV);
     r.got();
     r.host.set_now(100);
-    r.from_holder(1, x(5));
+    r.holder_sends(1, x(5));
     // one attempt: drivers/media/cec retries
     assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_TX_MESSAGE_BUFFER), f.at(DP_CEC_TX_MESSAGE_BUFFER + 1))), (0x40, 0x04));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
@@ -333,7 +333,7 @@ fn transmit_results_reach_the_holder_as_its_statuses() {
     let mut now = 100;
     for (seq, (flags, status)) in (1..).zip(cases) {
         r.host.set_now(now);
-        r.from_holder(1, x(seq));
+        r.holder_sends(1, x(seq));
         r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, flags));
         r.run_at(now + POLL_MS);
         assert_eq!(r.got(), [t(1, seq, status)], "flags {flags:#x}");
@@ -348,7 +348,7 @@ fn transmit_without_result_times_out() {
     r.enable(TV);
     r.got();
     r.host.set_now(100);
-    r.from_holder(1, x(3));
+    r.holder_sends(1, x(3));
     r.run_at(100 + TX_TIMEOUT_MS);
     assert_eq!(r.got(), []);
     r.run_at(101 + TX_TIMEOUT_MS);
@@ -362,8 +362,8 @@ fn the_holders_disable_fails_the_pending_transmit_from_the_next_run() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
-    r.from_holder(1, Msg::Enable { on: false });
+    r.holder_sends(1, x(1));
+    r.holder_sends(1, Msg::Enable { on: false });
     assert_eq!(r.got(), []);
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
     r.run_at(1);
@@ -378,8 +378,8 @@ fn a_new_transmit_ends_the_pending_one_silently() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
-    r.from_holder(1, Msg::Transmit { seq: 2, bcast: false, frame: &[0x40, 0x8f] });
+    r.holder_sends(1, x(1));
+    r.holder_sends(1, Msg::Transmit { seq: 2, bcast: false, frame: &[0x40, 0x8f] });
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(POLL_MS);
     r.run_at(TX_TIMEOUT_MS + 1);
@@ -393,7 +393,7 @@ fn a_transmit_cancelled_after_its_buffer_is_never_sent_nor_reported() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
+    r.holder_sends(1, x(1));
     let i = r.pos(0, TV);
     let sent = adapter_transmit(&r.s, 0, TV, &mut r.reg.adapters[i].io, &[0x40, 0x8f], 1, || true, &r.host).unwrap();
     assert!(!sent);
@@ -431,7 +431,7 @@ fn a_transmit_skipped_for_its_k_still_supersedes_the_one_on_the_bus() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
+    r.holder_sends(1, x(1));
     r.holder.send(1, x(2));
     r.holder.send(1, Msg::Cancel { seq: 2 });
     r.deliver(false);
@@ -448,18 +448,18 @@ fn a_k_for_a_transmit_on_the_bus_drops_its_result() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(4));
+    r.holder_sends(1, x(4));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
     // A K for another transmit changes nothing.
-    r.from_holder(1, Msg::Cancel { seq: 9 });
-    r.from_holder(1, Msg::Cancel { seq: 4 });
+    r.holder_sends(1, Msg::Cancel { seq: 9 });
+    r.holder_sends(1, Msg::Cancel { seq: 4 });
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(POLL_MS);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
     // The next transmit's result is owed again.
     r.host.set_now(TX_TIMEOUT_MS + 10);
-    r.from_holder(1, x(5));
+    r.holder_sends(1, x(5));
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(TX_TIMEOUT_MS + 10 + POLL_MS);
     assert_eq!(r.got(), [t(1, 5, TxStatus::Ok)]);
@@ -484,7 +484,7 @@ fn the_holders_enable_and_mask_reach_the_adapter_with_snooping_under_snoop() {
         r.deliver(snoop);
         assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0, "snoop {snoop}");
         // monitor-all goes with the disable: enabled again without snoop, no snooping
-        r.from_holder(1, Msg::Enable { on: true });
+        r.holder_sends(1, Msg::Enable { on: true });
         assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE, "snoop {snoop}");
     }
 }
@@ -496,7 +496,7 @@ fn a_port_death_turns_tunnelling_off_and_asks_for_a_rescan() {
     r.enable(TV);
     r.got();
     let edids = edid_reads(&r);
-    r.from_holder(1, Msg::Died { gen: 2 });
+    r.holder_sends(1, Msg::Died { gen: 2 });
     assert!(r.host.logged(Level::Info, "NVIDIA DP 0x100: the holder's port died; it registers again (generation 2)"));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
     // U 2 goes once an RM call that started after the D returned (§3.3).
@@ -509,7 +509,7 @@ fn a_port_death_turns_tunnelling_off_and_asks_for_a_rescan() {
     assert_eq!(edid_reads(&r), edids + 1);
     assert_eq!(r.got(), []);
     // The new adapter enables tunnelling again.
-    r.from_holder(1, Msg::Enable { on: true });
+    r.holder_sends(1, Msg::Enable { on: true });
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
 }
 
@@ -519,8 +519,8 @@ fn a_port_death_owes_no_result_for_its_transmit() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
-    r.from_holder(1, Msg::Died { gen: 2 });
+    r.holder_sends(1, x(1));
+    r.holder_sends(1, Msg::Died { gen: 2 });
     // The disable that goes with the death fails no transmit of the new generation.
     r.run_at(1);
     r.run_at(TX_TIMEOUT_MS + 1);
@@ -809,7 +809,7 @@ fn release_idles_an_enabled_adapter_and_ends_its_transmit_silently() {
     r.run();
     r.enable(TV);
     r.got();
-    r.from_holder(1, x(1));
+    r.holder_sends(1, x(1));
     let i = r.pos(0, TV);
     adapter_release(&r.s, 0, TV, &mut r.reg.adapters[i].io, &r.host);
     // control 0, mask broadcast-only (F11)
@@ -835,7 +835,7 @@ fn stopping_idles_the_registered_adapters_only_and_keeps_their_ports() {
     r.enable(TV2);
     r.got();
     // TV2's port could not be opened after all: it is not registered.
-    r.from_holder(2, Msg::OpenFailed { errno: 13 });
+    r.holder_sends(2, Msg::OpenFailed { errno: 13 });
     let writes = r.dpcd(TV2, |f| f.writes.len());
     r.reg.idle_all(&r.s, &r.host);
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
@@ -868,7 +868,7 @@ fn a_display_named_after_its_drm_connector_is_serviced_until_the_delay_unregiste
     assert_eq!(r.run_at(0), RESCAN_MS);
     assert!(r.host.logged(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"));
     assert_eq!(r.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: PA })]);
-    r.from_holder(1, Msg::Enable { on: true });
+    r.holder_sends(1, Msg::Enable { on: true });
 
     // Unplugged: the adapter is still serviced during the unregister delay (by a poll between
     // the scans that find it missing: an IRQ's).
@@ -1034,7 +1034,7 @@ fn a_display_without_a_port_has_its_edid_read() {
     assert_eq!(edid_reads(&r), 1);
     r.got();
     // the holder could not open its port: the next scan reads the EDID for the new registration
-    r.from_holder(1, Msg::OpenFailed { errno: 13 });
+    r.holder_sends(1, Msg::OpenFailed { errno: 13 });
     r.run_at(RESCAN_MS);
     assert_eq!(edid_reads(&r), 2);
     assert_eq!(r.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: PA })]);
