@@ -490,21 +490,83 @@ fn a_lone_poll_failure_is_debug_and_the_recovery_counted() {
     assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
 }
 
+/// Messages at any level containing `text`.
+fn logs_with(host: &FakeHost, text: &str) -> Vec<String> {
+    host.logs.borrow().iter().filter(|(_, m)| m.contains(text)).map(|(_, m)| m.clone()).collect()
+}
+
+/// TV's poll fails once at `at` (with a NACK) and recovers a state check later.
+fn fail_once_then_recover(r: &mut Rig, at: u64) {
+    r.dpcd(TV, |f| f.script(&[NACK; 2]));
+    r.run_at(at);
+    r.dpcd(TV, |f| f.script.clear());
+    r.run_at(at + STATE_CHECK_MS);
+}
+
+/// After a lone RM_AUX_DEAD failure, the display went and came back, then
+/// [`fail_once_then_recover`]: that failure starts a new run of errors, and the gone display's
+/// run ended without a warning or a recovery.
+fn assert_new_run_after_the_display_went(host: &FakeHost) {
+    assert_eq!(poll_warnings(host), Vec::<String>::new());
+    assert_eq!(logs_with(host, "0xffff").len(), 1, "the dropped run's diag only at its failure");
+    assert!(host.logged(Level::Debug, "display 0x100: poll failed (EIO: reply NACK; 1 attempt"));
+    assert_eq!(logs_with(host, "polling recovered"), ["GPU 0000:01:00.0 display 0x100: polling recovered after 1 errors"]);
+}
+
 #[test]
 fn a_lone_poll_failure_before_the_display_goes_logs_no_warning() {
     let mut r = Rig::new(vec![cec_display(TV)]);
+    r.host.debug = true;
     r.run();
     r.enable(TV);
-    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0); 8]));
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0)]));
     r.run_at(10);
     // RM's hotplug event: the scan finds the display gone, then the framework disables it
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug();
     r.run_at(300);
     let _ = r.request(TV, Request::Enable(false));
+    // back and re-enabled
+    r.rm.with(|s| s.gpus[0].displays[0].connected = true);
+    r.sig.hotplug();
     r.run_at(10 + STATE_CHECK_MS);
+    r.enable(TV);
+    fail_once_then_recover(&mut r, 10 + 2 * STATE_CHECK_MS);
+    assert_new_run_after_the_display_went(&r.host);
+}
+
+#[test]
+fn the_scan_dropping_the_display_ends_the_run_of_poll_errors() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.host.debug = true;
+    r.run();
+    r.enable(TV);
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0)]));
+    r.run_at(10);
+    // gone and back within the unregister delay, with tunnelling left enabled
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug();
+    r.run_at(10 + STATE_CHECK_MS);
+    r.rm.with(|s| s.gpus[0].displays[0].connected = true);
+    r.sig.hotplug();
     r.run_at(10 + 2 * STATE_CHECK_MS);
-    assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
+    assert_eq!(logs_with(&r.host, "polling recovered"), Vec::<String>::new());
+    fail_once_then_recover(&mut r, 10 + 3 * STATE_CHECK_MS);
+    assert_new_run_after_the_display_went(&r.host);
+}
+
+#[test]
+fn disabling_the_adapter_ends_the_run_of_poll_errors() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.host.debug = true;
+    r.run();
+    r.enable(TV);
+    r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0)]));
+    r.run_at(10);
+    r.request(TV, Request::Enable(false)).unwrap();
+    r.enable(TV);
+    fail_once_then_recover(&mut r, 10 + STATE_CHECK_MS);
+    assert_new_run_after_the_display_went(&r.host);
 }
 
 #[test]

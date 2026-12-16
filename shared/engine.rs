@@ -26,7 +26,8 @@
 //! adapter (the registry keeps it through its unregister delay); its entry goes when `io` returns
 //! None or when it never had an adapter. It is not polled in the run whose scan found it missing:
 //! its AUX fails there, and the framework's disable (after the registry took the physical
-//! address) arrives only after the run.
+//! address) arrives only after the run. That run, like a disable, ends its run of poll errors
+//! without a recovery.
 //!
 //! # Borrow order
 //!
@@ -116,6 +117,15 @@ pub(crate) struct AdapterIo {
     poll_errors: u32,
     /// The first failure of the current run of poll errors, kept for the warning at the second.
     first_poll_error: Option<AuxError>,
+}
+
+impl AdapterIo {
+    /// Ends the run of poll errors without a recovery: the display went (the scan dropped it, or
+    /// the framework disabled the adapter), so a failure after it comes back starts a new run.
+    fn forget_poll_errors(&mut self) {
+        self.poll_errors = 0;
+        self.first_poll_error = None;
+    }
 }
 
 /// An inbound request of the CEC framework: a uapi request record.
@@ -413,6 +423,9 @@ impl<R: RmClient> Engine<R> {
                     }
                     continue;
                 };
+                if just_gone {
+                    io.forget_poll_errors();
+                }
                 let poll = pump.polls(due, signalled, &mut e.irq) && !just_gone;
                 let out = service(gpu, &mut io, who, now, poll, due.check, host);
                 if poll {
@@ -611,8 +624,7 @@ fn service<R: RmClient, H: Host>(
                         Level::Info,
                         format_args!("{}: polling recovered after {} errors", who, io.poll_errors),
                     );
-                    io.poll_errors = 0;
-                    io.first_poll_error = None;
+                    io.forget_poll_errors();
                 }
                 let ev = s.ev;
                 if ev.rx_overflow {
@@ -689,6 +701,9 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
         Request::Enable(on) => {
             io.ctl.enabled = on;
             io.clock.state_written(host.now_ms());
+            if !on {
+                io.forget_poll_errors();
+            }
             let res = tunnel::apply_control(&mut aux, &io.ctl);
             debug(host, format_args!("{}: tunneling {}", who, if on { "on" } else { "off" }));
             if !on && io.clock.tx_end() {
