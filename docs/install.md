@@ -101,14 +101,6 @@ commands to check the result.
 **To update,** run the script again: download it again, or `git pull` in
 the checkout first.
 
-The script also removes what an older install built in a podman container
-left behind: its configuration and modules in `/home/.nvidia-dp-cec`,
-`~/.cache/nvidia-dp-cec/steamos` and the podman image
-`localhost/nvidia-dp-cec-build`. Untagged older versions of that image carry
-no label to find them by: check `podman images --filter dangling=true` for
-them (about 1 GB each, based on Arch Linux), then remove every untagged image
-with `podman image prune`.
-
 **After a SteamOS update that brings a new kernel, run the script again.**
 Until then the module does not load (`systemctl status nvidia-dp-cec-load`
 shows a failed assertion), the daemon's unit is skipped, CEC is off, and

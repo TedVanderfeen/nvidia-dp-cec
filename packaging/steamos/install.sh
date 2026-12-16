@@ -36,13 +36,9 @@
 #   volume over CEC (tracker F48), a WirePlumber drop-in that exists only
 #   while the module is loaded.
 # - Updating in place (lib/swap.sh reload-if-changed): a changed module is
-#   swapped, with cecd, cec-audio-control and the daemon stopped around it
-#   (they keep /dev/cecN open, tracker F21); when only the daemon changed,
-#   only the daemon restarts, and /dev/cecN stays.
-# - It also removes what an install of the design with kernel GPU access
-#   left behind: gpu_access.env, a module of that design for another kernel,
-#   the build cache ~/.cache/nvidia-dp-cec/steamos and the podman image
-#   localhost/nvidia-dp-cec-build.
+#   swapped, with cecd, cec-audio-control and nvidia-dp-cecd stopped around
+#   it (they keep /dev/cecN open, tracker F21); when only nvidia-dp-cecd
+#   changed, only nvidia-dp-cecd restarts, and /dev/cecN stays.
 # --uninstall stops and removes all of it: the module, the units, the TV
 # volume drop-in and /home/.nvidia-dp-cec; cecd starts again.
 # --dry-run builds nothing and changes nothing: it prints the build plan,
@@ -120,7 +116,6 @@ SRCDIR=$(dirname "$PACKAGING")
 
 DIR=$STEAMOS_DIR
 UNITS=/etc/systemd/system
-OLD_IMAGE=localhost/nvidia-dp-cec-build
 KVER=$(uname -r)
 UNINSTALL=0
 SIGN_KEY=
@@ -276,40 +271,6 @@ stage() {
 	fi
 }
 
-# old_module KO: KO is a build of the Rust module of the design with kernel
-# GPU access (it has the gpu_access parameter), which this daemon cannot
-# drive
-old_module() {
-	modinfo -F parm "$1" 2>/dev/null | grep -q '^gpu_access:'
-}
-
-# remove_old_layout: what an install of the design with kernel GPU access
-# left that this one does not overwrite: its build cache (headers and
-# toolchains) and podman image, and in /home/.nvidia-dp-cec gpu_access.env
-# and modules for other kernels
-remove_old_layout() {
-	local home cache d
-	remove "$DIR/gpu_access.env"
-	for d in "$DIR"/modules/*/; do
-		if [ "${d%/}" != "$DIR/modules/$KVER" ] && old_module "$d/nvidia-dp-cec.ko"; then
-			say "removing a module of the old design (kernel GPU access): ${d%/}"
-			remove "${d%/}"
-		fi
-	done
-	if [ -n "$DESKTOP_USER" ]; then
-		home=$(getent passwd "$DESKTOP_USER" | cut -d: -f6)
-		cache=$home/.cache/nvidia-dp-cec
-		if [ -n "$home" ] && [ -d "$cache/steamos" ]; then
-			remove "$cache/steamos"
-			priv rmdir --ignore-fail-on-non-empty "$cache"
-		fi
-	fi
-	if [ "$(id -u)" != 0 ] && command -v podman >/dev/null && podman image exists "$OLD_IMAGE" 2>/dev/null; then
-		say "removing the old build container image $OLD_IMAGE"
-		run podman rmi "$OLD_IMAGE" >/dev/null || say "warning: could not remove $OLD_IMAGE (podman rmi $OLD_IMAGE)"
-	fi
-}
-
 # prune_modules: keep the module of one other kernel, the newest: the
 # previous SteamOS version, which the boot menu can still start
 prune_modules() {
@@ -348,7 +309,6 @@ install_all() {
 	remove "$DIR/bin" "$DIR/lib" "$DIR/share"
 	priv cp -R --no-preserve=ownership "$STAGE$DIR/." "$DIR/"
 	priv install -m 0644 -o root -g root "$STAGE$UNITS"/*.service "$UNITS/"
-	remove_old_layout
 	prune_modules
 	# 2. the units: load and daemon always
 	priv systemctl daemon-reload
@@ -405,7 +365,6 @@ uninstall_all() {
 	done
 	[ ${#units[@]} -eq 0 ] || priv systemctl disable --now "${units[@]}"
 	[ ${#files[@]} -eq 0 ] || remove "${files[@]}"
-	remove_old_layout
 	remove "$DIR"
 	priv systemctl daemon-reload
 	lib_run swap.sh start-cecd
