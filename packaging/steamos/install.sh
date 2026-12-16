@@ -31,10 +31,12 @@
 #   installed, nvidia-dp-cec-volume@USER.service for the desktop user (or
 #   --user): TV volume over CEC (tracker F48), a WirePlumber drop-in that
 #   exists only while CEC is available.
-# - Updating in place (lib/restart.sh if-changed): when the new binary's
-#   holder build differs from the running holder's, the holder restarts and
-#   every /dev/cecN is re-created once; otherwise only nvidia-dp-cecd
-#   restarts, and /dev/cecN stays.
+# - Updating in place: each file is replaced by a rename, so none is ever
+#   missing. Then (lib/restart.sh if-changed): when the holder's unit
+#   changed, or the new binary's holder build differs from the running
+#   holder's, the holder restarts and every /dev/cecN is re-created once;
+#   otherwise, when the daemon's unit or the binary changed, only
+#   nvidia-dp-cecd restarts, and /dev/cecN stays.
 # - Migration: an install of the C module (nvidia-dp-cec-load.service,
 #   /home/.nvidia-dp-cec/modules) is replaced in the same run: cecd,
 #   cec-audio-control and nvidia-dp-cecd stop, the module is unloaded and its
@@ -180,7 +182,7 @@ lib_run() {
 	shift
 	if [ "$DRY_RUN" = 1 ]; then
 		say "would run as root: lib/${script##*/} $*"
-		NVDPCEC_DRY_UNLOADED=$DRY_UNLOADED "$script" --dry-run "$@"
+		NVDPCEC_DRY_UNLOADED=$DRY_UNLOADED NVDPCEC_DRY_UNITS=$STAGE$UNITS "$script" --dry-run "$@"
 	else
 		priv "$script" "$@"
 	fi
@@ -222,12 +224,17 @@ build() {
 stage() {
 	local d=$STAGE$DIR u=$STAGE$UNITS daemon=$DIR/bin/nvidia-dp-cecd f mode svc
 	install -d "$d/bin" "$d/lib" "$d/share" "$u"
-	[ "$DRY_RUN" = 1 ] || install -m 0755 "$WORK/out/nvidia-dp-cecd" "$d/bin/nvidia-dp-cecd"
+	if [ "$DRY_RUN" = 1 ]; then
+		# nothing built: an empty stand-in, for the file list
+		install -m 0755 /dev/null "$d/bin/nvidia-dp-cecd"
+	else
+		install -m 0755 "$WORK/out/nvidia-dp-cecd" "$d/bin/nvidia-dp-cecd"
+	fi
 	for f in common restart volume; do
 		mode=0644
 		[ ! -x "$PACKAGING/lib/$f.sh" ] || mode=0755
 		sed -e "s|@LAYOUT@|steamos|g" -e "s|@LIBDIR@|$DIR/lib|g" -e "s|@SHAREDIR@|$DIR/share|g" \
-			-e "s|@DAEMON@|$daemon|g" "$PACKAGING/lib/$f.sh" >"$d/lib/$f.sh"
+			-e "s|@DAEMON@|$daemon|g" -e "s|@UNITDIR@|$UNITS|g" "$PACKAGING/lib/$f.sh" >"$d/lib/$f.sh"
 		chmod "$mode" "$d/lib/$f.sh"
 	done
 	install -m 0644 "$PACKAGING/90-nvidia-dp-cec-volume.conf" "$d/share/"
@@ -248,9 +255,35 @@ stage() {
 	find "$u" -type f -exec chmod 0644 {} +
 	if [ "$DRY_RUN" = 1 ]; then
 		say "files it would install (as root):"
-		(cd "$STAGE" && find home etc -type f | sort | sed 's|^|    /|') >&2
-		say "    $DIR/bin/nvidia-dp-cecd (built)"
+		(cd "$STAGE" && find home etc -type f | sort | sed -e 's|^|    /|' -e "s|^    $daemon\$|& (built)|") >&2
 	fi
+}
+
+# replace_files FROM TO: each file below FROM to the same path below TO, as
+# root: copied to NAME.new beside it, then renamed over NAME, so NAME is
+# never missing (a holder or daemon start, or the resume barrier, in between
+# runs the old binary or the new one). The running holder and daemon keep
+# the replaced binary, which restart.sh sees as deleted.
+replace_files() {
+	local from=$1 to=$2 f
+	while IFS= read -r -d '' f; do
+		f=${f#"$from"}
+		if [ -d "$from$f" ]; then
+			[ -d "$to$f" ] || priv install -d -m 0755 -o root -g root "$to$f"
+		else
+			priv cp --no-preserve=ownership "$from$f" "$to$f.new"
+			priv mv -f "$to$f.new" "$to$f"
+		fi
+	done < <(find "$from" -mindepth 1 \( -type d -o -type f \) -print0)
+}
+
+# remove_stale FROM TO DIR...: delete what TO's DIRs have that FROM's don't
+remove_stale() {
+	local from=$1 to=$2 f
+	shift 2
+	while IFS= read -r -d '' f; do
+		[ -e "$from${f#"$to"}" ] || remove "$f"
+	done < <(find "${@/#/$to/}" -mindepth 1 -print0 2>/dev/null)
 }
 
 print_checks() {
@@ -286,13 +319,14 @@ install_all() {
 		fi
 		remove "$DIR/modules"
 	fi
-	# 2. the files: bin, lib and share replace the old ones whole, so no file
-	#    of an older layout stays; the running holder and daemon keep their
-	#    deleted binary until restart.sh restarts them
+	# 2. the files, each replaced by a rename (the units' old copy kept for
+	#    restart.sh if-changed); what an older layout had in bin, lib and
+	#    share and this one hasn't goes
+	lib_run restart.sh save-units
 	priv install -d -m 0755 -o root -g root "$DIR"
-	remove "$DIR/bin" "$DIR/lib" "$DIR/share"
-	priv cp -R --no-preserve=ownership "$STAGE$DIR/." "$DIR/"
-	priv cp -R --no-preserve=ownership "$STAGE$UNITS/." "$UNITS/"
+	replace_files "$STAGE$DIR" "$DIR"
+	remove_stale "$STAGE$DIR" "$DIR" bin lib share
+	replace_files "$STAGE$UNITS" "$UNITS"
 	# 3. the units: holder and daemon always
 	priv systemctl daemon-reload
 	priv systemctl enable "$HOLDER_UNIT" "$DAEMON_UNIT"
@@ -316,7 +350,7 @@ install_all() {
 	#    migration, start the new units, the TV volume and cecd, and list the
 	#    new /dev/cecN. Then start what is not running yet (a no-op for what
 	#    is).
-	[ "$DRY_RUN" = 0 ] || say "dry run: no binary is replaced, so this shows no holder or daemon restart"
+	[ "$DRY_RUN" = 0 ] || say "dry run: no binary is replaced, so this shows only the restarts the changed units cause"
 	lib_run restart.sh if-changed
 	priv systemctl start "$HOLDER_UNIT" "$DAEMON_UNIT" ${volume_unit:+"$volume_unit"} ||
 		say "warning: could not start $HOLDER_UNIT $DAEMON_UNIT ${volume_unit}: see journalctl -u $HOLDER_UNIT -u $DAEMON_UNIT"

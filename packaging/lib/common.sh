@@ -25,12 +25,14 @@ CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 
 # The installed layout, filled in by the PKGBUILD's package() and
 # packaging/steamos/install.sh: arch or steamos, this directory, the volume
-# drop-in template's and the daemon binary. A checkout copy keeps the
-# placeholders; only the layout-independent modes run from there.
+# drop-in template's, the daemon binary and the units' directory. A checkout
+# copy keeps the placeholders; only the layout-independent modes run from
+# there.
 LAYOUT='@LAYOUT@'
 LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
 DAEMON='@DAEMON@'
+UNITDIR='@UNITDIR@'
 # SteamOS: the persistent tree (daemon, this library, the volume template;
 # the C-module install also kept its modules here)
 STEAMOS_DIR=/home/.nvidia-dp-cec
@@ -186,6 +188,16 @@ restart_wireplumber() {
 # at every boot by wireplumber-sysconf.service.
 wp_conf_dir() {
 	echo "$(readlink -m /etc/wireplumber)/wireplumber.conf.d"
+}
+
+# unit_files: the installed units and drop-ins, relative to UNITDIR. The
+# Arch scriptlet's pre_upgrade has its own copy of this list.
+unit_files() {
+	local svc
+	printf '%s\n' "$HOLDER_UNIT" "$DAEMON_UNIT" nvidia-dp-cec-volume@.service
+	for svc in "${SLEEP_SERVICES[@]}"; do
+		printf '%s\n' "$svc.d/$BARRIER_CONF"
+	done
 }
 
 # need_layout: stop when run from a checkout instead of an installed copy

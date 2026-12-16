@@ -2,12 +2,19 @@
 # nvidia-dp-cec scriptlet (design docs/reports/serio-cec-design.md §8.1). The
 # units start at boot (WantedBy=multi-user.target), enabled here.
 # 95-nvidia-dp-cec-restart.hook restarts a changed holder or daemon after an
-# upgrade, and replaces a loaded nvidia-dp-cec.ko of the C-module package
-# (post_install and post_upgrade run before it).
+# upgrade (its binary or, against pre_upgrade's copy, its unit), and replaces
+# a loaded nvidia-dp-cec.ko of the C-module package (post_install and
+# post_upgrade run before it).
 
 _units() {
 	echo nvidia-dp-cec-holder.service nvidia-dp-cecd.service
 }
+
+# The first package version without the kernel module (serport step 7,
+# 34327c4, the 172nd commit): every C-module package is older. "r172" sorts
+# before r172.34327c4 (vercmp: the digit after it makes that newer) and
+# after r171.*.
+_first_serport=r172
 
 # A running systemd (not a chroot)
 _booted() {
@@ -28,8 +35,7 @@ _volume_hint() {
 	echo "      sudo systemctl enable --now nvidia-dp-cec-volume@USER.service"
 }
 
-post_install() {
-	_kernel_check
+_enable_start() {
 	# shellcheck disable=SC2046 # two unit names
 	systemctl enable $(_units)
 	# with a loaded nvidia-dp-cec.ko the hook starts them once it is unloaded
@@ -38,15 +44,36 @@ post_install() {
 		systemctl start $(_units) ||
 			echo "==> WARNING: could not start them: see journalctl -u nvidia-dp-cec-holder -u nvidia-dp-cecd"
 	fi
+}
+
+post_install() {
+	_kernel_check
+	_enable_start
 	_volume_hint
+}
+
+# The installed units and drop-ins before the upgrade, for the hook's
+# restart.sh if-changed (what its save-units does; the installed restart.sh
+# is still the old package's). A copy no hook has read yet stays.
+pre_upgrade() {
+	local d=/run/nvidia-dp-cec-units u=/usr/lib/systemd/system f
+	_booted && [ ! -e $d ] || return 0
+	mkdir -m 0700 $d
+	for f in nvidia-dp-cec-holder.service nvidia-dp-cecd.service nvidia-dp-cec-volume@.service \
+		systemd-suspend.service.d/90-nvidia-dp-cec.conf \
+		systemd-hibernate.service.d/90-nvidia-dp-cec.conf \
+		systemd-hybrid-sleep.service.d/90-nvidia-dp-cec.conf \
+		systemd-suspend-then-hibernate.service.d/90-nvidia-dp-cec.conf; do
+		[ ! -e "$u/$f" ] || install -D -m 0644 "$u/$f" "$d/$f"
+	done
 }
 
 post_upgrade() {
 	_kernel_check
-	if [ -d /sys/module/nvidia_dp_cec ]; then
-		# from the C-module package: the hook unloads its module and starts these
-		# shellcheck disable=SC2046
-		systemctl enable $(_units)
+	if [ "$(vercmp "$2" $_first_serport)" -lt 0 ]; then
+		# from the C-module package, its module loaded or not (DKMS may have
+		# failed for this kernel): these replace it
+		_enable_start
 	elif ! systemctl is-enabled -q nvidia-dp-cec-holder.service 2>/dev/null; then
 		echo "==> nvidia-dp-cec-holder.service is not enabled. To run nvidia-dp-cec:"
 		echo "      sudo systemctl enable --now nvidia-dp-cec-holder.service nvidia-dp-cecd.service"

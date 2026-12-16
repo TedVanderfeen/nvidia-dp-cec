@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # nvidia-dp-cec: after an install or upgrade, put the new build into service
 # without a reboot (design docs/reports/serio-cec-design.md §8.3, §8.5).
-# restart.sh if-changed restarts nvidia-dp-cec-holder only when the new
-# binary's holder build id or protocol major differs from the running
-# holder's (every /dev/cecN is re-created once), else only nvidia-dp-cecd
-# when its binary was replaced (/dev/cecN stays). A loaded nvidia-dp-cec.ko
+# restart.sh if-changed restarts nvidia-dp-cec-holder only when its unit
+# changed (against the scriptlet's pre_upgrade copy) or the new binary's
+# holder build id or protocol major differs from the running holder's (every
+# /dev/cecN is re-created once), else only nvidia-dp-cecd when its unit
+# changed or its binary was replaced (/dev/cecN stays). A loaded nvidia-dp-cec.ko
 # of the C-module package is unloaded first, with cecd, cec-audio-control
 # and nvidia-dp-cecd stopped around it, and the new units started after it.
 # It owns every holder, daemon and module restart: the scriptlet's
@@ -18,6 +19,6 @@ Type = Package
 Target = nvidia-dp-cec
 
 [Action]
-Description = Restarting nvidia-dp-cec where its build changed...
+Description = Restarting nvidia-dp-cec where its build or units changed...
 When = PostTransaction
 Exec = /bin/sh -c '[ ! -x @LIBDIR@/restart.sh ] || @LIBDIR@/restart.sh if-changed'

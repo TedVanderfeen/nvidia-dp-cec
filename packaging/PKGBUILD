@@ -74,7 +74,8 @@ package() {
 		mode=0644
 		[ ! -x "packaging/lib/$f.sh" ] || mode=0755
 		sed -e "s|@LAYOUT@|arch|g" -e "s|@LIBDIR@|$lib|g" -e "s|@SHAREDIR@|/usr/share/nvidia-dp-cec|g" \
-			-e "s|@DAEMON@|$daemon|g" "packaging/lib/$f.sh" | install -Dm "$mode" /dev/stdin "$pkgdir$lib/$f.sh"
+			-e "s|@DAEMON@|$daemon|g" -e "s|@UNITDIR@|$units|g" "packaging/lib/$f.sh" |
+			install -Dm "$mode" /dev/stdin "$pkgdir$lib/$f.sh"
 	done
 	sed "s|@LIBDIR@|$lib|g" packaging/arch/95-nvidia-dp-cec-restart.hook |
 		install -Dm 0644 /dev/stdin "$pkgdir/usr/share/libalpm/hooks/95-nvidia-dp-cec-restart.hook"

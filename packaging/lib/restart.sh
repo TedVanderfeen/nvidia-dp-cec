@@ -1,22 +1,31 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# Usage: restart.sh [--dry-run] if-changed | unload-module | start-cecd
+# Usage: restart.sh [--dry-run] save-units | if-changed | unload-module | start-cecd
 #
 # Puts a newly installed nvidia-dp-cecd into service without a reboot, the
 # one owner of every holder, daemon and module restart after an install
 # (design docs/reports/serio-cec-design.md §8.3, §8.5). Runs as root;
 # --dry-run prints what it would do.
+#  save-units     before the files are replaced (packaging/steamos/install.sh;
+#                 the Arch scriptlet's pre_upgrade does the same itself): keep
+#                 a copy of the installed units and drop-ins for if-changed
 #  if-changed     after the files were replaced (95-nvidia-dp-cec-restart.hook
-#                 on Arch, packaging/steamos/install.sh). The holder and the
-#                 daemon run one binary; when the running one was replaced:
-#                 - its holder build id or protocol major differs from the
-#                   running holder's (nvidia-dp-cecd status), or status gives
-#                   no answer: restart nvidia-dp-cec-holder, which restarts
-#                   nvidia-dp-cecd through its Requires=. Every /dev/cecN is
-#                   re-created once; cecd and cec-audio-control find the new
-#                   nodes by themselves;
-#                 - otherwise: restart only nvidia-dp-cecd; /dev/cecN stays.
+#                 on Arch, packaging/steamos/install.sh). Changed units or
+#                 drop-ins (against save-units' copy) get a daemon-reload if
+#                 systemd has not done one yet. Then:
+#                 - the holder's unit changed, or the running binary was
+#                   replaced and its holder build id or protocol major
+#                   differs from the running holder's (nvidia-dp-cecd
+#                   status), or status gives no answer: restart
+#                   nvidia-dp-cec-holder, which restarts nvidia-dp-cecd
+#                   through its Requires=. Every /dev/cecN is re-created
+#                   once; cecd and cec-audio-control find the new nodes by
+#                   themselves;
+#                 - otherwise, the daemon's unit changed or the running
+#                   binary was replaced: restart only nvidia-dp-cecd;
+#                   /dev/cecN stays.
+#                 A changed volume template restarts its running instances.
 #                 A loaded nvidia-dp-cec.ko (the C-module install) is
 #                 unloaded first (unload-module). After an unload, by this run
 #                 or an earlier one, it starts the holder, the daemon, the
@@ -43,6 +52,14 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 STATE=/run/nvidia-dp-cec-migration
 # Set by unload-module in this run
 UNLOADED=0
+# Written by save-units or the Arch scriptlet's pre_upgrade, read and
+# deleted by if-changed: the installed units and drop-ins (unit_files) as
+# they were before the files were replaced, at their paths below UNITDIR; a
+# missing one was not installed. A dry run compares the installed ones with
+# NVDPCEC_DRY_UNITS instead (install.sh's staged ones, at the same paths).
+UNITS_BEFORE=/run/nvidia-dp-cec-units
+# Set by if-changed: the unit_files that changed, one per line
+CHANGED=
 
 # unload_module: stop nvidia-dp-cecd and the CEC users, then rmmod, retrying
 # while cecd (D-Bus activated) might come back in between
@@ -161,6 +178,62 @@ holder_differs() {
 	fi
 }
 
+# save_units: copy the installed unit_files to UNITS_BEFORE. A copy no
+# if-changed has read yet (an install that failed after it) stays: the
+# running units were started from it, not from what is installed now.
+save_units() {
+	local f
+	[ -d /run/systemd/system ] || return 0
+	need_layout
+	if [ -e "$UNITS_BEFORE" ]; then
+		say "keeping $UNITS_BEFORE of an unfinished install"
+		return 0
+	fi
+	run install -d -m 0700 "$UNITS_BEFORE"
+	for f in $(unit_files); do
+		[ ! -e "$UNITDIR/$f" ] || run install -D -m 0644 "$UNITDIR/$f" "$UNITS_BEFORE/$f"
+	done
+}
+
+# changed_units: the unit_files the install changed, added or removed; none
+# without a copy from before the install
+changed_units() {
+	local f old new
+	if [ "$DRY_RUN" = 1 ] && [ -n "${NVDPCEC_DRY_UNITS-}" ]; then
+		old=$UNITDIR new=$NVDPCEC_DRY_UNITS
+	elif [ -d "$UNITS_BEFORE" ]; then
+		old=$UNITS_BEFORE new=$UNITDIR
+	else
+		return 0
+	fi
+	for f in $(unit_files); do
+		if [ -e "$old/$f" ] && [ -e "$new/$f" ]; then
+			[ "$(sha256sum <"$old/$f")" != "$(sha256sum <"$new/$f")" ] || continue
+		elif [ ! -e "$old/$f" ] && [ ! -e "$new/$f" ]; then
+			continue
+		fi
+		printf '%s\n' "$f"
+	done
+}
+
+# unit_changed FILE: if-changed found FILE (one of unit_files) changed
+unit_changed() {
+	grep -qxF "$1" <<<"$CHANGED"
+}
+
+# reload_if_needed: daemon-reload when systemd has not read the changed
+# files yet (on Arch systemd's own hook has, before this one; install.sh
+# reloads before if-changed)
+reload_if_needed() {
+	local need
+	# shellcheck disable=SC2046 # unit names have no spaces
+	need=$(systemctl show -P NeedDaemonReload "$HOLDER_UNIT" "$DAEMON_UNIT" "${SLEEP_SERVICES[@]}" \
+		$(volume_instances) 2>/dev/null) || true
+	if grep -qx yes <<<"$need"; then
+		run systemctl daemon-reload
+	fi
+}
+
 # volume_instances: the enabled nvidia-dp-cec-volume@USER.service instances
 volume_instances() {
 	local f
@@ -227,18 +300,39 @@ finish_migration() {
 }
 
 if_changed() {
-	local reason=
+	local reason='' unit
 	[ -d /run/systemd/system ] || return 0
 	need_layout
+	CHANGED=$(changed_units)
 	if [ -d /sys/module/$LEGACY_MODNAME ] && [ -z "${NVDPCEC_DRY_UNLOADED-}" ]; then
 		unload_module
 	fi
-	if exe_replaced "$HOLDER_UNIT" && reason=$(holder_differs); then
+	if [ -n "$CHANGED" ]; then
+		say "changed units and drop-ins: ${CHANGED//$'\n'/ }"
+		reload_if_needed
+	fi
+	if unit_changed "$HOLDER_UNIT"; then
+		say "restarting $HOLDER_UNIT if running (its unit changed): every /dev/cecN is re-created"
+		run systemctl try-restart "$HOLDER_UNIT"
+	elif exe_replaced "$HOLDER_UNIT" && reason=$(holder_differs); then
 		say "restarting $HOLDER_UNIT ($reason): every /dev/cecN is re-created"
 		run systemctl try-restart "$HOLDER_UNIT"
+	elif unit_changed "$DAEMON_UNIT"; then
+		say "restarting $DAEMON_UNIT if running: its unit changed${reason:+ ($reason)}"
+		run systemctl try-restart "$DAEMON_UNIT"
 	elif exe_replaced "$DAEMON_UNIT"; then
 		say "restarting $DAEMON_UNIT: its binary was replaced${reason:+ ($reason)}"
 		run systemctl try-restart "$DAEMON_UNIT"
+	fi
+	# finish_migration restarts them anyway
+	if unit_changed nvidia-dp-cec-volume@.service && ! migration_pending; then
+		for unit in $(volume_instances); do
+			say "restarting $unit if running: its unit changed"
+			run systemctl try-restart "$unit" || say "warning: could not restart $unit"
+		done
+	fi
+	if [ -e "$UNITS_BEFORE" ]; then
+		run rm -rf "$UNITS_BEFORE"
 	fi
 	if migration_pending; then
 		finish_migration
@@ -248,13 +342,14 @@ if_changed() {
 while [ $# -gt 0 ]; do
 	case $1 in
 	--dry-run) DRY_RUN=1 ;;
-	if-changed | unload-module | start-cecd) break ;;
+	save-units | if-changed | unload-module | start-cecd) break ;;
 	-h | --help) usage && exit 0 ;;
 	*) usage >&2 && exit 2 ;;
 	esac
 	shift
 done
 case ${1-} in
+save-units) save_units ;;
 if-changed) if_changed ;;
 unload-module) unload_module ;;
 start-cecd)
