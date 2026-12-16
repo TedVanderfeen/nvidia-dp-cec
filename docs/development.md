@@ -13,309 +13,356 @@ DisplayPort 1.3+, §5.3.3.3.1) expose the HDMI CEC line as a block of DPCD
 registers, `0x3000`–`0x30FF`, reachable over the DP AUX channel. Linux drives
 them with `drivers/gpu/drm/display/drm_dp_cec.c`, which needs the display
 driver's `drm_dp_aux`. amdgpu, i915 and nouveau provide one. NVIDIA's driver,
-open or closed, does not, and the only in-kernel NVIDIA interface that offers
-DP AUX access is the Resource Manager (RM) entry point `nvidia_get_rm_ops()`.
-So `/dev/cecN` never appears on NVIDIA GPUs.
+open or closed, does not. Its AUX access is RM's
+`NV0073_CTRL_CMD_DP_AUXCH_CTRL` control, which root can call from userspace
+through `/dev/nvidiactl`. So `/dev/cecN` never appears on NVIDIA GPUs.
 
-`nvidia-dp-cec.ko` registers a `cec_adapter` with the kernel CEC framework
-for every adapter that reports CEC tunneling:
+### The two parts
 
-- parent: an auxiliary device `nvidia_dp_cec.cec.N` under the GPU's PCI
-  device, so an open `/dev/cecN` keeps the module loaded;
-- capabilities as `drm_dp_cec_attach()` sets them, including monitor-all when
-  the adapter supports snooping and several logical addresses when it
-  supports them;
-- name and connector info from the nvidia-drm DRM connector whose EDID
-  matches (`NVIDIA DP-1`);
-- physical address from the EDID, invalidated while the display is gone.
+|Part|Job|
+|---|---|
+|`nvidia-dp-cec.ko` (`kmod/nvidia-dp-cec.c`, one C file)|Registers a `cec_adapter` with `drivers/media/cec` for each adapter the helper adds, under an auxiliary-bus parent below the GPU; passes the CEC framework's requests to the helper and the helper's received messages and transmit results back, through `/dev/nvidia-dp-cec`; keeps a closed helper's adapters for 10 s and hands them to a restarted helper|
+|`nvidia-dp-cec-helper` (`helper/`, Rust, plus `shared/`)|All RM access through `/dev/nvidiactl`; GPU and display discovery; the CEC tunneling registers (scan, pump, transmit, receive, re-arm); display registration: DRM connector lookup through sysfs, name, physical address from the EDID, the connector wait and the unregister delay|
 
-`drivers/media/cec` claims logical addresses, answers core messages and
-provides `/dev/cecN`. The adapter's firmware does the bit timing and
-retransmits up to the retry count the module writes to
-`DP_CEC_TX_MESSAGE_INFO` (`0x3003`, at most 5); the module reports a failed
-transmit with `CEC_TX_STATUS_MAX_RETRIES`. As `drm_dp_cec.c` does for other
-drivers, the module writes outgoing messages to `DP_CEC_TX_MESSAGE_BUFFER`
-(`0x3020`) and reads incoming ones from `DP_CEC_RX_MESSAGE_BUFFER`
-(`0x3010`). Userspace sees an ordinary CEC device, so SteamOS's cecd,
-`cec-ctl`, `cec-compliance` and libcec need no changes.
+Who does the CEC protocol:
 
-### Two GPU access paths
+- `drivers/media/cec` claims logical addresses, answers core messages such
+  as `<Give Physical Address>`, and provides `/dev/cecN`.
+- The adapter's firmware does the bit timing on the HDMI CEC line and
+  retransmits up to the retry count the helper writes to
+  `DP_CEC_TX_MESSAGE_INFO` (`0x3003`, at most 5); a failed transmit reaches
+  `drivers/media/cec` as `CEC_TX_STATUS_MAX_RETRIES`.
+- As `drm_dp_cec.c` does for other drivers, the helper writes outgoing
+  messages to `DP_CEC_TX_MESSAGE_BUFFER` (`0x3020`) and reads incoming ones
+  from `DP_CEC_RX_MESSAGE_BUFFER` (`0x3010`), each AUX transaction one
+  `NV0073_CTRL_CMD_DP_AUXCH_CTRL` call.
 
-The module reaches the AUX channel in one of two ways. The `gpu_access`
-parameter (string, read-only) picks one at load time, and the module never
-switches at run time or falls back from one to the other:
+Userspace sees an ordinary CEC device, so SteamOS's cecd, `cec-ctl`,
+`cec-compliance` and libcec need no changes.
 
-- **`kernel`**, kernel GPU access (the default, also for a manual
-  `insmod`): the module calls RM itself. It looks up `nvidia_get_rm_ops()`
-  with `symbol_get()` (no build- or load-time dependency on nvidia.ko),
-  reads the running driver's version through it, allocates its own RM client
-  (`NV01_ROOT`) and per GPU `NV01_DEVICE_0`, `NV20_SUBDEVICE_0` and
-  `NV04_DISPLAY_COMMON`, and does DPCD access with
-  `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, the path nvidia-modeset uses. It refuses
-  to load, with a log line naming the cause, on a proprietary-tainted kernel
-  (`EPERM`), without a GPL-only `nvidia_get_rm_ops` (`ENOENT`), and on a
-  driver branch outside `ALLOWED_BRANCHES` (`kmod/rm/abi.rs`) or a kCFI
-  kernel (`EOPNOTSUPP`). RM lists a GPU only once a driver client (normally
-  nvidia-drm) has opened it; until then (at boot) the module stays loaded,
-  logs once that it waits, and
-  sets GPUs up as they appear. It holds a reference on nvidia.ko, so it must
-  be unloaded first.
-- **`userspace`**, userspace GPU access: the module never touches RM. It
-  exposes `/dev/nvidia-dp-cec` ([uapi v2](#uapi-v2)), and the root helper
-  does the RM access with `NV_ESC_RM_ALLOC` and `NV_ESC_RM_CONTROL` ioctls on
-  `/dev/nvidiactl`. That works with the closed driver too, because the
-  module never calls into it.
+### Why this split
 
-Any other value fails the load with `EINVAL`. `modinfo` shows
-`parm: gpu_access`, `softdep: pre: nvidia nvidia-drm` and
-`nvidia_branches`, the allowlist generated from `ALLOWED_BRANCHES`. The
-installers decide with `decide_gpu_access` in `packaging/lib/gpu_access.sh`,
-from that field, the NVIDIA driver's licence and version, and the kernel's
-`CONFIG_CFI` ([packaging](#packaging)).
+The project went through two shapes before this one (history and
+evidence: the [tracker](planning/implementation-tracker.md), D7, D18, D23,
+D27):
 
-Both paths run the same engine (below); they differ only in who calls it.
-Which side does what:
+- A C module and a C helper (M1–M3) worked (F31), but the C helper and the
+  later Rust module duplicated the AUX, tunneling and scan logic.
+- We then built a Rust kernel module that called RM itself through
+  `nvidia_get_rm_ops()` (D18), with the helper kept for the closed driver.
+  It worked on the test rig, but it needed Linux 6.17 with Rust support, the
+  exact rustc that built the kernel and the kernel's Rust metadata, which
+  ruled out Debian 13's and Ubuntu 24.04's kernels and Fedora's headers
+  (design §2.4); it had to allowlist NVIDIA branches,
+  because nothing checks the layout of the in-kernel RM ops table or of the
+  top-level RM structures on that path, and refuse
+  kCFI kernels; and a panic in it was a kernel bug. The two GPU access
+  paths also needed an install-time decision and two packages.
+- So we retired it (tag `rust-kmod-final`) and moved everything that needs
+  RM into the helper, which runs the same RM calls through the ioctl path,
+  where nvidia.ko checks the top-level structures and fences the calls at
+  suspend ([Suspend](#suspend)).
 
-|Piece|Kernel GPU access|Userspace GPU access|
+What stayed in the kernel is what userspace can't do: register a
+`/dev/cecN`. The module is plain C so that every distribution kernel from
+5.11 builds it with its own compiler. Registration policy (connector wait,
+unregister delay, names) moved to the helper, so it exists once and is
+host-tested; the DRM connector lookup moved with it, through sysfs, to keep
+DRM internals out of the module (D30).
+
+### The kernel module
+
+`kmod/nvidia-dp-cec.c` references no NVIDIA symbols; `modinfo` shows
+`depends: cec` and `alias: auxiliary:nvidia_dp_cec.cec`.
+
+- **Control device:** `/dev/nvidia-dp-cec`, a miscdevice, mode 0600, one
+  opener at a time (`EBUSY`), a stream (`stream_open()`).
+- **Adapters:** `cec_allocate_adapter()` with `CEC_CAP_DEFAULTS |
+  CEC_CAP_NEEDS_HPD` as `drm_dp_cec_attach()` sets them, plus
+  `CEC_CAP_MONITOR_ALL` when the adapter supports snooping, `CEC_MAX_LOG_ADDRS`
+  logical addresses when it supports several (else 1), and
+  `CEC_CAP_CONNECTOR_INFO` with `cec_s_conn_info()` when the helper found the
+  DRM connector. `cec_s_phys_addr()` on the helper's request.
+- **Parent device:** each adapter's parent is an auxiliary device
+  `nvidia_dp_cec.cec.N` under the GPU's PCI device
+  (`pci_get_domain_bus_and_slot()`), bound to the module's own auxiliary
+  driver. `cec_register_adapter()` takes the owner from the parent's driver,
+  so an open `/dev/cecN` pins this module and never nvidia.ko (F21). The
+  parent is made with `auxiliary_device_init()` + `auxiliary_device_add()`
+  on every kernel (D33), with the release callback in the module; the IDA id
+  is freed there.
+- **CEC callbacks:** `adap_enable`, `adap_monitor_all_enable`,
+  `adap_log_addr` and `adap_transmit` record the value and queue a request
+  record (64 at most) for the helper's `read()`; with no helper attached the
+  enabling calls fail with `ENODEV` and the disabling ones succeed, and a
+  full queue gives `EBUSY`. `adap_status` prints the helper's status text
+  (the adapter chip's OUI, ID, HW and FW revision, DPCD revision, CEC
+  capabilities), the adapter's key and whether it is orphaned, in
+  `/sys/kernel/debug/cec/cecN/status`. `adap_free` frees the adapter's state,
+  because `drivers/media/cec` before 5.19 calls ops after
+  `cec_unregister_adapter()`.
+- **Orphan grace:** when the helper closes the device, a pending transmit
+  fails, the queue empties and every adapter becomes orphaned. Delayed work
+  on the module's own ordered workqueue unregisters every adapter still
+  orphaned `NVDPCEC_ORPHAN_GRACE_MS` (10 s) later, longer than the helper
+  unit's `RestartSec=5` plus start-up (D32). A restarted helper that adds an
+  orphan's key with the same facts takes it over (below).
+- **Unload:** `misc_deregister()` first (an open control device pins the
+  module, so no helper is attached by then), cancel the orphan work,
+  unregister every adapter and remove its parent, wait until every parent
+  release and `adap_free` has run (they are module text;
+  `CONFIG_DEBUG_KOBJECT_RELEASE` delays them), then
+  `auxiliary_driver_unregister()` and `ida_destroy()`.
+
+The kernel APIs it uses, by first release
+([design §2.2](reports/userspace-only-option.md#22-every-kernel-api-the-module-needs-by-first-release)):
+
+|API|Used for|First release|
 |---|---|---|
-|RM access: GPUs, displays, RM-cached EDID, AUX, events|module|helper|
-|Scan and its cache, CEC probe, pump, re-arm, block reads, IRQ filter|module|helper|
-|DRM connector lookup, physical address, naming, connector wait, unregister delay, `/dev/cecN`|module|module|
-|Replay on helper restart, orphan grace|—|module|
+|`auxiliary_device_init`/`_add`/`_delete`/`_uninit`, `auxiliary_driver_register`|the adapters' parent device|5.11|
+|`CEC_CAP_CONNECTOR_INFO`, `cec_s_conn_info`, `CEC_CONNECTOR_TYPE_DRM`|connector info, which cecd needs (F9)|5.5|
+|`stream_open`|the control device|5.1|
+|`cec_allocate_adapter`, `cec_register_adapter`, `cec_unregister_adapter`, `cec_delete_adapter`, `cec_s_phys_addr`, `cec_received_msg`, `cec_transmit_attempt_done`, `CEC_CAP_NEEDS_HPD`, `adap_status`; `misc_register`, `poll_wait`, delayed work, `ida_alloc`/`ida_free`, `pci_get_domain_bus_and_slot`|the adapters, the control device, the orphan grace|4.19 or older|
 
-The rule behind the split: the helper holds only what the module can't do
-on that system. Where kernel GPU access can't run (closed driver, branch
-outside `ALLOWED_BRANCHES`, kCFI kernel), everything that needs RM runs in
-the helper; everything about registering a CEC adapter runs in the module,
-once, for both paths.
+So the module needs Linux 5.11, `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`
+(a hidden option that drivers such as `MLX5_CORE` and `ICE` select). The DRM
+connector's `connector_id` sysfs attribute, which the helper reads, appeared
+in 6.5.
+
+### Interface alpha 0.3
+
+`include/uapi/nvidia-dp-cec.h` defines the control device, mirrored in
+`shared/uapi.rs`. `NVDPCEC_UAPI_VERSION` is `(major << 16) | minor`, now 0.3.
+While the major is 0 the interface is pre-release and `HELLO` requires an
+exact match; from 1.0 on, the same major is compatible and a higher minor
+only adds things (D37). The module logs
+`helper attached (interface 0.3)` or `helper speaks interface X.Y, module
+speaks 0.3`.
+
+|Call|Direction|Purpose|
+|---|---|---|
+|`NVDPCEC_IOC_HELLO` (`0x40044E01`, `struct nvdpcec_hello`, 4 bytes)|helper → module|The interface version; another one fails with `EPROTONOSUPPORT`, any other call before it with `EPROTO`|
+|`NVDPCEC_IOC_ADD_ADAPTER` (`0xC1004E07`, `struct nvdpcec_adapter_add`, 256 bytes)|helper ↔ module|Register an adapter: `key` (`"0000:01:00.0/dp-0x00000200"`: PCI address and RM display id), `name`, `status` text, `caps` (`NVDPCEC_CAP_SNOOPING`, `NVDPCEC_CAP_MULTIPLE_LA`), `flags`, DRM card and connector id, the GPU's PCI address. Returns the adapter's `id`, never reused while the module is loaded|
+|`NVDPCEC_IOC_REMOVE_ADAPTER` (`0x40044E08`, `struct nvdpcec_adapter_ref`, 4 bytes)|helper → module|Unregister an adapter|
+|`NVDPCEC_IOC_SET_PHYS_ADDR` (`0x40084E09`, `struct nvdpcec_phys_addr`, 8 bytes)|helper → module|The physical address, `0xffff` while the display is gone|
+|`read()`|module → helper|32-byte `struct nvdpcec_request` records: `ENABLE` (1), `MONITOR_ALL` (2), `LOG_ADDR_MASK` (3, broadcast bit always set), `TRANSMIT` (4: attempts, length, message)|
+|`write()`|helper → module|32-byte `struct nvdpcec_event` records: `RX` (1: a received message), `TX_DONE` (2: `NVDPCEC_TX_OK`, `NVDPCEC_TX_NACK`; anything else is an error). Every `TRANSMIT` gets exactly one `TX_DONE`|
+
+`ADD_ADAPTER` by key:
+
+|Existing adapter with this key|Outcome|
+|---|---|
+|none|a new adapter with a new id|
+|attached|`EEXIST`|
+|orphaned, with equal `caps`, `flags`, DRM card, connector id and PCI address|**re-attach:** same id, same `/dev/cecN`, the new status text, then `ENABLE`, `MONITOR_ALL` and `LOG_ADDR_MASK` with `drivers/media/cec`'s last values|
+|orphaned, anything else differs|the old adapter is unregistered and a new one registered, without replay|
+
+With `NVDPCEC_ADD_REATTACH_ONLY` in `flags`, only the re-attach happens
+(the bit itself is not compared), and every other case fails with `ENOENT`
+and changes nothing (D36). A restarted helper uses it for a display whose
+DRM connector it can't find yet: without it, the helper's 10 s connector
+wait would outlast the module's 10 s grace, and the display would come back
+as a new `/dev/cecN`.
+
+Other errors: `EINVAL` for an empty key or an unknown `flags` bit, `ENODEV`
+when no PCI device has the address or the parent can't bind, `ENOENT` for an
+unknown id, `ENOTTY` for an unknown command; `read()` and `write()` take
+whole records only (`EINVAL`), and a non-blocking `read()` of an empty queue
+gives `EAGAIN`. `poll()` signals `EPOLLIN` while a request is queued. A
+record for an unknown id is skipped.
+
+Ioctl numbers `0x02`–`0x06` are retired and not reused. The sizes, offsets
+and ioctl numbers are pinned by `_Static_assert` in the header and the
+module, by `shared/uapi.rs`, and by `tests/host/test_uapi.rs`, which
+compares them with `tests/host/uapi_offsets.c` compiled against the header.
+Any change bumps the version.
+
+### The helper
+
+`helper/` is a cargo crate, `nvidia-dp-cec-helper`: stable Rust (1.82 or
+newer, its `rust-version`), edition 2021, no dependencies. It needs root,
+because `NV0073_CTRL_CMD_DP_AUXCH_CTRL` is a privileged RM control.
+
+|File|Contents|
+|---|---|
+|`main.rs`|The command line ([below](#helper-commands)); `#![deny(dead_code)]` over the whole crate, `shared/` included|
+|`run.rs`|The service loop: `poll()` on the control device and the RM event fd, the module's requests, RM events, resume detection, the engine runs, the stop|
+|`nvctl.rs`|`/dev/nvidiactl` and `/dev/nvidiaN`, `IoctlRm` (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`), the ioctl-only RM ABI, RM events on a file descriptor (`NV_ESC_ALLOC_OS_EVENT`, `NV01_EVENT_OS_EVENT`) and which GPU each one is for; the wait for the device nodes; refuses drivers older than 535|
+|`ctl_dev.rs`|The `/dev/nvidia-dp-cec` client `CtlDevice`, and `CtlRegistrar`, the registry's `Registrar` over it|
+|`registry.rs`|`DisplayRegistry`: when to register, re-register and unregister each display's adapter|
+|`discover.rs`|Names, physical address, the debugfs status text, the `ADD_ADAPTER` record, the connector-wait and unregister-delay rules and their constants|
+|`drm.rs`|The DRM connector of a display through `/sys/class/drm`|
+|`port.rs`|`HelperPort`, the engine's `CecPort` over the registry, and the dispatch of the module's requests|
+|`cmd.rs`|`probe` and `test-tx`, over any `RmClient`|
+|`sys.rs`|The FFI `std` lacks (`ioctl`, `poll`, `sigaction`, `geteuid`, `getrusage`, `clock_gettime`), the crate's only `extern "C"` block, with layouts checked for glibc and musl; the `EINTR` rule|
+|`host.rs`|Clock, sleep and stderr logging (`error: `, `warning: `, `debug: ` prefixes)|
+|`version.rs`|The driver version from `/proc/driver/nvidia/version`|
+
+**Start-up** (`run`): at boot the helper can start before the NVIDIA driver
+has created `/dev/nvidiactl` and `/dev/nvidiaN`. It retries a missing node
+every 250 ms within one 30 s budget for all nodes, with one info line when it
+starts waiting; any other open error fails at once, so that systemd's
+restart re-resolves the unit's device rules. It then sets up the GPUs and
+exits 2 if none has a display, before opening the control device, so
+systemd's restarts don't churn `/dev/nvidia-dp-cec`. Then `HELLO`.
+
+**Registration** (`registry.rs`, `discover.rs`): for each CEC-capable
+display the engine reports, the helper looks up the DRM connector whose
+`edid` in `/sys/class/drm/cardN-*` equals RM's EDID byte for byte, on a card
+whose `device` link is the GPU, and reads its `connector_id`. The adapter's
+name comes from the connector (`NVIDIA DP-1`), the physical address from the
+EDID's HDMI VSDB. `drivers/media/cec` fixes an adapter's name and
+capabilities at allocation, so the connector must be known at registration:
+
+- A new display waits up to 10 s for nvidia-drm to show its EDID, scanning
+  every 500 ms, then registers without connector info and registers again
+  once the connector appears. RM reports a replugged display about 0.6 s
+  before nvidia-drm has read its EDID, and at boot the DRM card may still be
+  probing its connectors.
+- When the wait starts, the helper first tries `ADD_ADAPTER` with
+  `NVDPCEC_ADD_REATTACH_ONLY` and the connector-less facts, to take over an
+  orphan a stopped helper registered without connector info.
+- It waits while the GPU has no DRM card, and registers at once without
+  connector info on kernels without `connector_id` (before 6.5) or when
+  several connectors have the EDID.
+- It registers again when the CEC capabilities change, and unregisters the
+  adapter of a display the scans have missed for the unregister delay
+  (`run --unregister-delay`, 5 s by default;
+  [install guide](install.md#keeping-devcecn-while-the-display-is-gone)).
+
+**DP IRQ events:** each RM OS event carries the handle of the event object
+it was posted for, and the helper allocates one per GPU, so it polls only
+the adapters of that GPU; an unknown handle polls every adapter. OS events
+carry no display id (F16), so with several CEC displays on one GPU each IRQ
+polls all of them.
+
+**Stop:** on SIGTERM or SIGINT the helper leaves every enabled adapter idle
+(tunneling off, mask broadcast-only), closes the control device and exits 0;
+the module keeps the adapters for the grace. Once a stop was requested, an
+RM ioctl interrupted with `EINTR` is not retried, and every later one fails
+at once (`sys::eintr_action`), so the stop never blocks on nvidia.ko's
+suspend lock. Without a stop request `EINTR` is retried, which is the
+freezer's case.
+
+### Suspend
+
+The module has no PM code, and the helper needs no notifier. nvidia.ko takes
+`nv_system_pm_lock` for read around every RM ioctl, `/dev/nvidiactl`
+included, and for write around suspending and resuming the GPUs, through
+both its kernel PM notifier (`NVreg_UseKernelSuspendNotifiers=1`) and
+`nvidia-suspend.service`. An AUX call in flight finishes before the GPU
+suspends; a later one waits, is interrupted by the freezer and retried after
+thaw, against a resumed GPU. On the test rig a suspend logged no AUX errors
+at entry (F85), where the retired in-kernel path, which took no such lock,
+had logged 46 (F79).
+
+The helper detects the resume itself: `CLOCK_MONOTONIC` stops during
+suspend, `CLOCK_BOOTTIME` doesn't. When their difference has grown by at
+least 1 s since the last wake (`sys::RESUME_GAP_MS`), it logs
+`system resumed (slept N s)`, and the engine rescans, forgets its scan
+caches and polls at once (`Signals::resume`, `Pump::on_resume`). The
+adapter loses its CEC state while unpowered; the next poll re-arms it.
 
 ### The shared engine
 
-`shared/` is one tree of `core`-only Rust that the module, the helper and
-the host tests all include as source (`#[path = "…/shared/mod.rs"] mod
-shared;`). Every behaviour is implemented once:
+`shared/` is one tree of `core`-only Rust that the helper and the host tests
+include as source (`#[path = "../../shared/mod.rs"] mod shared;`):
 
 |File|Contents|
 |---|---|
 |`dpcd.rs`|The DPCD addresses and bits (names as in `drm_dp.h`) and `writable()`, the rule-1 window|
-|`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept, and the first poll error of a run logs them|
+|`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept|
 |`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm (rewrite the tunneling control `0x3001` and the mask `0x300E` when the adapter reset them), idle (tunneling off, mask broadcast-only), and the capability probe|
 |`edid.rs`|Physical address and manufacturer from the EDID|
-|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll that also checks the tunneling control and mask, a 5 s rescan, a 2 s transmit timeout, IRQ filtering and coalescing|
+|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll that also checks the tunneling control and mask, a 5 s rescan, a 2 s transmit timeout, the per-GPU IRQ filter and coalescing, the resume reset|
 |`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
 |`attach.rs`|Which of the GPUs RM lists (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`) to set up, each tried once, and what to log while none has a display|
 |`uapi.rs`|The Rust mirror of `include/uapi/nvidia-dp-cec.h`|
 |`host.rs`|`Clock`, `Host` (logging), `PciAddr`|
-|`rm/`|`RmCall`, `RmClient`, the RM ABI both paths use (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`), `Session` (the client and its GPUs)|
-|`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the lock-free inputs from event context|
+|`rm/`|`RmCall`, `RmClient`, the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs)|
+|`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the inputs from the event loop|
 
 The engine reports raw facts to a `CecPort`: each CEC-capable display it
-sees, the end of each scan, received messages and transmit results. It
-makes no registration decisions and knows no adapter names, so its log lines
-name the GPU and display ([troubleshooting](install.md#troubleshooting)).
+sees, the end of each scan, received messages and transmit results. It makes
+no registration decisions and knows no adapter names, so its log lines name
+the GPU and display ([troubleshooting](install.md#troubleshooting)). The
+first failed poll of a run logs at debug; a second in a row warns once with
+both failures' AUX details.
 
-Traits exist only where there are two real implementations, the module's and
-the helper's, or the real one and a test fake:
+Traits exist only where there are two real implementations, the real one
+and a test fake:
 
 |Trait|Implementations|
 |---|---|
-|`RmCall`, `RmClient: RmCall`|`KernelRm` (`kmod/rm/`), `IoctlRm` (`helper/src/nvctl.rs`), `FakeRm`|
+|`RmCall`, `RmClient: RmCall`|`IoctlRm` (`helper/src/nvctl.rs`), `FakeRm`|
 |`AuxBackend`|`GpuAux`, the DPCD fake|
-|`Clock`, `Host`|kernel, helper, test|
-|`CecPort`|`KernelPort` (module), `CtlDevice` (helper), `FakePort`|
-|`Registrar`|`ShimRegistrar` (module), `FakeRegistrar`|
+|`Clock`, `Host`|helper, test|
+|`CecPort`|`HelperPort` (`helper/src/port.rs`), `FakePort`|
+|`Registrar`|`CtlRegistrar` (`helper/src/ctl_dev.rs`), `FakeRegistrar`|
 
-Shared code is generic, not `dyn`: each binary instantiates the engine once.
+Shared code is generic, not `dyn`: the helper instantiates the engine once.
 
-Rules for `shared/`:
+`shared/` keeps the rules it had while the Rust kernel module compiled it,
+for one release, so that a kernel path could come back from
+`rust-kmod-final` (D31):
 
 - `core` only: no `std`, `alloc` or `kernel::`. Items are `pub(crate)`.
   Modules refer to each other through `super::`, never `crate::`, so they
   compile under any crate root. No file is named after a built-in crate
   (`core.rs`, `alloc.rs`, `std.rs`, `kernel.rs`, `test.rs`).
-- Nothing newer than the kernel's minimum rustc for 6.17, 1.78 (the
+- Nothing newer than rustc 1.78, the kernel's minimum for 6.17 (the
   `rust-version` of `tests/host`): no inline `const` blocks, `&raw` or
   `unsafe extern`.
-- What only the helper uses lives in `helper/src/`. The module uses
-  everything else in `shared/`, so its `W=1` build is the dead-code check
-  (the helper allows dead code in `shared`).
-- Large types (`Engine` about 15 KiB, `Session` about 3 KiB, the registry
-  about 4 KiB) are built in place with `init_at` into a `KBox::new_uninit`
-  (kernel) or `Box::new_uninit` (helper, tests), never on the stack.
+- The helper build is the dead-code check: an item the helper doesn't use
+  fails `make`.
+- Large types (`Engine` about 15 KiB, `Session` about 3 KiB) are built in
+  place with `init_at` into a `Box::new_uninit`, never on the stack.
 - No panics in normal paths: slices are bounded and indexes checked with
   `get`. Every `unsafe` has a `// SAFETY:` comment.
 
-### The kernel module
+### MST
 
-`kmod/nvidia_dp_cec.rs` is the crate root: the GPU access choice and module
-init and exit. Module-only logic that needs no kernel types sits in
-`kmod/logic/` and is host-tested: the `gpu_access` parameter
-(`gpu_access.rs`), the control-device protocol (`ctl.rs`), and display
-registration (`discover.rs`, `registry.rs`, with the `unregister_delay`
-parameter's meaning).
-
-**Registration** is one `DisplayRegistry`, used by both paths. For each
-display the engine reports, it looks up the DRM connector by EDID, derives
-the name and the physical address, and registers `/dev/cecN`. A new display
-waits up to 10 s, rescanning every 500 ms, for nvidia-drm to show its EDID,
-then registers without connector info and registers again once the connector
-appears (`cec_allocate_adapter()` fixes name and capabilities). It
-also waits while the GPU has no DRM card, re-registers when the CEC
-capabilities change, and unregisters the adapter of a display that the scans
-have missed for the `unregister_delay` parameter's time
-([install guide](install.md#keeping-devcecn-while-the-display-is-gone)).
-`scan_done` returns the earliest pending deadline, the connector wait's
-next rescan or a missing display's unregister time, so the pump (kernel GPU
-access) or the helper (through `rescan_ms`) scans exactly then instead of
-at the next 5 s rescan. Its kernel calls (connector lookup, register,
-unregister, physical address, received messages, transmit results) go
-through `Registrar`; the kernel side is `ShimRegistrar` in
-`kmod/registry.rs`. Each adapter's callback data there is a `KAdapter`
-holding the adapter's name, a `Link`, `Link::Kernel` (`KernelLink`) or
-`Link::Userspace` (`UserspaceLink`), and the `DisplayFacts` it was registered
-with; the CEC callbacks (`nvdpcec_rs_adap_*`) dispatch on it in one place,
-which also decides which errors `drivers/media/cec` sees, as `drm_dp_cec.c`
-does: enable and monitor-all report them only when enabling, the
-logical-address mask only for a valid address, transmit always.
-`adap_status` (debugfs `/sys/kernel/debug/cec/cecN/status`) formats those
-facts in Rust
-(`discover::adapter_status`: OUI, ID, HW and FW revision as
-`drm_dp_cec.c` prints them, DPCD revision, CEC capabilities), with no AUX
-transaction and no lock; the shim's callback only passes the text to
-`seq_write`.
-
-**MST:** CEC over DisplayPort MST hubs is not supported. The DisplayPort
-standard defines no way to carry CEC interrupts through an MST branch
-(`drm_dp_cec.c`), and amdgpu, i915 and nouveau register CEC adapters only
-on SST connectors. The scan probes only the display ids RM reports in
+CEC over DisplayPort MST hubs is not supported. The DisplayPort standard
+defines no way to carry CEC interrupts through an MST branch
+(`drm_dp_cec.c`), and amdgpu, i915 and nouveau register CEC adapters only on
+SST connectors. The scan probes only the display ids RM reports in
 `GET_SUPPORTED`. Displays behind an MST hub should get other, dynamic ids,
 so the scan would read DPCD `0x3000` only on the hub itself; no hub has been
 tested.
 
-**Kernel GPU access** (`kmod/kernel_gpu.rs`, `kmod/rm/`): `KernelGpuAccess`
-owns the RM session, `Signals` and `KernelState` (the engine and the
-registry, one box built in place); a delayed work item on the module's own
-workqueue runs the engine. Scans happen at load, on RM
-hotplug events and every 5 s. The RM event callbacks
-(`NV2080_NOTIFIERS_DP_IRQ`, `NV2080_NOTIFIERS_HOTPLUG`) only set atomics in
-`Signals` and queue work: no locks, no RM calls. The CEC
-callbacks do their AUX I/O synchronously, as `drm_dp_cec.c` does. Lock
-order: the state mutex (engine and registry) → the adapter's I/O mutex → the
-GPU's RM stack mutex; the CEC callbacks take only the adapter's I/O mutex.
-Unload stops the work, unregisters every adapter (idling it), drops the
-session and cancels the work once more. `kmod/rm/` holds `KernelRm`, the
-in-kernel ops ABI (`nvidia_modeset_rm_ops_t`, NVOS21, the event callback),
-per-branch layouts and `ALLOWED_BRANCHES`.
-
-**Userspace GPU access** (`kmod/userspace_gpu.rs`): `UserspaceGpuAccess`
-feeds the control device's records ([uapi v2](#uapi-v2)) into the same
-registry; the CEC callbacks queue requests for the helper in a 64-entry
-queue. Lock order: the state mutex (registry, EDID buffer) → the queue
-spinlock; the CEC callbacks take only the spinlock.
-
-**The C shim** (`kmod/shim.c`, `kmod/shim.h`, Rust side `kmod/shim.rs`)
-makes the kernel C calls the prebuilt Rust bindings lack: the CEC framework
-(`cec_allocate_adapter`, `cec_register_adapter`, `cec_s_phys_addr`,
-`cec_received_msg`, `cec_transmit_attempt_done`, …) and the adapters'
-auxiliary parent devices, the DRM connector lookup,
-`symbol_get`/`symbol_put` and the taint check, the control device's file
-operations and `copy_from_user`, the `gpu_access` parameter and the softdep. It
-holds no logic beyond marshalling. `shim.h` is the C ↔ Rust ABI.
-
-### The helper
-
-`helper/` is a cargo crate, `nvidia-dp-cec-helper`: stable Rust, edition
-2021, no dependencies. The five calls `std` lacks (`ioctl`, `poll`,
-`sigaction`, `geteuid`, `getrusage`) are hand-written FFI in
-`helper/src/sys.rs`, the crate's only `extern "C"` block, with layouts
-checked against glibc and musl.
-
-- `nvctl.rs`: `/dev/nvidiactl`, `IoctlRm`, the `NV_ESC_*` ABI, RM events on
-  a file descriptor (`NV_ESC_ALLOC_OS_EVENT`, `NV01_EVENT_OS_EVENT`).
-  It refuses drivers older than 535.
-- `ctl_dev.rs`: the `/dev/nvidia-dp-cec` client, `CtlDevice` (`CecPort`),
-  with a table of the adapter ids the module returned; an id leaves it at
-  `RELEASE`.
-- `run.rs`: the service loop. It attaches the GPUs first and exits 2 if none
-  is usable, before opening the control device, so systemd's restarts while
-  the NVIDIA modules load don't open and close `/dev/nvidia-dp-cec` each
-  time. Then it sends HELLO and `poll()`s the control device and the RM event
-  fd, running the engine when due. On SIGTERM it idles every adapter and
-  exits; the module then orphans them.
-- `cmd.rs`: `probe` and `test-tx`.
-- `main.rs`: the command line ([below](#helper-commands)).
-
-It needs root, because `NV0073_CTRL_CMD_DP_AUXCH_CTRL` is a privileged RM
-control.
-
-### uapi v2
-
-`include/uapi/nvidia-dp-cec.h` (`NVDPCEC_UAPI_VERSION 2`) defines the control
-device. The helper sends raw display facts; the module decides everything
-about registration. There are no v1 records.
-
-|Call|Direction|Purpose|
-|---|---|---|
-|`NVDPCEC_IOC_HELLO` (`0x40044E01`)|helper → module|Interface version; a mismatch fails with `EPROTONOSUPPORT`. Anything before it fails with `EPROTO`|
-|`NVDPCEC_IOC_DISPLAY` (`0xC0304E05`, `struct nvdpcec_display`, 48 bytes, align 8)|helper ↔ module|One CEC-capable display per call, every scan: PCI address, RM display id, DPCD `0x3000` and `0x0000`, whether it is an HDMI branch, the branch (or sink) OUI, ID, HW and SW revision (`ident`), and the RM-cached EDID by `edid_ptr` and `edid_len` (≤ `NVDPCEC_EDID_MAX`, 2048). Returns the adapter id, or 0 while the module waits|
-|`NVDPCEC_IOC_SCAN_DONE` (`0xC0084E06`, `struct nvdpcec_scan_done`, 8 bytes)|helper ↔ module|End of a scan; displays not reported since the last one are missing. Returns `rescan_ms`, relative (the clocks differ): 0 for no request, else scan again within that many ms, while a display waits for its connector or a missing display's adapter awaits its unregister|
-|`read()`|module → helper|32-byte requests: `ENABLE`, `MONITOR_ALL`, `LOG_ADDR_MASK`, `TRANSMIT`, `RELEASE` (5: the adapter is gone; `value` 1 means its display is still there, so leave the hardware idle)|
-|`write()`|helper → module|32-byte events: `RX`, `TX_DONE`|
-
-Ioctl numbers `0x02`–`0x04` are retired and not reused.
-
-- **Validation:** `IOC_DISPLAY` fails with `EINVAL` unless `display_id` has
-  exactly one bit set, `cec_cap` has `DP_CEC_TUNNELING_CAPABLE`, `edid_len`
-  ≤ 2048 and `reserved0` is 0; an unreadable EDID pointer fails with
-  `EFAULT`. `IOC_SCAN_DONE` fails with `EINVAL` unless `reserved` is 0.
-- **Ids:** every registration gets a fresh id, including a re-registration
-  for a late connector or changed capabilities. Requests are read in queue
-  order, so `RELEASE` of the old id comes before any request for the new one;
-  the id is invalid after its `RELEASE`.
-- **Helper restart:** when the helper closes the device, pending transmits
-  fail and its adapters are orphaned. They are removed after
-  `NVDPCEC_ORPHAN_GRACE_MS` (5 s) unless a restarted helper reports the same
-  (PCI address, display id), which keeps its id and gets the last
-  `ENABLE`, `MONITOR_ALL` and `LOG_ADDR_MASK` replayed.
-
-The sizes, offsets and ioctl numbers are pinned by assertions in `shim.c`,
-the header and `shared/uapi.rs`, and by `tests/host/test_uapi.rs`. Any
-change bumps the version.
-
 ## Sharing the AUX channel with NVIDIA's DisplayPort library
 
 NVIDIA's DisplayPort library runs link training and IRQ_HPD handling on the
-same AUX channel, so the module and the helper write only to the CEC
-tunneling block, `0x3000`–`0x30FF`, and never to link, power-state or MST
-registers; elsewhere they only read the receiver capabilities
-(`0x0000`–`0x000E`), downstream port 0 (`0x0080`) and the sink or branch OUI
-and ID (`0x0400` or `0x0500`, 12 bytes). Each AUX
-transaction is a single `NV0073_CTRL_CMD_DP_AUXCH_CTRL` call of at most 16
-bytes, and nothing is held between transactions, so the library's own AUX
-traffic interleaves freely. They never clear interrupt bits the library
-consumes: instead of the sink's `DEVICE_SERVICE_IRQ_VECTOR(_ESI*)` they use
-the tunneling block's own `DP_CEC_TUNNELING_IRQ_FLAGS` (`0x3004`), and they
-subscribe to RM's `NV2080_NOTIFIERS_DP_IRQ` and `NV2080_NOTIFIERS_HOTPLUG`,
-which are broadcast, rather than using RM controls that consume them. Raw
-AUX access is never exposed to userspace or other modules. RM structure
-layouts come from the headers of each NVIDIA driver branch they are used
-with, and kernel GPU access refuses branches it has not been checked
-against. The hard rules behind this
-are in [`AGENTS.md`](../AGENTS.md#hard-rules).
+same AUX channel, so the helper writes only to the CEC tunneling block,
+`0x3000`–`0x30FF`, and never to link, power-state or MST registers;
+elsewhere it only reads the receiver capabilities (`0x0000`–`0x000E`),
+downstream port 0 (`0x0080`) and the sink or branch OUI and ID (`0x0400` or
+`0x0500`, 12 bytes). Each AUX transaction is a single
+`NV0073_CTRL_CMD_DP_AUXCH_CTRL` call of at most 16 bytes, and nothing is held
+between transactions, so the library's own AUX traffic interleaves freely.
+It never clears interrupt bits the library consumes: instead of the sink's
+`DEVICE_SERVICE_IRQ_VECTOR(_ESI*)` it uses the tunneling block's own
+`DP_CEC_TUNNELING_IRQ_FLAGS` (`0x3004`), and it subscribes to RM's
+`NV2080_NOTIFIERS_DP_IRQ` and `NV2080_NOTIFIERS_HOTPLUG`, which are
+broadcast, rather than using RM controls that consume them. Raw AUX access
+is never exposed to other programs. RM structure layouts come from the
+headers of each NVIDIA driver branch they are used with. The hard rules
+behind this are in [`AGENTS.md`](../AGENTS.md#hard-rules).
 
 ## Layout
 
 |Path|Contents|
 |---|---|
-|`shared/`|The engine and everything both binaries use ([above](#the-shared-engine))|
-|`kmod/`|Kernel module (`Dual MIT/GPL`): `nvidia_dp_cec.rs` (crate root, GPU access choice), `kernel_gpu.rs`, `userspace_gpu.rs`, `registry.rs`, `wq.rs` (workqueue), `shim.rs`, `rm/` (in-kernel RM ABI and `KernelRm`), `logic/` (host-tested module-only logic: `gpu_access.rs`, `ctl.rs`, `discover.rs`, `registry.rs`), `shim.c`, `shim.h`, `Kbuild`, `Makefile`|
-|`helper/`|The helper crate ([above](#the-helper)), plus `version.rs` (driver version parsing) and `host.rs` (clock and stderr logging)|
-|`include/uapi/`|The module ↔ helper interface, version 2|
-|`tests/host/`|The host test crate|
-|`packaging/`|`PKGBUILD`, `lib/`, `arch/`, `steamos/` and the shared units ([packaging](#packaging))|
-|`tools/`|`kernel-rustc.sh` (the kernel's exact rustc), `nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
+|`kmod/`|The kernel module (`Dual MIT/GPL`): `nvidia-dp-cec.c`, `Makefile` (plain Kbuild)|
+|`include/uapi/`|`nvidia-dp-cec.h`, the module ↔ helper interface, alpha 0.3|
+|`helper/`|The helper crate ([above](#the-helper))|
+|`shared/`|The engine and the RM, AUX and tunneling logic of the helper ([above](#the-shared-engine))|
+|`tests/host/`|The host test crate, with every fake|
+|`tests/vm/`|The module's VM test (`make vmtest`) and the before/after test of the CEC core fix (`cec-monitor-all.sh`)|
+|`packaging/`|`PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`, the shared units ([packaging](#packaging))|
+|`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `helper` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
-|`docs/`|`install.md`, this file, `planning/` (the tracker), `reports/` (designs and reviews)|
+|`docs/`|`install.md`, this file, `planning/` (the tracker), `reports/` (designs, reviews and drafts)|
 
 ## Building
 
@@ -324,21 +371,19 @@ make                  # helper: build/nvidia-dp-cec-helper
 make static           # the same, statically linked (musl)
 make test             # host tests
 make -C kmod W=1      # module: kmod/nvidia-dp-cec.ko for the running kernel
+make vmtest           # the module in VMs (tests/vm/README.md)
 make clean            # build/ and target/
 make -C kmod clean
 ```
 
-The top-level `make` targets run cargo only (`CARGO` and `CARGO_TARGET_DIR`
-are honoured); the module's C shim is built by kbuild.
-
 ### The helper
 
 `make` runs `cargo build --release --locked --offline -p
-nvidia-dp-cec-helper` and copies the binary to `build/`. It needs the
-toolchain in the README's [requirements](../README.md#requirements) (the
-crate's `rust-version`) and no network: there are no dependencies.
-`make static` builds for `$(uname -m)-unknown-linux-musl`, which links
-statically by default; it needs the musl target (Arch: `rust-musl`; rustup:
+nvidia-dp-cec-helper` and copies the binary to `build/` (`CARGO` and
+`CARGO_TARGET_DIR` are honoured). It needs Rust 1.82 or newer and no
+network: there are no dependencies. `make static` builds for
+`$(uname -m)-unknown-linux-musl`, which links statically by default; it
+needs the musl target (Arch: `rust-musl`; rustup:
 `rustup target add "$(uname -m)-unknown-linux-musl"`). The static binary
 copies to any distribution as a single file. SteamOS gets it; Arch's package
 uses the dynamic one (glibc and `libgcc_s`).
@@ -346,69 +391,32 @@ uses the dynamic one (glibc and `libgcc_s`).
 ### The module
 
 ```bash
-make -C kmod [KDIR=/lib/modules/<release>/build] [W=1] [RUSTC=/path/to/rustc]
+make -C kmod [KDIR=/lib/modules/<release>/build] [W=1] [C=1]
 ```
 
-`KDIR` defaults to the running kernel's headers. They must come from a 6.17
-or newer kernel built with `CONFIG_RUST=y` and include its Rust metadata:
-`$KDIR/rust/` must contain `.rmeta` files. SteamOS's and CachyOS's header
-packages do, and so do Ubuntu's (26.04) with `linux-lib-rust-<release>`
-installed. Clang-built kernels (`CONFIG_CC_IS_CLANG=y`) get `LLVM=1`
-automatically. The module uses only the kernel's own crates (`kernel`,
-`pin_init`, `ffi`).
+`KDIR` defaults to the running kernel's headers. Clang-built kernels
+(`CONFIG_CC_IS_CLANG=y` in `$KDIR/.config`) get `LLVM=1` unless `LLVM` is
+set. Other kbuild variables pass through.
 
-A kernel's Rust metadata loads only with the identical rustc build that built
-the kernel (`CONFIG_RUSTC_VERSION_TEXT`), down to the distribution's version
-suffix; another release, or the same release from rustup, fails. The
-Makefile runs `tools/kernel-rustc.sh KDIR` to find it:
-
-- the system `rustc`, or a versioned `rustc-X.Y` of the kernel's release
-  (Ubuntu's `rustc-1.93`), when it reports exactly that version;
-- otherwise it fetches the kernel's toolchain into
-  `${XDG_CACHE_HOME:-~/.cache}/nvidia-dp-cec/toolchains/`, with the LLVM
-  library of the kernel's `CONFIG_RUSTC_LLVM_VERSION` when the system has a
-  different one, and installs nothing system-wide:
-  - kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS):
-    the matching `rust` and `llvm-libs` packages from pacman's cache or
-    archive.archlinux.org (needs `curl`, `zstd`, `tar`), signatures checked
-    against pacman's keyring;
-  - kernels built with Fedora's rust package (Fedora, Bazzite): `rust` and
-    `llvm-libs` from Fedora's Koji (needs `curl` and `bsdtar`, or `cpio` and
-    `zstd`), RPM signatures checked with `gpgv` against the release's key;
-  - kernels where apt offers `rustc-X.Y` of the kernel's release (Ubuntu):
-    `rustc-X.Y`, `libstd-rust-X.Y` and `libllvmN` with `apt-get download`,
-    checked against apt's signed lists, no root needed.
-
-  Without `gpg` or the keyring (building for SteamOS on another
-  distribution, say), or for a signing key missing from the keyring or not
-  trusted, the check only warns: archived packages can be signed by retired
-  keys. A key that expired after signing passes with a note. A bad
-  signature, a revoked key, or a key already expired when it signed stops the
-  build.
-- Each run deletes the toolchains no kernel in `/usr/lib/modules` uses,
-  except the two used last. DKMS builds with `XDG_CACHE_HOME=/var/cache`.
-- On any other kernel it stops; pass the matching rustc with `RUSTC=`.
-
-Every change builds warning-free with `W=1` against two kernels: the
-running CachyOS kernel (clang, so `LLVM=1`) and SteamOS's (GCC). For SteamOS,
-which has no headers in `/usr/lib/modules`, point `KDIR` at Valve's
+Every change builds warning-free with `W=1` against the running CachyOS
+kernel (clang, so `LLVM=1`) and SteamOS's (GCC). For SteamOS, which has no
+headers in `/usr/lib/modules`, point `KDIR` at Valve's
 `linux-neptune-*-headers` package for that kernel, extracted on the build
 machine; any other kernel works the same way.
 
 ### Loading by hand
 
-`insmod` doesn't load dependencies: load what `modinfo -F depends
-kmod/nvidia-dp-cec.ko` lists with `modprobe` first, and the NVIDIA driver
-(`nvidia`, `nvidia-drm`) for kernel GPU access. With module signatures
-enforced, sign the module first ([Secure Boot](install.md#secure-boot)).
+`insmod` doesn't load dependencies: load `cec` with `modprobe` first. With
+module signatures enforced, sign the module first
+([Secure Boot](install.md#secure-boot)).
 
 ```bash
-sudo insmod kmod/nvidia-dp-cec.ko                  # gpu_access=kernel
-sudo insmod kmod/nvidia-dp-cec.ko gpu_access=userspace
-sudo ./build/nvidia-dp-cec-helper run              # userspace GPU access only
+sudo modprobe cec
+sudo insmod kmod/nvidia-dp-cec.ko
+sudo ./build/nvidia-dp-cec-helper run
 cec-ctl -d0 --playback                             # claim a logical address
 cec-ctl -d0 --to 0 --give-device-power-status      # ask the TV
-sudo rmmod nvidia_dp_cec
+sudo rmmod nvidia_dp_cec                           # after the helper and every /dev/cecN user stopped
 ```
 
 On SteamOS, cecd configures the device itself, following Steam's HDMI-CEC
@@ -420,19 +428,20 @@ All need root.
 
 |Command|Purpose|
 |---|---|
-|`probe`|The default. List connected DisplayPort displays and whether their adapter supports CEC tunneling, with EDID manufacturer and physical address. Read-only|
-|`run`|Service for userspace GPU access: report CEC-capable displays to the module and relay CEC traffic until SIGTERM|
+|`probe`|The default. List connected DisplayPort displays, whether their adapter supports CEC tunneling, their DRM connector (or why none was found), and the EDID's manufacturer and physical address. Read-only|
+|`run [--unregister-delay SECONDS]`|The service: register a CEC adapter for each CEC-capable display and relay CEC traffic until SIGTERM. `SECONDS`: default 5, 0 at once, 1000 or more never|
 |`bench [MS [S]]`|CPU cost of polling the adapter: one 1-byte read of `0x3004` per `MS` milliseconds for `S` seconds. Read-only|
 |`test-tx`|Debug: ask the TV for its power status through the first CEC-capable adapter, then restore the adapter's tunneling control and logical-address mask|
 
-`-v` turns on debug logging (tunneling on/off, logical-address mask, TX and
-RX hex dumps, TX results), `-h` prints usage. Exit status:
+`-v` turns on debug logging (tunneling and monitor-all on and off, the
+logical-address mask, TX and RX hex dumps, TX results, DP IRQ events), `-h`
+prints usage. Exit status:
 
 |Status|Meaning|
 |---|---|
-|0|Success; `run`: stopped by SIGTERM or SIGINT|
+|0|Success; `run`: stopped by SIGTERM or SIGINT, also during start-up (`stopped during start-up`)|
 |1|Failure while running: `run` lost the control device or `poll()` failed (`/dev/nvidia-dp-cec: POLLERR/POLLHUP`, `/dev/nvidiactl: POLLERR/POLLHUP`); `test-tx`: the TV didn't answer|
-|2|Can't start, or bad usage: not root, no NVIDIA driver, `no usable NVIDIA GPU with a display`, no control device (`… (is nvidia-dp-cec.ko loaded?)`), `module rejected interface version 2`; `bench`, `test-tx`: `no CEC-capable adapter found`|
+|2|Can't start, or bad usage: not root, no NVIDIA driver or its nodes still missing after 30 s, a driver older than 535, `no usable NVIDIA GPU with a display`, no control device (`… (is nvidia-dp-cec.ko loaded?)`), `module rejected interface 0.3: …`; `bench`, `test-tx`: `no CEC-capable adapter found`|
 
 System errors carry Rust's ` (os error N)` suffix; AUX errors print the
 `strerror` text.
@@ -444,91 +453,105 @@ make test
 ```
 
 `RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline`, no GPU
-needed. `tests/host/` is the one test crate; it includes `shared/`,
-`kmod/logic/`, `helper/src/version.rs` and `helper/src/cmd.rs` by
-`#[path]`, and the fakes live only there: `fake.rs` (a DPCD that enforces
-rule 1 and the 16-byte limit), `fake_rm.rs` (RM that panics on a second
-call within one transaction), `fake_port.rs`, `fake_registrar.rs`. The
-`test_*.rs` files cover the AUX layer, the tunneling registers, EDID, pump
-timing, the scan cache, GPU attach, the `gpu_access` parameter, the
-control-device protocol, the uapi layout, RM discovery (`test_rm_gpu.rs`),
-whole engine runs (`test_engine.rs`), the registry's connector wait,
-replug, orphan and replay sequences (`test_registry.rs`), the helper's
-`probe` and `test-tx` against `FakeRm` (`test_cmd.rs`), and driver version
-parsing.
+needed. `tests/host/` is the one test crate. It includes `shared/` and the
+helper's `discover.rs`, `registry.rs`, `drm.rs`, `version.rs`, `cmd.rs`,
+`sys.rs` and `nvctl.rs` by `#[path]`, and the fakes live only there:
+`fake.rs` (a DPCD that enforces rule 1 and the 16-byte limit, and `Host`),
+`fake_rm.rs` (RM that panics on a second call within one transaction),
+`fake_port.rs`, `fake_registrar.rs`. The `test_*.rs` files cover the AUX
+layer, the tunneling registers, DPCD, EDID, pump timing, the scan cache, GPU
+attach, RM discovery (`test_rm_gpu.rs`), whole engine runs
+(`test_engine.rs`), the registry's connector wait, re-attach, replug and
+unregister sequences (`test_registry.rs`, `test_discover.rs`), the sysfs
+connector lookup on temporary trees (`test_drm.rs`), the uapi layout against
+the C header (`test_uapi.rs`; `build.rs` compiles `uapi_offsets.c` with
+`cc`), the RM event and node-wait logic (`test_nvctl.rs`), the `EINTR` and
+resume rules (`test_sys.rs`), `probe` and `test-tx` against `FakeRm`
+(`test_cmd.rs`), and driver version parsing.
+
+```bash
+make vmtest
+```
+
+`tests/vm/run.sh` boots Ubuntu 22.04's 5.15, Debian 13's 6.12, the host
+kernel and a mainline 7.3.7 debug kernel (`CONFIG_DEBUG_KOBJECT_RELEASE`,
+KASAN, lockdep) with virtme-ng, builds the module for each, and runs
+`tests/vm/ctl_client.py`, a fake helper that drives the interface with no
+GPU while `cec-ctl` plays the CEC application. Its scenarios cover the
+control device, registration, transmit and receive, monitor-all, the orphan
+grace and re-attach, `REATTACH_ONLY`, the unload pin, bad inputs, a full
+queue and 20 load and unload cycles, and any kernel warning fails the run.
+No root needed; everything is fetched or built under `~/.cache/vmtest`
+(`VMTEST_CACHE`). With the cache, the three plain kernels take about a
+minute each and the debug kernel about 10. Details:
+[`tests/vm/README.md`](../tests/vm/README.md).
 
 Also:
 
 - `python3 tools/nvaux-probe.py --help` must run anywhere.
-- `shellcheck -x packaging/lib/*.sh packaging/nvidia-dp-cec-check
-  packaging/steamos/*.sh packaging/PKGBUILD tools/kernel-rustc.sh` and
-  `shellcheck -s bash packaging/arch/*.install`, from the repository root.
+- `shellcheck -x packaging/lib/*.sh packaging/steamos/*.sh
+  packaging/PKGBUILD` and `shellcheck -s bash packaging/arch/*.install`,
+  from the repository root.
 - In `packaging/`, `makepkg -f` (its `check()` runs `make test`) and
   `namcap` on the result.
-- `packaging/steamos/install.sh --dry-run` builds the SteamOS package and
+- `packaging/steamos/install.sh --dry-run` prints the SteamOS build plan and
   changes nothing.
 - On hardware: `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.
 
 ## Packaging
 
-One pipeline: `packaging/PKGBUILD` is the single build and install recipe.
-All install logic lives in scripts the packages ship; pacman hooks and
-scriptlets call them on Arch, and `packaging/steamos/install.sh` calls the
-same files on SteamOS. `packaging/steamos/` keeps only what SteamOS forces:
-fetching Valve's headers, running the PKGBUILD in a container against them,
-unpacking the result into the persistent locations, and an insmod load unit
-instead of `modules-load.d`/`modprobe.d`, which SteamOS doesn't keep.
+The module, the helper and its unit ship together, and every install runs
+the helper. The install logic lives in scripts both systems share; pacman
+hooks and scriptlets call them on Arch, and `packaging/steamos/install.sh`
+calls them on SteamOS.
 
-**`packaging/lib/`** (installed to `@LIBDIR@`: `/usr/lib/nvidia-dp-cec` on
-Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
+**`packaging/lib/`** (`common`, `swap` and `volume` are installed to
+`@LIBDIR@`: `/usr/lib/nvidia-dp-cec` on Arch, `/home/.nvidia-dp-cec/lib` on
+SteamOS):
 
 |Script|Contents|
 |---|---|
 |`common.sh`|Output and dry run, privileged file operations, session users, `user_systemctl`, stopping and starting cecd and cec-audio-control, restarting WirePlumber|
-|`gpu_access.sh`|`decide_gpu_access` (sets `GPU_ACCESS` and the reason), `modprobe_gpu_access` (the configured path), the signing abort (`signing_abort`) and the module signature checks|
-|`swap.sh`|`unload`, `reload`, `reload-if-changed`, `start-cecd`, with `--dry-run`: stops the helper, cecd and cec-audio-control, swaps the module, starts them again. `reload-if-changed` swaps only a loaded module whose srcversion or `gpu_access` differs from the installed and configured one; otherwise it restarts a helper whose binary was replaced|
+|`secure_boot.sh`|The signing abort (`signing_abort`) and the module signature checks; run by the PKGBUILD's `build()` and by `install.sh`, not installed|
+|`swap.sh`|`unload`, `reload`, `reload-if-changed`, `start-cecd`, with `--dry-run`. `reload-if-changed` swaps a loaded module whose srcversion differs from the installed one, stopping the helper, cecd and cec-audio-control around it; when only the helper's binary was replaced, it restarts only the helper, within the orphan grace, so `/dev/cecN` stays|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 
-**`PKGBUILD` layouts.** One `prepare()` (`git archive HEAD`), one `check()`
-(`make test`), one version (`r<count>.<hash>`):
-
-- `NVDPCEC_LAYOUT=arch` (the default): `nvidia-dp-cec-dkms` and
-  `nvidia-dp-cec-helper`. `build()` runs the Secure Boot abort for every
-  installed Rust kernel, then `make`. `makedepends=(git rust)`; the helper
-  depends on `glibc`, `libgcc` (`libgcc_s.so.1`; Arch split it out of
-  `gcc-libs`) and the exact `nvidia-dp-cec-dkms` version.
-- `NVDPCEC_LAYOUT=steamos`: one package, `nvidia-dp-cec-steamos`, for
-  `NVDPCEC_KDIR`/`NVDPCEC_KVER`. `build()` runs `make -C kmod`, signs with
-  `sign-file` when `NVDPCEC_SIGN_KEY`/`NVDPCEC_SIGN_CERT` are set, checks the
-  vermagic against `NVDPCEC_KVER`, and runs `make static`; `makedepends`
-  adds `rust-musl`. `package()` writes absolute SteamOS paths, so unpacking
-  onto `/` is the whole install. The Secure Boot abort runs on the host
-  instead, because the container can't see the EFI variables (`SecureBoot`,
-  `MokListRT`).
-
-|What|Arch|SteamOS|
+|What|Arch (`packaging/PKGBUILD`)|SteamOS (`packaging/steamos/install.sh`)|
 |---|---|---|
-|Module|DKMS source in `/usr/src/nvidia-dp-cec-<version>/` (`kmod/`, `shared/`, `include/`, `tools/kernel-rustc.sh`, `arch/dkms.conf`)|`/home/.nvidia-dp-cec/modules/<release>/nvidia-dp-cec.ko`|
-|Helper|`/usr/bin/nvidia-dp-cec-helper` (dynamic)|`/home/.nvidia-dp-cec/bin/nvidia-dp-cec-helper` (static)|
-|Helper unit (`nvidia-dp-cec-helper.service`)|`/usr/lib/systemd/system/`, started by `arch/90-nvidia-dp-cec-helper.rules`|`/etc/systemd/system/`, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|
+|Build|`makepkg`: `git archive HEAD`, `make` (dynamic helper), `check()` runs `make test`; DKMS builds the module per kernel|`steamos/build.sh` in a throwaway chroot: `make -C kmod`, `make static`, `sign-file` when given a key|
+|Module|DKMS source in `/usr/src/nvidia-dp-cec-<version>/` (`kmod/nvidia-dp-cec.c`, `kmod/Makefile`, `include/uapi/`, `arch/dkms.conf` with `BUILD_EXCLUSIVE_CONFIG="CONFIG_CEC_CORE CONFIG_AUXILIARY_BUS"`)|`/home/.nvidia-dp-cec/modules/<release>/nvidia-dp-cec.ko`|
+|Load at boot|`modules-load.d`|`steamos/nvidia-dp-cec-load.service` (`insmod`, with the module's dependencies from `modinfo` loaded first)|
+|Helper|`/usr/bin/nvidia-dp-cec-helper`|`/home/.nvidia-dp-cec/bin/nvidia-dp-cec-helper` (static)|
+|Helper unit (`nvidia-dp-cec-helper.service`)|`/usr/lib/systemd/system/`, started by `arch/90-nvidia-dp-cec-helper.rules`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|
 |Volume (`nvidia-dp-cec-volume@.service`, `90-nvidia-dp-cec-volume.conf`)|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|`/etc/systemd/system/`, `/home/.nvidia-dp-cec/share/`|
-|Load at boot, GPU access path|`modules-load.d`; `modprobe.d` `gpu_access=userspace` from the helper package|`steamos/nvidia-dp-cec-load.service` (`insmod … gpu_access=${GPU_ACCESS}`, dependencies filled in from `modinfo`) with `/home/.nvidia-dp-cec/gpu_access.env` (`GPU_ACCESS=kernel\|userspace`)|
-|GPU access decision|`nvidia-dp-cec-check` from `arch/90-nvidia-dp-cec-check.hook`; the user installs the helper package|`install.sh` (`--gpu-access` overrides) → `gpu_access.env`|
-|Secure Boot abort|`PKGBUILD` `build()`|`install.sh`|
-|In-place swap|`arch/95-nvidia-dp-cec-swap.hook` → `swap.sh reload-if-changed`|`install.sh` → `swap.sh unload` … `swap.sh reload`|
-|Volume drop-in on removal|`arch/nvidia-dp-cec-dkms.install` `pre_remove` → `volume.sh disable-all`|`uninstall.sh` → `volume.sh disable-all`|
+|Secure Boot abort|`build()`, for every kernel whose config has `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`|`install.sh`, before the build|
+|In-place swap|`arch/95-nvidia-dp-cec-swap.hook` → `swap.sh reload-if-changed`|`install.sh` → `swap.sh reload-if-changed`, or `swap.sh reload` when no module is loaded|
+|Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop the helper|`install.sh --uninstall`|
 
-`steamos/install.sh` fetches the headers, sources `lib/gpu_access.sh` for
-the Secure Boot abort, builds the image (`steamos/Containerfile`: Arch Linux
-with `base-devel git rust rust-musl`), runs `makepkg` in it rootless
-(`--userns=keep-id`, the checkout read-only), unpacks the package into a
-staging directory and decides the GPU access path from the staged module;
-`--dry-run` stops there. It then unloads with the staged `swap.sh`, copies
-the staged `/home/.nvidia-dp-cec` tree and units into place, writes
-`gpu_access.env`,
-keeps the module of this kernel and one previous one, enables the units
-(the helper's only for userspace GPU access), and runs `swap.sh reload`.
-`steamos/uninstall.sh` undoes it.
+`steamos/build.sh`, run as root by `install.sh`: SteamOS's `/usr/bin/gcc`
+has no `cc1` and there are no kernel headers, so it mounts a tmpfs (8 GB
+cap), an overlay of `/` on it (`lowerdir=/`, upper and work on the tmpfs,
+so nothing of it reaches the disk) with `/proc`, `/sys` and `/dev`, copies
+in the running
+`resolv.conf`, `pacman.conf` and mirrorlist, and installs `gcc`, `make`,
+`pahole`, `rust` and `rust-musl` from Valve's repositories. It finds the
+running kernel's `linux-neptune-*-headers` package from the package that owns
+`/usr/lib/modules/$(uname -r)/` in `/usr/lib/holo/pacmandb/local`, the first
+`[jupiter-*]` repository in `pacman.conf` and the first mirror, checks it
+with a `HEAD` request before mounting anything, and installs it with
+`pacman -U`. It builds a copy of the source, signs and checks the module's
+vermagic, copies out the module and the helper, and undoes every mount on
+exit, failure and Ctrl-C included; the tmpfs takes the chroot with it. One
+build runs at a time (`flock` on `/run/nvidia-dp-cec-build.lock`). No
+`make test` there: the host tests' C cross-check needs `/usr/include`, which
+SteamOS lacks; the Arch package's `check()` runs them.
+
+`steamos/install.sh` is the one owner of the SteamOS file layout (`stage()`),
+the PKGBUILD's `package()` that of Arch; both fill in `@LAYOUT@`,
+`@LIBDIR@` and `@SHAREDIR@` in the shared scripts. Downloaded on its own,
+`install.sh` fetches the GitHub tarball of `--ref` and runs that tree's
+installer, so every ref takes one code path; run from a checkout, it builds
+the checkout.
 
 The Arch package is not on the AUR, so there is no `.SRCINFO`; its version
 follows `HEAD`.
@@ -537,9 +560,14 @@ follows `HEAD`.
 
 - [`planning/implementation-tracker.md`](planning/implementation-tracker.md):
   findings (F*), decisions (D*), milestones and open items, with evidence.
+- [`reports/userspace-only-option.md`](reports/userspace-only-option.md): the
+  design of the C module and the helper (D27–D35).
+- [`reports/gap-connector-wait-vs-grace.md`](reports/gap-connector-wait-vs-grace.md):
+  why `NVDPCEC_ADD_REATTACH_ONLY` exists (D36).
+- [`reports/draft-cec-monitor-all-bug.md`](reports/draft-cec-monitor-all-bug.md):
+  the kernel CEC core bug behind the monitor-all limitation, and its fix.
 - [`reports/oo-design-76859d7.md`](reports/oo-design-76859d7.md): the design
-  of the shared engine, uapi v2, the packaging pipeline and the path names
-  (D23–D26).
+  of the shared engine (D23).
 - [`reports/review-75bd5f9.md`](reports/review-75bd5f9.md): the review whose
   follow-ups the tracker lists.
 - [`AGENTS.md`](../AGENTS.md): the rules for AI agents, including the hard

@@ -6,7 +6,7 @@ support CEC-Tunneling-over-AUX.
 The Linux kernel supports CEC over these adapters (`drm_dp_cec.c`), but only
 for display drivers that give it a `struct drm_dp_aux`, the object that
 performs DisplayPort AUX transfers: amdgpu, i915 and nouveau do, NVIDIA's
-driver does not. `nvidia-dp-cec.ko` registers a standard `/dev/cecN` for each
+driver does not. This project registers a standard `/dev/cecN` for each
 adapter instead. No extra hardware is needed beyond the adapter.
 
 Every program that uses the kernel CEC API (`/dev/cecN`) then works with the
@@ -15,70 +15,71 @@ NVIDIA driver:
 - **SteamOS (primary target):** Steam's HDMI-CEC settings: wake the TV on
   resume, standby on suspend, the TV remote as input, TV/AVR volume. The one
   exception is "Resume from sleep when turning on the TV": the GPU and the
-  adapter are unpowered in sleep, so the TV cannot wake the PC. SteamOS's CEC
-  stack (cecd, steamos-manager, cec-audio-control) works unchanged once
+  adapter are unpowered in sleep, so the TV cannot wake the PC. SteamOS's
+  cecd, steamos-manager and cec-audio-control work unchanged once
   `/dev/cecN` exists; TV volume also needs a
   [WirePlumber drop-in](docs/install.md#tv-volume), which the installer adds.
 - **Everywhere:** `cec-ctl`, libcec and the applications built on it, such as
   Kodi.
 
+It has two parts:
+
+- **`nvidia-dp-cec.ko`**, a small C kernel module. It registers each adapter's
+  `/dev/cecN` with the kernel's CEC framework (`drivers/media/cec`), under an
+  auxiliary-bus parent device below the GPU, and exposes the control device
+  `/dev/nvidia-dp-cec`. When the helper goes away, it keeps the adapters for
+  10 s (the orphan grace), so a restarted helper takes them over with the
+  same `/dev/cecN`. It never calls the NVIDIA driver.
+- **`nvidia-dp-cec-helper`**, a Rust service that does everything else
+  through `/dev/nvidiactl`: it finds the GPUs and their DisplayPort displays,
+  checks each adapter for CEC tunneling, reads the TV's physical address
+  from the EDID, finds the DRM connector, asks the module to register the
+  adapter, and carries every CEC message over the DP AUX channel.
+
 ## Requirements
 
 |Component|Requirement|
 |---|---|
-|Kernel|Linux 6.17 or newer with `CONFIG_RUST=y`, and kernel headers that include the Rust metadata (`rust/*.rmeta`). SteamOS's and CachyOS's kernels qualify|
-|NVIDIA driver|The open kernel modules on a supported branch (565, 570, 575, 580, 590, 595, 610, 615, 620, 621) on a kernel without kernel control-flow integrity (kCFI): the module alone (kernel GPU access). Anything else from 535 on (the closed driver, another branch, or a kCFI kernel): the module plus a small root helper (userspace GPU access). The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
+|Kernel|Linux 5.11 or newer with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, plus its headers. Linux 6.5 or newer for the DRM connector info that SteamOS's cecd needs; on older kernels `/dev/cecN` has no connector info, which `cec-ctl` and libcec don't need|
+|NVIDIA driver|535 or newer, open or closed kernel modules. The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
-|Build|For the module, the exact rustc build that built your kernel, fetched automatically for kernels built with Arch Linux's rust package (Arch, CachyOS, SteamOS). For the helper, stable Rust 1.82 or newer with cargo. On SteamOS the installer builds both in a container|
+|Build|The module builds with the kernel's own C compiler (DKMS on Arch). The helper builds with Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds both itself, with Valve's packages|
 
-## How it works
-
-The adapter exposes CEC as registers in its DisplayPort configuration space
-(DPCD `0x3000`–`0x30FF`), which the GPU reads and writes over the DP AUX
-channel. The module registers each adapter with the kernel's CEC framework
-(`drivers/media/cec`), giving it the DRM connector and the TV's physical
-address from the EDID. It writes each outgoing CEC message into the adapter's
-transmit buffer and reads incoming ones from its receive buffer; the adapter
-handles the bit timing on the HDMI CEC line and the retransmissions. The
-framework handles everything above that: claiming a logical address,
-answering core messages such as `<Give Physical Address>`, and the `/dev/cecN`
-interface that programs use.
-
-The module reaches the adapter's registers in one of two ways, chosen once at
-install time: it calls the AUX control of the NVIDIA driver's Resource
-Manager (RM) API in the kernel itself (kernel GPU access), or a root helper
-makes the same RM call through `/dev/nvidiactl` for it (userspace GPU access).
-
-Details: [`docs/development.md`](docs/development.md#architecture).
+The helper runs as root under a hardened systemd unit
+(`CAP_SYS_ADMIN` only), because the NVIDIA driver allows DisplayPort AUX
+access only to root.
 
 ## Status
 
-Tested on one machine: RTX 5060, open driver 620.85.02, SteamOS 3.9.8,
-Chrontel CH7218 adapter, TCL TV. With kernel GPU access:
+On the test rig: RTX 5060, open driver 620.85.02 with
+`NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 (kernel 7.2.15),
+Chrontel CH7218 adapter, TCL TV.
 
-- `/dev/cec0` appears with the right DRM connector and physical address, and
-  the module loads without warnings.
-- `cec-ctl` queries to the TV (power status, OSD name, CEC version) get
-  answers in 19–56 ms; monitor-all works.
-- The TV remote's arrow, select and back keys reach Steam.
-- TV standby and wake; the TV goes to standby when the PC suspends and wakes
-  when it resumes.
-- TV volume follows Steam's volume slider.
-- The adapter comes back with its DRM connector after the TV is turned off
-  and on with its remote, and after the HDMI cable is replugged.
-- Idle CPU: about 0.22 % of one CPU core, waking on DisplayPort IRQ events.
-- SteamOS install: installing, re-running, switching the GPU access path,
-  uninstalling and rebooting; the module loads at boot and cecd picks it up.
+|Area|Result|
+|---|---|
+|SteamOS install|Install over a previous version, dry run, update of the helper alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
+|`/dev/cec0`|Appears with the DRM connector and the TV's physical address; cecd claims its logical address|
+|CEC traffic|`cec-ctl` queries to the TV (power status, OSD name, CEC version, audio status) answer in 18–55 ms; TV standby and wake over CEC work|
+|Helper restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. A helper stopped for longer than 10 s loses the adapter, and cecd finds the new one when it starts|
+|Unloading|`rmmod` is refused while cecd or the helper holds the module, and works once they stop|
+|Suspend and resume|No AUX errors at suspend entry; CEC resumes within milliseconds of wake-up|
+|Idle CPU|About 0.17 % of one core, waking on DisplayPort IRQ events|
+|Monitor-all|`cec-ctl -M` shows other devices' traffic only when it starts before the adapter is configured, or after the next TV power cycle, because of a bug in the kernel's CEC core; normal use doesn't need it. See [the install guide](docs/install.md#monitor-all-started-on-a-configured-adapter)|
 
-With userspace GPU access: the same `cec-ctl` queries, monitor-all, remote
-keys and HDMI replug; restarting the helper within 5 s keeps `/dev/cec0`;
-idle CPU about 0.18 % of one core.
+In VMs (`make vmtest`, no GPU): the module on Ubuntu 22.04's 5.15, Debian
+13's 6.12, CachyOS 7.3 and a mainline 7.3 debug kernel: the control device,
+registration, the orphan grace and take-over, unload while in use, and 20
+load and unload cycles with no kernel warnings.
 
-Not tested: the Arch packages on a machine; `cec-compliance`; long-running
-use; link retraining; the closed driver; drivers 535–550; more than one GPU;
-adapters without DisplayPort IRQ events (polling); loading before nvidia-drm
-has opened the GPU; the rebuild after a SteamOS update; Secure Boot with
-enforced module signatures. Not supported: CEC through DisplayPort MST hubs.
+Not tested: the TV remote's keys and TV volume through Steam; HDMI replug;
+taking over an adapter whose DRM connector is not found after a helper
+restart (VMs only); suspend through `nvidia-suspend.service`;
+`install.sh --uninstall`; the rebuild after a SteamOS update; the Arch
+package on a machine; other distributions; the closed driver; drivers
+535–550; more than one GPU; kernels below 6.5 on hardware;
+`cec-compliance`; long-running use; adapters without DisplayPort IRQ events
+(polling); Secure Boot with enforced module signatures. Not supported: CEC
+through DisplayPort MST hubs.
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
@@ -86,7 +87,8 @@ Progress, and every decision and finding with its evidence:
 ## Installing
 
 SteamOS and Arch Linux (and derivatives such as CachyOS):
-[`docs/install.md`](docs/install.md).
+[`docs/install.md`](docs/install.md). Other distributions have no install
+path yet.
 
 ## Further reading
 

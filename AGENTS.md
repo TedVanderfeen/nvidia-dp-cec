@@ -6,17 +6,19 @@ documentation: [`README.md`](README.md) (overview, requirements, status),
 [`docs/development.md`](docs/development.md) (architecture, layout, building,
 tests, packaging). Read `docs/development.md` before changing code; keep
 human-facing material in those files, not here. The design behind the
-current layout is [`docs/reports/oo-design-76859d7.md`](docs/reports/oo-design-76859d7.md)
-(D23–D26).
+current layout is [`docs/reports/userspace-only-option.md`](docs/reports/userspace-only-option.md)
+(D27–D37).
 
 ## Scope
 
 - HDMI-CEC for NVIDIA GPUs on Linux through DisplayPort→HDMI adapters that
   implement CEC-Tunneling-over-AUX (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
-- `nvidia-dp-cec.ko` registers a real `/dev/cecN` per adapter, which the
-  kernel's `drm_dp_cec.c` can't do without NVIDIA providing a `drm_dp_aux`.
-- Primary user: SteamOS on NVIDIA. Its CEC stack (cecd, steamos-manager,
-  cec-audio-control) needs only a kernel `/dev/cecN` with DRM connector info
+- A real `/dev/cecN` per adapter, which the kernel's `drm_dp_cec.c` can't
+  register without NVIDIA providing a `drm_dp_aux`: a small C module
+  registers it, and a Rust helper does all GPU access and registration
+  policy.
+- Primary user: SteamOS on NVIDIA. Its cecd, steamos-manager and
+  cec-audio-control need only a kernel `/dev/cecN` with DRM connector info
   (F9).
 
 ## Architecture
@@ -24,63 +26,53 @@ current layout is [`docs/reports/oo-design-76859d7.md`](docs/reports/oo-design-7
 Described in [`docs/development.md`](docs/development.md#architecture). The
 invariants:
 
-- One module, Rust plus a thin C shim (D18), with two GPU access paths
-  (D26): kernel GPU access (`kmod/kernel_gpu.rs`: the module calls RM
-  itself) and userspace GPU access (`kmod/userspace_gpu.rs`: the module
-  exposes `/dev/nvidia-dp-cec`; the Rust helper in `helper/` does RM access
-  through `/dev/nvidiactl`). "RM" names only NVIDIA's Resource Manager API
-  (`kmod/rm/`, `shared/rm/`), never a path.
-- One path per machine, chosen once at install time by
-  `decide_gpu_access` in `packaging/lib/gpu_access.sh` (D21, D22, D25). The
-  module never switches at run time and never falls back from kernel to
-  userspace GPU access.
-  - The `gpu_access` parameter (`kmod/logic/gpu_access.rs`) accepts only
-    `kernel` (default) and `userspace`; anything else fails with `-EINVAL`.
-    There is no `backend=` alias.
-  - `gpu_access=kernel` refuses to load when RM can't be used, naming the cause and
-    saying to re-run `packaging/steamos/install.sh` (SteamOS) or
-    `nvidia-dp-cec-check` (Arch): proprietary taint `-EPERM`;
-    `nvidia_get_rm_ops` missing or not GPL-only `-ENOENT`; branch not
-    allowlisted or a kCFI kernel `-EOPNOTSUPP`. No GPU attached yet is not a
-    refusal: the module waits and re-checks at every scan.
-  - `gpu_access=userspace` never touches RM (no `symbol_get`).
-  - The allowlist exists once, `ALLOWED_BRANCHES` in `kmod/rm/abi.rs`; the
-    `nvidia_branches` modinfo field is generated from it.
-- One implementation per behaviour (D23):
+- **`nvidia-dp-cec.ko`** (`kmod/nvidia-dp-cec.c`) is one C file. It
+  registers the CEC adapters the helper asks for, under an auxiliary-bus
+  parent below the GPU (F21), passes `drivers/media/cec`'s requests and the
+  helper's events through `/dev/nvidia-dp-cec`, and keeps a closed helper's
+  adapters for `NVDPCEC_ORPHAN_GRACE_MS` (10 s) for a restarted helper
+  (D32). It never calls NVIDIA code and makes no policy decision.
+- **`nvidia-dp-cec-helper`** (`helper/`) does everything else: RM access
+  through `/dev/nvidiactl`, discovery, the engine (scan, pump, tunneling),
+  and display registration (DRM connector lookup through `/sys/class/drm`,
+  name, physical address, connector wait, unregister delay). Every install
+  runs it. "RM" names only NVIDIA's Resource Manager API (`shared/rm/`,
+  `helper/src/nvctl.rs`).
+- **One implementation per behaviour** (D23):
   - AUX, tunneling, EDID, pump, scan, RM display logic and the engine live
-    once in `shared/`, which the module, the helper and the host tests
-    include by `#[path]`. Its rules (core-only, `super::` only, rustc level,
-    stack, dead code): [`docs/development.md`](docs/development.md#the-shared-engine).
-  - The helper holds only what the module can't do on that system (RM access,
-    scan, pump, adapter I/O). Display registration (connector lookup,
-    physical address, naming, connector wait, unregister delay, `/dev/cecN`)
-    is the module's, once, for both paths (D24): `kmod/logic/registry.rs`
-    and `kmod/registry.rs`.
-  - A trait only where there are two real implementations (module/helper, or
-    real/test fake).
-- The module ↔ helper interface is uapi v2 (`include/uapi/`, mirrored in
-  `shared/uapi.rs`): the helper sends raw display facts, the module answers
-  with adapter ids and requests.
+    once in `shared/`, which the helper and the host tests include by
+    `#[path]`. It keeps its core-only rules for one release (D31):
+    [`docs/development.md`](docs/development.md#the-shared-engine).
+  - What needs `std` or the platform lives in `helper/src/`.
+  - A trait only where there are two real implementations (real/test
+    fake).
+- **The module ↔ helper interface** is alpha 0.3 (`include/uapi/`, mirrored
+  in `shared/uapi.rs`): the helper adds adapters by key with their facts,
+  the module answers with ids and requests. While the major is 0, `HELLO`
+  requires an exact version match (D37). Call it "interface alpha 0.3" or
+  "interface 0.3", never "v3".
 
 ## Minimums
 
-|Path|Driver|Kernel|
-|---|---|---|
-|Kernel GPU access (`gpu_access=kernel`)|Open kernel modules, no proprietary taint, allowlisted branches 565, 570, 575, 580, 590, 595, 610, 615, 620, 621 (D19, `modinfo -F nvidia_branches`)|6.17+ with `CONFIG_RUST=y` and Rust metadata in the headers (D20), without kCFI (`CONFIG_CFI`/`CONFIG_CFI_CLANG`)|
-|Userspace GPU access (`gpu_access=userspace`)|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|6.17+ as above; kCFI is fine|
+|Component|Minimum|
+|---|---|
+|Kernel|5.11 with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS` (the module, design §2.2); 6.5 for DRM connector info (`connector_id` in sysfs; below it adapters register without it)|
+|NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
+|Helper toolchain|Rust 1.82 (`helper/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31)|
 
 ## Layout
 
 |Path|Contents|
 |---|---|
-|`shared/`|`core`-only Rust used by the module and the helper: engine, RM display logic, AUX/tunneling/EDID/pump/scan, uapi mirror|
-|`kmod/`|Kernel module: `kernel_gpu.rs` and `userspace_gpu.rs` (the two paths' shells), `registry.rs` (display registry shell, CEC callbacks), `rm/` (in-kernel RM ABI), `logic/` (host-tested module-only logic), C shim|
+|`kmod/`|The C kernel module and its Kbuild `Makefile`|
+|`include/uapi/`|Module ↔ helper interface, alpha 0.3|
 |`helper/`|Userspace helper, cargo crate `nvidia-dp-cec-helper`|
-|`include/uapi/`|Module ↔ helper interface, version 2|
+|`shared/`|`core`-only Rust used by the helper and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan, uapi mirror|
 |`tests/host/`|The one host test crate, with every fake|
-|`packaging/`|`PKGBUILD` for both systems, `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
-|`tools/`|`kernel-rustc.sh` (rule 7), `nvaux-probe.py`|
-|`docs/`|Human documentation; `planning/` holds the implementation tracker, `reports/` the designs and reviews|
+|`tests/vm/`|The module's VM test (`make vmtest`) and the CEC core fix's before/after test|
+|`packaging/`|`PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
+|`tools/`|`nvaux-probe.py`|
+|`docs/`|Human documentation; `planning/` holds the implementation tracker, `reports/` the designs, reviews and drafts|
 
 File-level detail: [`docs/development.md`](docs/development.md#layout).
 
@@ -100,59 +92,47 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
 4. **RM ABI comes from the headers of the driver it runs against.**
    - Every RM struct and control ID we declare cites its source header and
      the driver tags it was checked against, and is guarded by a size
-     assertion. The ABI both paths use lives in `shared/rm/abi.rs`, the
-     ioctl-only ABI in `helper/src/nvctl.rs`, and the in-kernel ops
-     (`nvidia_modeset_rm_ops_t`, `nvidia_kernel_rmapi_ops_t`) in
-     `kmod/rm/abi.rs`.
+     assertion. The RM ABI lives in `shared/rm/abi.rs`, the ioctl-only ABI
+     in `helper/src/nvctl.rs`.
    - When adding a driver branch, diff the headers; do not guess.
      Branch-dependent ids and layouts are selected by the running driver's
-     major (F17: the `NVOS21`/`NVOS64` alloc change in 575, `open_gpu` in
-     595; F64: `GET_SUPPORTED`/`GET_CONNECT_STATE` before 555,
-     `SystemCtrl::for_major`).
-   - Kernel GPU access runs only on driver branches in its allowlist. RM
-     checks each control's `paramsSize` against its control table on both
-     paths (`rs_resource.c`), but on the in-kernel path nothing checks the
-     top-level `NVOS*` structs, the ops table layout, or controls whose
-     table size is 0, so a wrong layout there corrupts kernel memory.
-5. **The NVIDIA boundary.**
-   - The module never links against NVIDIA symbols. It reaches RM only
-     through `symbol_get("nvidia_get_rm_ops")` at runtime.
-   - It uses that only when nvidia.ko is not proprietary-tainted. Never call
-     into the closed driver from the module, and never work around the
-     kernel's license and taint checks.
-   - Only `op`, `alloc_stack`/`free_stack` and `open_gpu`/`close_gpu` are
-     used. Never call `set_callbacks` (it is single-client and belongs to
-     nvidia-modeset).
-   - Release everything (RM objects, the GPU, `symbol_put`) on unload.
-6. **Never expose raw AUX access** to userspace or to other modules. With
-   userspace GPU access, root is required (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is
-   `RMCTRL_FLAGS_PRIVILEGED`). The helper doesn't drop privileges itself;
-   its unit (`packaging/nvidia-dp-cec-helper.service`) confines it
+     major (F17: the `NVOS21`/`NVOS64` alloc change in 575; F64:
+     `GET_SUPPORTED`/`GET_CONNECT_STATE` before 555, `SystemCtrl::for_major`).
+   - RM checks each control's `paramsSize` against its control table
+     (`rs_resource.c`) and the ioctl path checks the top-level `NVOS*`
+     structs, but nothing checks a same-size struct with a wrong layout, or
+     controls whose table size is 0.
+5. **The NVIDIA boundary.** The module never calls NVIDIA code or references
+   NVIDIA symbols; only the helper talks to RM, through `/dev/nvidiactl`.
+   Never work around the kernel's license and taint checks.
+6. **Never expose raw AUX access** to other programs or modules. Root is
+   required (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is `RMCTRL_FLAGS_PRIVILEGED`).
+   The helper doesn't drop privileges itself; its unit
+   (`packaging/nvidia-dp-cec-helper.service`) confines it
    (`CapabilityBoundingSet=CAP_SYS_ADMIN`, `NoNewPrivileges=yes`,
    `DevicePolicy=closed`): keep it that way.
 7. **Dependencies.**
+   - The module is plain C, built by kbuild with the kernel's own compiler
+     (`LLVM=1` for clang-built kernels); it uses only upstream kernel APIs
+     available since 5.11.
    - The helper is Rust built with cargo on stable, with no external crates
      (the FFI `std` lacks is hand-written in `helper/src/sys.rs`), and needs
      nothing at runtime beyond the C library (glibc and `libgcc_s`
      dynamically). SteamOS gets a static musl binary; target environments
      include read-only-rootfs distros without a toolchain.
-   - The module uses only the kernel's own Rust crates (`kernel`,
-     `pin_init`, `ffi`), with no external crates.
-   - It must be built with the exact rustc build that built the kernel,
-     taken from the headers' `CONFIG_RUSTC_VERSION_TEXT` (F18).
-     `tools/kernel-rustc.sh` fetches that toolchain; never weaken the
-     kernel's version check.
 8. **Keep responsibilities clean.**
    - The CEC protocol (logical-address claiming, core messages, retries,
-     timing) belongs to the kernel CEC framework. Neither path makes CEC
-     decisions: no address claiming, no replies, no retries beyond what
-     `TX_MESSAGE_INFO` encodes.
-   - The C shim holds no logic beyond marshalling to the kernel C APIs.
-   - A line belongs in a shell (`kmod/` outside `logic/`, `helper/src/`) only
-     if it uses a platform API or a platform concurrency rule; the helper
-     never grows registration logic (D23).
-   - Any change to the module ↔ helper interface bumps the `include/uapi/`
-     version and updates `shared/uapi.rs` and its assertions.
+     timing) belongs to `drivers/media/cec` and the adapter's firmware.
+     Neither the module nor the helper makes CEC decisions: no address
+     claiming, no replies, no retries beyond what `TX_MESSAGE_INFO` encodes.
+   - The C module holds no logic beyond marshalling between
+     `drivers/media/cec` and the control device, the orphan grace and the
+     re-attach rule; registration policy is the helper's.
+   - A line belongs in `helper/src/` rather than `shared/` only if it uses
+     `std` or a platform API.
+   - Any change to the module ↔ helper interface bumps the version in
+     `include/uapi/` and updates `shared/uapi.rs`, its assertions and
+     `tests/host/uapi_offsets.c`.
 9. **Testing on real hardware.**
    - Read-only probes are always fine.
    - Writing DPCD, loading the module, starting the helper or installing
@@ -179,9 +159,10 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
   `docs/install.md`, internals in `docs/development.md`, agent rules here.
   `README.md` and `docs/install.md` describe the code as it is, in the
   present tense: no history, earlier builds, re-verification or protocol
-  versions. `docs/development.md` may use the past for design rationale
-  ("we tried X; it failed because Y, so Z"), not as a changelog. History
-  lives in the tracker and `docs/reports/`.
+  versions (the interface name in a log line a user sees, such as
+  `interface 0.3`, is fine). `docs/development.md` may use the past for
+  design rationale ("we tried X; it failed because Y, so Z"), not as a
+  changelog. History lives in the tracker and `docs/reports/`.
 - Name the concrete thing, never a broad label: not "the framework does the
   protocol" but which component (`drivers/media/cec`, cecd, the adapter's
   firmware, RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL`) does which job
@@ -190,23 +171,24 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
 - Reference sources:
   - NVIDIA open-gpu-kernel-modules: `src/common/sdk/nvidia/inc/`,
     `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags, and
-    `kernel-open/common/inc/nv-modeset-interface.h` plus
-    `src/nvidia/arch/nvalloc/unix/include/nv-kernel-rmapi-ops.h` for the
-    in-kernel ops.
-  - Linux: `drm_dp_cec.c`, `include/drm/display/drm_dp.h`, and `rust/kernel/`
-    at the minimum kernel.
+    `kernel-open/nvidia/nv.c` for the ioctl path and its PM lock.
+  - Linux: `drm_dp_cec.c`, `include/drm/display/drm_dp.h`,
+    `include/media/cec.h` and `include/linux/auxiliary_bus.h`, at 5.11 for
+    the module's minimum.
   - Specs: VESA DisplayPort 1.3 §5.3.3.3.1 (CEC-Tunneling-over-AUX) and the
     HDMI 1.4b CEC spec.
 - Checks (commands and details:
   [`docs/development.md`](docs/development.md#tests)):
   - `make test`: every host test through cargo, warnings as errors, no GPU
-    needed.
+    needed; includes the uapi cross-check against the C header.
   - `make` (and `make static`, with the musl target) builds the helper
-    warning-free.
+    warning-free; it is also the dead-code check for `shared/`.
   - `make -C kmod [KDIR=…] W=1` builds the module warning-free against the
     running kernel's headers and against the test rig's SteamOS headers
-    (GCC). The kmod build is also the dead-code check for `shared/`.
-    `nm -u kmod/nvidia-dp-cec.ko` lists only kernel exports (rule 5).
+    (GCC). `nm -u kmod/nvidia-dp-cec.ko | grep -i nv` finds nothing
+    (rule 5).
+  - `make vmtest`: the module on Ubuntu 5.15, Debian 6.12, the host kernel
+    and a debug kernel, no GPU needed ([`tests/vm/README.md`](tests/vm/README.md)).
   - `git grep -nP '^(?!\s*//).*(?<![\w.])(std|alloc|kernel|crate)::' -- shared/`
     finds nothing: no `std`, `alloc`, `kernel` or `crate` paths in shared
     code outside comments (method calls such as `.alloc::<T>()` don't
