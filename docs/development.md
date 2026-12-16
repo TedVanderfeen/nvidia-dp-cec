@@ -63,10 +63,19 @@ D27):
   where nvidia.ko checks the top-level structures and fences the calls at
   suspend ([Suspend](#suspend)).
 
-What stayed in the kernel is what userspace can't do: register a
-`/dev/cecN`. The module is plain C so that every distribution kernel from
-5.11 builds it with its own compiler. Registration policy (connector wait,
-unregister delay, names) moved to the daemon, so it exists once and is
+What stayed in the kernel is the registration of `/dev/cecN`. Linux has no
+uinput-style API for CEC: nothing outside the kernel can create a device in
+the `cec` subsystem directly. The one indirect route is to pose as a serial
+CEC dongle: a root process attaches the in-tree `rainshadow-cec` or
+`pulse8-cec` driver to a pseudo-terminal through `serport`, as `inputattach`
+does. That loses `CEC_CAP_CONNECTOR_INFO`, allows one logical address,
+leaves the physical address to userspace (`CEC_CAP_PHYS_ADDR`) and needs
+those drivers in the distribution kernel. A prototype of that route is being
+evaluated.
+
+The module is plain C so that every distribution kernel from 5.11 builds it
+with its own compiler. Registration policy (connector wait, unregister
+delay, names) moved to the daemon, so it exists once and is
 host-tested; the DRM connector lookup moved with it, through sysfs, to keep
 DRM internals out of the module (D30).
 
