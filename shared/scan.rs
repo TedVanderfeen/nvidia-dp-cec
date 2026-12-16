@@ -13,13 +13,28 @@
 //!   assumed to come with one of the two, and then everything is re-queried.
 //! - Which displays were probed ([`super::tunnel::probe`], CEC-capable or
 //!   not), each with a hash of the EDID RM had cached at the time. A display
-//!   is probed again when it is new, after a hotplug notification or a connect
-//!   mask change ([`GpuDisplays::forget`]), or when its EDID changed: a cable
-//!   swap that somehow came without a notification. Reading RM's cached EDID
-//!   (`GET_EDID_V2`, `COPY_CACHE_YES`) costs an RM call but no AUX traffic, so
-//!   known non-CEC monitors stay off the AUX bus between real changes.
-//! - Registered adapters are not probed periodically either: the pump's read
-//!   every second already shows they are there.
+//!   is probed again when it is new, after a hotplug notification, a resume or
+//!   a connect mask change, or when its EDID changed: a cable swap that somehow
+//!   came without a notification. Reading RM's cached EDID (`GET_EDID_V2`,
+//!   `COPY_CACHE_YES`) costs an RM call but no AUX traffic, so known non-CEC
+//!   monitors stay off the AUX bus between real changes.
+//! - Whether the GPU's hotplug notification (`NV2080_NOTIFIERS_HOTPLUG`) is
+//!   armed and working. While it is, RM's EDID of a display can't change
+//!   without a notification or a connect mask change, so a display probed
+//!   since the last of those needs no EDID read at all
+//!   ([`GpuDisplays::edid_unchanged`]). It stops counting as working after
+//!   [`HOTPLUG_MAX_MISSES`] connect mask changes in a row that came without a
+//!   notification (a change after a notification resets the count; a change
+//!   across a resume counts neither way); there is no way back, and the
+//!   EDID is then read at every scan, as on a GPU without the notification.
+//! - Registered adapters are not probed periodically either: the pump's reads
+//!   already show they are there.
+
+/// Connect mask changes in a row without a hotplug notification after which
+/// the GPU's notification no longer counts as working. Two, not one: the
+/// notification may reach the engine just after a scan read the new connect
+/// state (a race of a few ms against the 5 s scan).
+pub(crate) const HOTPLUG_MAX_MISSES: u8 = 2;
 
 /// Display ids are one bit each of a `u32`.
 pub(crate) const DISPLAY_BITS: usize = u32::BITS as usize;
@@ -56,6 +71,14 @@ pub(crate) struct GpuDisplays {
     probed: u32,
     /// EDID hash per display bit at its probe; valid for bits in `probed`.
     edid: [u64; DISPLAY_BITS],
+    /// The hotplug notification is armed and counts as working (module documentation).
+    hotplug: bool,
+    /// Connect mask changes in a row without a notification.
+    hotplug_misses: u8,
+    /// A hotplug notification arrived since the last scan read the connect mask.
+    notified: bool,
+    /// The connect mask the last scan read; None before the first and after a resume.
+    connected: Option<u32>,
 }
 
 impl Default for GpuDisplays {
@@ -66,12 +89,45 @@ impl Default for GpuDisplays {
 
 impl GpuDisplays {
     pub(crate) const fn new() -> Self {
-        GpuDisplays { list: None, supported: None, probed: 0, edid: [0; DISPLAY_BITS] }
+        GpuDisplays {
+            list: None,
+            supported: None,
+            probed: 0,
+            edid: [0; DISPLAY_BITS],
+            hotplug: false,
+            hotplug_misses: 0,
+            notified: false,
+            connected: None,
+        }
     }
 
-    /// Hotplug notification for this GPU, or a connect mask change: query the
-    /// display list again and probe every display again.
-    pub(crate) fn forget(&mut self) {
+    /// The GPU's hotplug notification is armed (`armed`) or not; set once, when the GPU is set
+    /// up.
+    pub(crate) fn set_hotplug(&mut self, armed: bool) {
+        self.hotplug = armed;
+    }
+
+    /// The hotplug notification is armed and counts as working.
+    pub(crate) const fn hotplug_works(&self) -> bool {
+        self.hotplug
+    }
+
+    /// A hotplug notification (of any GPU): query the display list again and
+    /// probe every display again.
+    pub(crate) fn hotplug(&mut self) {
+        self.forget();
+        self.notified = true;
+    }
+
+    /// The system resumed: as [`GpuDisplays::hotplug`], and a connect mask
+    /// change across the sleep says nothing about the notification.
+    pub(crate) fn resumed(&mut self) {
+        self.forget();
+        self.connected = None;
+    }
+
+    /// Query the display list again and probe every display again.
+    fn forget(&mut self) {
         self.list = None;
         self.supported = None;
         self.probed = 0;
@@ -92,8 +148,19 @@ impl GpuDisplays {
     /// [`forget`](GpuDisplays::forget)s everything: query `GET_SUPPORTED`
     /// again (a different mask then needs `GET_CONNECT_STATE` again), then
     /// `OR_GET_INFO` per connected display, and call
-    /// [`GpuDisplays::set_list`].
+    /// [`GpuDisplays::set_list`]. Call it once per scan with the mask it read:
+    /// it also counts the changes that came without a hotplug notification.
     pub(crate) fn dp_displays(&mut self, connected: u32) -> Option<u32> {
+        if self.connected.is_some_and(|c| c != connected) {
+            if self.notified {
+                self.hotplug_misses = 0;
+            } else if self.hotplug {
+                self.hotplug_misses += 1;
+                self.hotplug = self.hotplug_misses < HOTPLUG_MAX_MISSES;
+            }
+        }
+        self.connected = Some(connected);
+        self.notified = false;
         match self.list {
             Some(l) if l.connected == connected && Some(l.supported) == self.supported => Some(l.dp),
             Some(_) => {
@@ -107,6 +174,9 @@ impl GpuDisplays {
     /// Keep the display list computed for `connected`; only call it when
     /// every `OR_GET_INFO` succeeded, so that a failed one is retried.
     pub(crate) fn set_list(&mut self, connected: u32, dp: u32) {
+        // The mask read again for a changed `GET_SUPPORTED` mask replaces the one
+        // `dp_displays` got.
+        self.connected = Some(connected);
         if let Some(supported) = self.supported {
             self.list = Some(List { supported, connected, dp });
         }
@@ -119,6 +189,13 @@ impl GpuDisplays {
             Some(b) => self.probed & display_id == 0 || self.edid[b] != edid_hash,
             None => true,
         }
+    }
+
+    /// Whether RM's EDID of `display_id` is the one of its probe without
+    /// reading it: the hotplug notification works and neither it, a resume
+    /// nor a connect mask change came since the probe.
+    pub(crate) fn edid_unchanged(&self, display_id: u32) -> bool {
+        self.hotplug && self.probed & display_id != 0
     }
 
     /// `display_id` was probed (successfully) with this EDID hash.

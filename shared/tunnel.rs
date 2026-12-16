@@ -299,8 +299,9 @@ pub(crate) struct Serviced {
 /// The pump's read of one adapter whose tunneling is enabled: events as
 /// [`poll`], and with `check` its state compared with `c` and re-armed as
 /// [`ensure_state`] does (F11, F13), from one block read (module
-/// documentation). `check` is the pump's [`super::pump::STATE_CHECK_MS`]
-/// cadence and the stale-readback guard
+/// documentation). `check` is the pump's state check cadence
+/// ([`super::pump::STATE_CHECK_MS`], [`super::pump::IDLE_CHECK_MS`] while
+/// idle) and the stale-readback guard
 /// ([`super::pump::AdapterClock::check_due`]) together.
 pub(crate) fn service<B: AuxBackend + ?Sized>(
     b: &mut B,

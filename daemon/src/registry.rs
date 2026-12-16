@@ -157,9 +157,11 @@ impl<R: Registrar> DisplayRegistry<R> {
 
     /// The scan found this CEC-capable display with this EDID (empty if none): register it if it
     /// has no adapter, and give the framework its physical address (module documentation). `gpu`
-    /// reaches [`Registrar::register`]. Returns the registered adapter, None after a failed
-    /// registration or with every slot taken.
-    pub(crate) fn display_seen(&mut self, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+    /// reaches [`Registrar::register`]. `edid` None: unchanged since the previous scan, which
+    /// reported the display and got the adapter it still has (the engine's `CecPort`), so its
+    /// physical address stays. Returns the registered adapter, None after a failed registration
+    /// or with every slot taken.
+    pub(crate) fn display_seen(&mut self, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId> {
         let i = match self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.is(d.pci, d.display_id))) {
             Some(i) => i,
             None => {
@@ -180,17 +182,20 @@ impl<R: Registrar> DisplayRegistry<R> {
         s.facts = *d;
         s.slot.seen();
         if s.reg.is_none() {
-            self.register(i, gpu, edid);
+            // The engine passes the EDID for a display without an adapter.
+            self.register(i, gpu, edid.unwrap_or_default());
         }
 
         let Self { reg, slots, .. } = self;
         let s = slots.get_mut(i)?.as_mut()?;
         let r = s.reg.as_ref()?;
-        let pa = discover::phys_addr(edid);
-        if s.pa != pa {
-            reg.set_phys_addr(&r.adapter, pa);
-            s.pa = pa;
-            log_phys_addr(reg, &r.name, pa, edid);
+        if let Some(edid) = edid {
+            let pa = discover::phys_addr(edid);
+            if s.pa != pa {
+                reg.set_phys_addr(&r.adapter, pa);
+                s.pa = pa;
+                log_phys_addr(reg, &r.name, pa, edid);
+            }
         }
         Some(r.id)
     }

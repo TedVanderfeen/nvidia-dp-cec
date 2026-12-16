@@ -19,7 +19,8 @@ use crate::shared::host::PciAddr;
 /// One report, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
-    DisplaySeen { now: u64, gpu: usize, facts: DisplayFacts, edid: Vec<u8>, id: Option<AdapterId> },
+    /// `edid` None: unchanged, not read ([`CecPort::display_seen`]).
+    DisplaySeen { now: u64, gpu: usize, facts: DisplayFacts, edid: Option<Vec<u8>>, id: Option<AdapterId> },
     ScanDone { now: u64, rescan_by: Option<u64> },
     Received { id: AdapterId, msg: Vec<u8> },
     TxDone { id: AdapterId, status: u32 },
@@ -59,7 +60,7 @@ impl FakePort {
     }
 
     /// The `DisplaySeen` reports so far.
-    pub(crate) fn seen(&self) -> Vec<(DisplayFacts, Vec<u8>)> {
+    pub(crate) fn seen(&self) -> Vec<(DisplayFacts, Option<Vec<u8>>)> {
         self.reports
             .iter()
             .filter_map(|r| match r {
@@ -73,7 +74,7 @@ impl FakePort {
 impl CecPort for FakePort {
     type Io<'a> = RefMut<'a, AdapterIo>;
 
-    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId> {
         let id = if self.waiting.contains(&(d.pci, d.display_id)) {
             None
         } else {
@@ -89,7 +90,7 @@ impl CecPort for FakePort {
                 }
             })
         };
-        self.reports.push(Report::DisplaySeen { now, gpu, facts: *d, edid: edid.to_vec(), id });
+        self.reports.push(Report::DisplaySeen { now, gpu, facts: *d, edid: edid.map(<[u8]>::to_vec), id });
         id
     }
 
@@ -122,7 +123,7 @@ impl CecPort for RegistryPort<'_> {
     where
         Self: 'a;
 
-    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId> {
         self.registry.display_seen(gpu, d, edid)
     }
 

@@ -382,7 +382,7 @@ fn scans_cache_supported_and_or_info_per_connect_mask() {
 
     // A changed GET_SUPPORTED mask asks for the connect state again.
     rm.with(|s| s.gpus[0].displays.push(FakeDisplay::dp(0x800)));
-    cache.forget();
+    cache.hotplug();
     rm.clear_calls();
     assert_eq!(gpu.connected_dp_displays(&mut cache, &host), Ok(0xd00));
     assert_eq!(counts(&rm), (1, 1, 4));

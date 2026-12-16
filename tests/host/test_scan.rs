@@ -46,10 +46,72 @@ fn hotplug_forgets_everything() {
     g.set_supported(0x0f00);
     g.set_list(0x0300, 0x0200);
     g.probed(0x0200, edid_hash(TV));
-    g.forget();
+    g.hotplug();
     assert_eq!(g.supported(), None);
     assert_eq!(g.dp_displays(0x0300), None);
     assert!(g.needs_probe(0x0200, edid_hash(TV)));
+}
+
+/// A GPU with display 0x0200 of mask 0x0300 listed and probed, the hotplug notification
+/// `armed` or not.
+fn listed(armed: bool) -> GpuDisplays {
+    let mut g = GpuDisplays::new();
+    g.set_hotplug(armed);
+    g.set_supported(0x0f00);
+    assert_eq!(g.dp_displays(0x0300), None);
+    g.set_list(0x0300, 0x0200);
+    g.probed(0x0200, edid_hash(TV));
+    g
+}
+
+#[test]
+fn edid_is_unchanged_only_with_a_working_hotplug_notification_and_no_change() {
+    let mut g = listed(true);
+    assert!(g.edid_unchanged(0x0200));
+    // not probed
+    assert!(!g.edid_unchanged(0x0100));
+    // same connect mask: still unchanged
+    assert_eq!(g.dp_displays(0x0300), Some(0x0200));
+    assert!(g.edid_unchanged(0x0200));
+    // a notification, a resume, a connect change: read it again
+    g.hotplug();
+    assert!(!g.edid_unchanged(0x0200));
+    let mut g = listed(true);
+    g.resumed();
+    assert!(!g.edid_unchanged(0x0200));
+    let mut g = listed(true);
+    assert_eq!(g.dp_displays(0x0100), None);
+    assert!(!g.edid_unchanged(0x0200));
+    // no notification armed: every scan reads it
+    assert!(!listed(false).edid_unchanged(0x0200));
+}
+
+#[test]
+fn connect_changes_without_a_notification_stop_trusting_it() {
+    let mut g = listed(true);
+    // a change after a notification is what it should be
+    g.hotplug();
+    g.dp_displays(0x0100);
+    assert!(g.hotplug_works());
+    // a change without one: a miss, which a notified change resets
+    g.dp_displays(0x0300);
+    assert!(g.hotplug_works());
+    g.hotplug();
+    g.dp_displays(0x0100);
+    g.dp_displays(0x0300);
+    assert!(g.hotplug_works());
+    // a change across a resume counts neither way: not a second miss, and no reset either
+    g.resumed();
+    g.dp_displays(0x0100);
+    assert!(g.hotplug_works());
+    // HOTPLUG_MAX_MISSES in a row: for good
+    g.dp_displays(0x0300);
+    assert!(!g.hotplug_works());
+    g.set_list(0x0300, 0x0200);
+    g.probed(0x0200, edid_hash(TV));
+    g.hotplug();
+    g.dp_displays(0x0100);
+    assert!(!g.hotplug_works() && !g.edid_unchanged(0x0200));
 }
 
 #[test]

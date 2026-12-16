@@ -20,7 +20,8 @@ use crate::shared::engine::{
     adapter_release, adapter_request, adapter_transmit, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals,
 };
 use crate::shared::host::{Level, PciAddr};
-use crate::shared::pump::{IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
+use crate::shared::pump::{ACTIVE_MS, IDLE_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
+use crate::shared::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
 use crate::shared::rm::session::Session;
 use crate::shared::rm::EventKind;
 use crate::shared::tunnel::{TX_ERROR, TX_OK};
@@ -185,7 +186,7 @@ fn scan_reports_cec_displays_then_scan_done() {
     assert_eq!(
         r.take_reports(),
         [
-            Report::DisplaySeen { now: 0, gpu: 0, facts, edid: TV_EDID.to_vec(), id },
+            Report::DisplaySeen { now: 0, gpu: 0, facts, edid: Some(TV_EDID.to_vec()), id },
             Report::ScanDone { now: 0, rescan_by: None },
         ]
     );
@@ -199,7 +200,7 @@ fn scan_reports_cec_displays_then_scan_done() {
     assert_eq!(
         r.take_reports(),
         [
-            Report::DisplaySeen { now: RESCAN_MS, gpu: 0, facts, edid: TV_EDID.to_vec(), id },
+            Report::DisplaySeen { now: RESCAN_MS, gpu: 0, facts, edid: None, id },
             Report::ScanDone { now: RESCAN_MS, rescan_by: None },
         ]
     );
@@ -450,7 +451,7 @@ fn resume_rescans_probes_again_and_polls_at_once() {
                     hdmi_branch: true,
                     ident: *IDENT,
                 },
-                edid: TV_EDID.to_vec(),
+                edid: Some(TV_EDID.to_vec()),
                 id: Some(id),
             },
             Report::ScanDone { now: 501, rescan_by: None },
@@ -807,6 +808,186 @@ fn disable_failures_on_a_gone_display_are_debug_and_the_rest_warnings() {
         assert_eq!(req.failure_level(true), Level::Warn, "{req:?}");
         assert_eq!(req.failure_level(false), Level::Warn, "{req:?}");
     }
+}
+
+/// `GET_EDID_V2` calls so far.
+fn edid_reads(r: &Rig) -> usize {
+    r.rm.controls(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2)
+}
+
+/// The EDIDs of the `DisplaySeen` reports since the last call.
+fn reported_edids(r: &mut Rig) -> Vec<Option<Vec<u8>>> {
+    r.take_reports()
+        .into_iter()
+        .filter_map(|rep| match rep {
+            Report::DisplaySeen { edid, .. } => Some(edid),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn with_hotplug_events_unchanged_displays_have_no_edid_read() {
+    // A CEC display and a monitor without CEC tunnelling: both EDIDs at the first scan, none at
+    // the scans that find nothing changed.
+    let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
+    r.run();
+    assert_eq!(edid_reads(&r), 2);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    for n in 1..=3 {
+        r.run_at(n * RESCAN_MS);
+    }
+    assert_eq!(edid_reads(&r), 2);
+    assert_eq!(reported_edids(&mut r), [None, None, None]);
+    // a hotplug event: read again
+    r.sig.hotplug();
+    r.run_at(3 * RESCAN_MS + 10);
+    assert_eq!(edid_reads(&r), 4);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    // a resume: read again
+    r.sig.resume();
+    r.run_at(3 * RESCAN_MS + 20);
+    assert_eq!(edid_reads(&r), 6);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    // a connect change without a hotplug event (the monitor goes): read again
+    r.rm.with(|s| s.gpus[0].displays[1].connected = false);
+    r.run_at(4 * RESCAN_MS + 20);
+    assert_eq!(edid_reads(&r), 7);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    r.run_at(5 * RESCAN_MS + 20);
+    assert_eq!(edid_reads(&r), 7);
+    assert_eq!(reported_edids(&mut r), [None]);
+    assert!(!r.host.logged(Level::Warn, "without a hotplug event"));
+}
+
+#[test]
+fn a_display_without_an_adapter_or_missed_by_a_scan_has_its_edid_read() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    // registration pending: every scan reads the EDID for the port
+    r.port.waiting.push((PCI, TV));
+    r.run();
+    r.run_at(RESCAN_MS);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), Some(TV_EDID.to_vec())]);
+    // registered: the scan after is the first without a read
+    r.port.waiting.clear();
+    r.run_at(2 * RESCAN_MS);
+    r.run_at(3 * RESCAN_MS);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), None]);
+    // a scan whose GPU failed reports nothing (the port invalidates the physical address): the
+    // next reads the EDID again
+    let connect = system_ctrl_ids(620).1;
+    r.rm.fail(Op::Control(connect), 0x1f);
+    r.run_at(4 * RESCAN_MS);
+    r.rm.heal(Op::Control(connect));
+    r.run_at(5 * RESCAN_MS);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    // the port unregistered the adapter: read for the new registration
+    let id = r.id(TV);
+    r.port.remove(id);
+    r.run_at(6 * RESCAN_MS);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+}
+
+#[test]
+fn without_working_hotplug_events_every_scan_reads_the_edids() {
+    let mut gpu = FakeGpu::new(0xa00, 0, BUS);
+    gpu.displays = vec![cec_display(TV), monitor(MONITOR)];
+    let rm = FakeRm::new(620, vec![gpu]);
+    rm.with(|s| s.no_events.push((0, EventKind::Hotplug)));
+    let mut r = Rig::with_rm(rm);
+    r.run();
+    r.run_at(RESCAN_MS);
+    assert_eq!(edid_reads(&r), 4);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), Some(TV_EDID.to_vec())]);
+
+    // Armed, but two connect changes in a row came without an event: it doesn't work.
+    let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
+    r.run();
+    for (n, connected) in [(1, false), (2, true)] {
+        r.rm.with(|s| s.gpus[0].displays[1].connected = connected);
+        r.run_at(n * RESCAN_MS);
+    }
+    assert!(r.host.logged(
+        Level::Warn,
+        "GPU 0000:01:00.0: displays were connected or disconnected without a hotplug event; \
+         reading the EDIDs at every scan"
+    ));
+    r.take_reports();
+    let reads = edid_reads(&r);
+    r.run_at(3 * RESCAN_MS);
+    assert_eq!(edid_reads(&r), reads + 2);
+    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+}
+
+/// Runs the engine from `from` as the daemon's loop does, at each time it asks for, through
+/// `to`; returns the time of the next run.
+fn run_through(r: &mut Rig, from: u64, to: u64) -> u64 {
+    let mut t = from;
+    while t <= to {
+        t += r.run_at(t);
+    }
+    t
+}
+
+/// RM calls (AUX, connect state, EDID) since the last `clear_calls`; asserts there were no
+/// others.
+fn rm_calls(r: &Rig) -> (usize, usize, usize) {
+    let calls = (
+        r.rm.controls(NV0073_CTRL_CMD_DP_AUXCH_CTRL),
+        r.rm.controls(system_ctrl_ids(620).1),
+        r.rm.controls(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2),
+    );
+    assert_eq!(r.rm.calls().len(), calls.0 + calls.1 + calls.2, "{:?}", r.rm.calls());
+    calls
+}
+
+#[test]
+fn ten_idle_minutes_cost_24_rm_calls_per_minute() {
+    // F100's rig: one enabled CEC display, DP IRQ and hotplug events armed, nothing happening.
+    // The first minute (the start's active window) is left out.
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    let t = run_through(&mut r, 1, 60_000);
+    r.rm.clear_calls();
+    run_through(&mut r, t, t + 600_000 - 1);
+    let (aux, connect, edid) = rm_calls(&r);
+    println!("10 idle minutes: AUX {aux}, connect state {connect}, EDID {edid}: {} per minute", (aux + connect + edid) / 10);
+    // a state check every IDLE_CHECK_MS, a scan every RESCAN_MS, no EDID
+    assert_eq!((aux, connect, edid), (120, 120, 0));
+    assert_eq!(IDLE_CHECK_MS, RESCAN_MS);
+}
+
+#[test]
+fn an_aux_error_or_an_irq_brings_back_the_one_second_checks() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    let calls = |r: &Rig| r.dpcd(TV, |f| f.calls);
+    // idle at `t`, a check due
+    let t = run_through(&mut r, 1, 2 * ACTIVE_MS);
+    let before = calls(&r);
+    r.run_at(t);
+    let idle_check = calls(&r) - before;
+    // that check fails: a check every second for ACTIVE_MS, then idle again
+    r.dpcd(TV, |f| f.script(&[NACK; 2]));
+    assert_eq!(r.run_at(t + IDLE_CHECK_MS), STATE_CHECK_MS);
+    r.dpcd(TV, |f| f.script.clear());
+    let t = t + IDLE_CHECK_MS;
+    let before = calls(&r);
+    let next = run_through(&mut r, t + 1, t + ACTIVE_MS + IDLE_CHECK_MS - 1);
+    assert_eq!(calls(&r) - before, 10 * idle_check, "9 checks a second apart, then one IDLE_CHECK_MS later");
+    // an IRQ (a frame): polled at once, then checks every second again
+    let t = next;
+    let at = r.sig.dp_irq(0, TV, t + 100);
+    r.dpcd(TV, |f| {
+        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
+        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
+        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
+        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
+    });
+    assert_eq!(r.run_at(at), STATE_CHECK_MS);
+    assert!(matches!(r.take_reports().last(), Some(Report::Received { .. })));
 }
 
 #[test]

@@ -20,7 +20,12 @@
 //! # Scan (review E2b, E2d)
 //!
 //! Per GPU that owns its displays: the connected DP displays (cached, [`super::scan`]), RM's
-//! cached EDID of each, and a DPCD probe only when [`GpuDisplays::needs_probe`] says so. Every
+//! cached EDID of each, and a DPCD probe only when [`GpuDisplays::needs_probe`] says so. The EDID
+//! is not read while [`GpuDisplays::edid_unchanged`] holds (the GPU's hotplug notification works
+//! and nothing changed since the display's probe) and either the display has no CEC tunnelling,
+//! or the previous scan reported it and the port still services the adapter it got then (the
+//! port has its physical address). A display the previous scan missed (its GPU's scan failed) or
+//! reported without an adapter (registration pending or failed) has its EDID read. Every
 //! CEC-capable display goes to [`CecPort::display_seen`] in every scan, then
 //! [`CecPort::scan_done`] ends the scan and may ask for an earlier rescan (connector wait). A
 //! display the scan no longer reports keeps being serviced while [`CecPort::io`] still has its
@@ -161,11 +166,13 @@ pub(crate) trait CecPort {
     where
         Self: 'a;
     /// The scan at `now` found this CEC-capable display with this RM-cached EDID (empty if none).
-    /// Called for every such display in every scan. Returns the adapter to service, or None while
-    /// the registry waits (DRM connector or card, F33) or registration failed.
+    /// Called for every such display in every scan. `edid` None: unchanged since the previous
+    /// scan, which reported this display and got the adapter `io` still has (the scan skips the
+    /// read then, module documentation). Returns the adapter to service, or None while the registry
+    /// waits (DRM connector or card, F33) or registration failed.
     /// `gpu` is the engine's GPU index (`Session::gpus()`), so no side looks a GPU up by
     /// `PciAddr`.
-    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId>;
+    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId>;
     /// End of a scan. Displays not reported since the previous `scan_done` are missing; the
     /// registry debounces and unregisters them (`UNREGISTER_DELAY_MS`). This is how "display gone"
     /// is expressed. Returns the time the registry wants the next scan by (connector wait,
@@ -202,13 +209,14 @@ impl Signals {
     }
 
     /// A display was connected or disconnected; the caller runs the engine at once, which
-    /// rescans and probes every display again.
+    /// rescans, reads every EDID and probes every display again.
     pub(crate) fn hotplug(&self) {
         self.hotplug.store(true, SeqCst);
     }
 
     /// The system resumed from suspend (design §5.2); the caller runs the engine at once, which
-    /// rescans, probes every display again, polls and checks every enabled adapter.
+    /// rescans, reads every EDID, probes every display again, polls and checks every enabled
+    /// adapter.
     pub(crate) fn resume(&self) {
         self.resumed.store(true, SeqCst);
     }
@@ -227,6 +235,8 @@ struct Entry {
     id: Option<AdapterId>,
     /// Reported in the current scan.
     seen: bool,
+    /// Reported in the previous scan.
+    reported: bool,
 }
 
 /// The engine: pump, GPU watch, scan cache and the displays it follows. Generic over the RM
@@ -258,6 +268,8 @@ struct Serviced {
     rx: Option<tunnel::Event>,
     tx: Option<u32>,
     found: bool,
+    /// The poll failed or re-armed the adapter ([`Pump::active`]).
+    busy: bool,
 }
 
 /// The log prefix of an adapter: `GPU 0000:01:00.0 display 0x100`.
@@ -329,10 +341,16 @@ impl<R: RmClient> Engine<R> {
     pub(crate) fn attach_gpus<H: Host>(&mut self, s: &Session<R>, host: &H) -> usize {
         let att = s.attach(&mut self.watch, host);
         let gpus = s.gpus();
-        for gpu in gpus.get(att.added).unwrap_or(&[]) {
+        for gi in att.added {
+            let Some(gpu) = gpus.get(gi) else {
+                continue;
+            };
             let (irq, hotplug) = gpu.events_armed();
             if !irq {
                 self.pump.events_unavailable();
+            }
+            if let Some(known) = self.gpus.get_mut(gi) {
+                known.set_hotplug(hotplug);
             }
             host.log(
                 Level::Info,
@@ -377,10 +395,15 @@ impl<R: RmClient> Engine<R> {
         if resumed {
             self.pump.on_resume();
         }
-        if sig.hotplug.swap(false, SeqCst) | resumed {
+        let hotplug = sig.hotplug.swap(false, SeqCst);
+        if hotplug | resumed {
             self.pump.request_scan();
             for g in self.gpus.iter_mut() {
-                g.forget();
+                if resumed {
+                    g.resumed();
+                } else {
+                    g.hotplug();
+                }
             }
         }
         let act = activity(&self.slots, cec);
@@ -390,7 +413,7 @@ impl<R: RmClient> Engine<R> {
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
         let irqs = due.poll.then(|| sig.irqs.take());
-        let (mut found, mut misrouted) = (false, false);
+        let (mut found, mut misrouted, mut busy) = (false, false, false);
         let Self { pump, gpus: known, slots, .. } = self;
         for slot in slots.iter_mut() {
             let Some(e) = slot else {
@@ -427,6 +450,7 @@ impl<R: RmClient> Engine<R> {
                 out
             };
             found |= out.found;
+            busy |= out.busy;
             // `io` is released: the framework's adapter lock may be taken now.
             if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
                 debug(host, format_args!("{}: rx {}", who, Hex(msg)));
@@ -453,6 +477,9 @@ impl<R: RmClient> Engine<R> {
                 ),
             }
         }
+        if busy {
+            pump.active(now);
+        }
         pump.next_wake(now, activity(slots, cec)) - now
     }
 
@@ -462,6 +489,7 @@ impl<R: RmClient> Engine<R> {
         let mut scanned = 0u32;
         self.attach_gpus(s, host);
         for e in self.slots.iter_mut().flatten() {
+            e.reported = e.seen;
             e.seen = false;
         }
         let Self { pump, gpus: known_all, slots, edid: edid_buf, .. } = self;
@@ -472,7 +500,19 @@ impl<R: RmClient> Engine<R> {
             let Some(known) = known_all.get_mut(gi) else {
                 continue;
             };
-            let Ok(dp) = gpu.connected_dp_displays(known, host) else {
+            let hotplug_worked = known.hotplug_works();
+            let dp = gpu.connected_dp_displays(known, host);
+            if hotplug_worked && !known.hotplug_works() {
+                host.log(
+                    Level::Warn,
+                    format_args!(
+                        "GPU {}: displays were connected or disconnected without a hotplug event; \
+                         reading the EDIDs at every scan",
+                        gpu.pci()
+                    ),
+                );
+            }
+            let Ok(dp) = dp else {
                 continue;
             };
             scanned |= 1 << gi;
@@ -482,13 +522,19 @@ impl<R: RmClient> Engine<R> {
                 if dp & display_id == 0 {
                     continue;
                 }
-                // RM's cache: no AUX, no DDC traffic.
-                let edid = gpu.edid(display_id, edid_buf);
-                let hash = scan::edid_hash(edid);
                 let pos = slots
                     .iter()
                     .position(|e| matches!(e, Some(e) if e.gpu == gi && e.display_id == display_id));
-                let probe = if known.needs_probe(display_id, hash) {
+                let entry = pos.and_then(|i| slots[i].as_ref());
+                // Its EDID is the one of the probe and, when the previous scan reported it to the
+                // port that still services its adapter, of that report (module documentation). A
+                // known display without an entry has no CEC tunnelling.
+                let reported = entry.filter(|e| e.reported).and_then(|e| e.id).is_some_and(|id| cec.io(id).is_some());
+                let skip = known.edid_unchanged(display_id) && (entry.is_none() || reported);
+                // RM's cache: no AUX, no DDC traffic.
+                let edid = (!skip).then(|| gpu.edid(display_id, edid_buf));
+                let hash = edid.map(scan::edid_hash).filter(|&h| known.needs_probe(display_id, h));
+                let probe = if let Some(hash) = hash {
                     let Ok(p) = tunnel::probe(&mut gpu.aux(display_id, host), false) else {
                         known.unprobed(display_id);
                         continue;
@@ -498,7 +544,7 @@ impl<R: RmClient> Engine<R> {
                         e.probe = p;
                     }
                     p
-                } else if let Some(e) = pos.and_then(|i| slots[i].as_ref()) {
+                } else if let Some(e) = entry {
                     e.probe
                 } else {
                     // A known display without CEC tunnelling.
@@ -519,6 +565,7 @@ impl<R: RmClient> Engine<R> {
                     irq: AdapterIrq::default(),
                     id: None,
                     seen: false,
+                    reported: false,
                 });
                 e.seen = true;
                 e.id = cec.display_seen(now, gi, &DisplayFacts::new(pci, display_id, &probe), edid);
@@ -562,6 +609,7 @@ fn activity<C: CecPort>(slots: &[Option<Entry>; MAX_ADAPTERS], cec: &C) -> Activ
             if let Some(t) = io.clock.tx_since() {
                 act.tx_since = Some(act.tx_since.map_or(t, |a| a.min(t)));
             }
+            act.written = act.written.max(io.clock.written());
         }
     }
     act
@@ -577,7 +625,7 @@ fn service<R: RmClient, H: Host>(
     check: bool,
     host: &H,
 ) -> Serviced {
-    let mut out = Serviced { rx: None, tx: None, found: false };
+    let mut out = Serviced { rx: None, tx: None, found: false, busy: false };
     if core::mem::take(&mut io.tx_abort) {
         out.tx = Some(TX_ERROR);
     }
@@ -611,6 +659,7 @@ fn service<R: RmClient, H: Host>(
                     host.log(Level::Info, format_args!("{}: adapter lost its CEC state, re-armed", who));
                     // The guard against stale readback applies to our own writes too.
                     io.clock.state_written(now);
+                    out.busy = true;
                 }
                 if io.poll_errors != 0 {
                     host.log(
@@ -655,6 +704,7 @@ fn service<R: RmClient, H: Host>(
                     _ => {}
                 }
                 io.poll_errors = io.poll_errors.saturating_add(1);
+                out.busy = true;
             }
         }
     }

@@ -219,7 +219,7 @@ impl CecPort for DaemonPort<'_> {
     where
         Self: 'b;
 
-    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: &[u8]) -> Option<AdapterId> {
+    fn display_seen(&mut self, _now: u64, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId> {
         let id = self.registry.display_seen(gpu, d, edid);
         self.drain_released();
         id

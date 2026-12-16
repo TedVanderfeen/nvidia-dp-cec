@@ -4,12 +4,12 @@
 
 use crate::shared::pump::*;
 
-const IDLE: Activity = Activity { any_enabled: false, tx_since: None };
-const ON: Activity = Activity { any_enabled: true, tx_since: None };
+const IDLE: Activity = Activity { any_enabled: false, tx_since: None, written: 0 };
+const ON: Activity = Activity { any_enabled: true, tx_since: None, written: 0 };
 
 /// Enabled, with a transmit pending since `t`.
 const fn tx(t: u64) -> Activity {
-    Activity { any_enabled: true, tx_since: Some(t) }
+    Activity { any_enabled: true, tx_since: Some(t), written: 0 }
 }
 
 fn due(scan: bool, poll: bool, check: bool) -> Due {
@@ -310,6 +310,111 @@ fn next_wake_takes_the_earliest_deadline() {
     // rescan before anything else
     p.begin(4990, ON, false);
     assert_eq!(p.next_wake(4990, ON), 5000);
+}
+
+/// The times of the timed polls (each with a check) from `from` up to `to`, waking at
+/// [`Pump::next_wake`] with `act`.
+fn timed_polls(p: &mut Pump, act: Activity, from: u64, to: u64) -> Vec<u64> {
+    let mut polls = Vec::new();
+    let mut t = from;
+    loop {
+        t = p.next_wake(t, act);
+        if t > to {
+            return polls;
+        }
+        let d = p.begin(t, act, false);
+        if d.poll {
+            assert!(d.check, "at {t}: {d:?}");
+            assert_eq!(p.polled(false, false, false), Verdict::Fine);
+            polls.push(t);
+        }
+        t += 1;
+    }
+}
+
+#[test]
+fn idle_after_the_active_window_checks_every_five_seconds() {
+    // The start is activity: 1 s checks until ACTIVE_MS, then IDLE_CHECK_MS.
+    let mut p = started(ON);
+    assert_eq!(
+        timed_polls(&mut p, ON, 0, 30_000),
+        [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 14_000, 19_000, 24_000, 29_000]
+    );
+    // without DP IRQ events nothing changes: a check every second, a poll every POLL_MS
+    let mut p = Pump::new(false);
+    p.begin(0, ON, false);
+    let mut checks = 0;
+    for t in (POLL_MS..=30_000).step_by(POLL_MS as usize) {
+        assert_eq!(p.next_wake(t - POLL_MS, ON), t);
+        let d = p.begin(t, ON, false);
+        assert!(d.poll);
+        checks += u32::from(d.check);
+    }
+    assert_eq!(checks, 30);
+}
+
+/// An event-mode pump idle since its start, its last check at 9000 (the next at 14_000).
+fn idle() -> Pump {
+    let mut p = started(ON);
+    assert_eq!(timed_polls(&mut p, ON, 0, 10_000).last(), Some(&9000));
+    assert_eq!(p.next_wake(10_000, ON), 14_000);
+    p
+}
+
+#[test]
+fn an_irq_polls_at_once_and_makes_the_pump_active() {
+    let mut p = idle();
+    // the IRQ's own poll is at once; the first check of the window a second later
+    assert_eq!(p.begin(11_500, ON, true), IRQ_POLL);
+    assert_eq!(p.polled(false, false, false), Verdict::Fine);
+    // active until 21_500, idle after
+    assert_eq!(
+        timed_polls(&mut p, ON, 11_500, 32_000),
+        [12_500, 13_500, 14_500, 15_500, 16_500, 17_500, 18_500, 19_500, 20_500, 25_500, 30_500]
+    );
+}
+
+#[test]
+fn a_transmit_makes_the_pump_active() {
+    let mut p = idle();
+    // E3a holds: nothing before the first transmit poll, which is no check
+    assert_eq!(p.begin(11_000, tx(11_000), false), Due::default());
+    assert_eq!(p.next_wake(11_000, tx(11_000)), 11_000 + POLL_MS);
+    assert_eq!(p.begin(11_020, tx(11_000), false), due(false, true, false));
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    // done: 1 s checks from a second after the transmit to ACTIVE_MS after its result
+    assert_eq!(timed_polls(&mut p, ON, 11_020, 27_000), [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 26].map(|s| s * 1000));
+}
+
+#[test]
+fn a_received_frame_makes_the_pump_active() {
+    // A safety poll at 14_000 finds a frame no IRQ announced (one miss).
+    let mut p = idle();
+    assert_eq!(p.begin(14_000, ON, false), due(false, true, true));
+    assert_eq!(p.polled(true, false, false), Verdict::Fine);
+    assert_eq!(timed_polls(&mut p, ON, 14_000, 20_000), [15, 16, 17, 18, 19, 20].map(|s| s * 1000));
+    // without one it stays idle
+    let mut p = idle();
+    p.begin(14_000, ON, false);
+    assert_eq!(p.polled(false, false, false), Verdict::Fine);
+    assert_eq!(timed_polls(&mut p, ON, 14_000, 20_000), [19_000]);
+}
+
+#[test]
+fn an_aux_error_or_a_state_write_makes_the_pump_active() {
+    // An AUX error or a re-arm the engine saw in the poll at 14_000.
+    let mut p = idle();
+    p.begin(14_000, ON, false);
+    p.polled(false, false, false);
+    p.active(14_000);
+    assert_eq!(timed_polls(&mut p, ON, 14_000, 30_000), [15_000, 16_000, 17_000, 18_000, 19_000, 20_000, 21_000, 22_000, 23_000, 28_000]);
+    // A state write at 12_000 (an enable or logical address request): 1 s checks from 13_000.
+    let mut p = idle();
+    let written = Activity { written: 12_000, ..ON };
+    assert_eq!(p.next_wake(12_000, ON), 14_000);
+    assert_eq!(p.next_wake(12_000, written), 13_000);
+    assert_eq!(p.begin(12_000, written, false), Due::default());
+    assert_eq!(timed_polls(&mut p, written, 12_000, 27_000), [13, 14, 15, 16, 17, 18, 19, 20, 21, 26].map(|s| s * 1000));
 }
 
 #[test]
