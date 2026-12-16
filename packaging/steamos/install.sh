@@ -30,8 +30,8 @@
 #   (the module of one previous kernel is kept, for the boot menu's previous
 #   SteamOS), the daemon, the install logic (lib/), the TV volume drop-in
 #   template and the installed version. The units: nvidia-dp-cec-load.service
-#   (insmods the module at boot) and nvidia-dp-cecd.service, both
-#   enabled, and, when cec-audio-control is installed,
+#   (insmods the module at boot) and nvidia-dp-cecd.service, both enabled,
+#   and, when cec-audio-control is installed,
 #   nvidia-dp-cec-volume@USER.service for the desktop user (or --user): TV
 #   volume over CEC (tracker F48), a WirePlumber drop-in that exists only
 #   while the module is loaded.
