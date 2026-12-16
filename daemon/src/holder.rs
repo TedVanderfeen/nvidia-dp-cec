@@ -74,8 +74,8 @@ use std::time::{Duration, Instant};
 
 use crate::exit;
 use crate::holder_proto::{
-    decode, BarrierOutcome, Dir, Frame, InBuf, Msg, OutBuf, ProtoError, Role, TxStatus, MAX_LEN, PTY_CAP, SOCKET_CAP,
-    SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR,
+    decode, read_frame_until, BarrierOutcome, Dir, Frame, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, TxStatus,
+    MAX_LEN, PTY_CAP, SOCKET_CAP, SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::host::log;
 use crate::pulse8::{self, rx_frames, Event, Firmware, PaWorker, Parser};
@@ -1518,24 +1518,16 @@ impl OneShot {
     /// The next message, which `f` turns into the answer; None from `f`: an unexpected message.
     fn next<R>(&mut self, f: impl FnOnce(Msg<'_>) -> Option<R>) -> Result<R, Fail> {
         loop {
-            match self.inbuf.next_frame() {
-                Ok(Some(frame)) => match decode(frame, Dir::FromHolder) {
-                    Ok(m) => return f(m).ok_or_else(|| Fail::Protocol(format!("unexpected {m:?}"))),
-                    Err(ProtoError::UnknownKind(_)) => continue,
-                    Err(e) => return Err(Fail::Protocol(format!("{e:?}"))),
-                },
-                Ok(None) => {}
+            let frame = read_frame_until(&self.sock, &mut self.inbuf, self.deadline).map_err(|e| match e {
+                ReadError::TimedOut => Fail::NoAnswer(format!("no answer within {} s", CLIENT_WAIT.as_secs())),
+                ReadError::Eof => Fail::NoAnswer("the holder hung up".to_owned()),
+                ReadError::Io(e) => Fail::NoAnswer(e.to_string()),
+                ReadError::Proto(e) => Fail::Protocol(format!("{e:?}")),
+            })?;
+            match decode(frame, Dir::FromHolder) {
+                Ok(m) => return f(m).ok_or_else(|| Fail::Protocol(format!("unexpected {m:?}"))),
+                Err(ProtoError::UnknownKind(_)) => {}
                 Err(e) => return Err(Fail::Protocol(format!("{e:?}"))),
-            }
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Fail::NoAnswer(format!("no answer within {} s", CLIENT_WAIT.as_secs())));
-            }
-            self.sock.set_read_timeout(Some(left)).map_err(|e| Fail::NoAnswer(e.to_string()))?;
-            match self.inbuf.fill(&mut &self.sock) {
-                Ok(true) => {}
-                Ok(false) => return Err(Fail::NoAnswer("the holder hung up".to_owned())),
-                Err(e) => return Err(Fail::NoAnswer(e.to_string())),
             }
         }
     }

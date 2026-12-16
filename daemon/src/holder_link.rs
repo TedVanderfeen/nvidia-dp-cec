@@ -39,7 +39,8 @@ use crate::discover::{self, Connector, Lookup, NAME_LEN};
 use crate::drm;
 use crate::exit;
 use crate::holder_proto::{
-    decode, Dir, InBuf, Msg, OutBuf, ProtoError, Role, TxStatus, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR,
+    decode, read_frame_until, Dir, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, TxStatus, SOCKET_CAP,
+    VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::host::log;
 use crate::registry::Registrar;
@@ -206,25 +207,21 @@ impl HolderLink {
             return Err(ConnectError::NotAnswering);
         }
         let mut inbuf = InBuf::new();
-        let (major, minor) = loop {
-            // Each read ends at the one deadline: a holder sending a byte at a time can't stretch it.
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(ConnectError::NotAnswering);
+        let frame = match read_frame_until(&sock, &mut inbuf, deadline) {
+            Ok(f) => f,
+            Err(ReadError::TimedOut) => return Err(ConnectError::NotAnswering),
+            Err(ReadError::Eof) => {
+                return Err(proto(io::Error::new(io::ErrorKind::UnexpectedEof, "the holder hung up")))
             }
-            sock.set_read_timeout(Some(left)).map_err(proto)?;
-            if !inbuf.fill(&mut sock).map_err(proto)? {
-                return Err(proto(io::Error::new(io::ErrorKind::UnexpectedEof, "the holder hung up")));
+            Err(ReadError::Io(e)) => return Err(proto(e)),
+            Err(ReadError::Proto(e)) => return Err(proto(proto_error(e))),
+        };
+        let (major, minor) = match decode(frame, Dir::FromHolder) {
+            Ok(Msg::HelloReply { major, minor, .. }) => (major, minor),
+            Ok(_) | Err(ProtoError::UnknownKind(_)) => {
+                return Err(proto(io::Error::new(io::ErrorKind::InvalidData, "no hello first")));
             }
-            if let Some(frame) = inbuf.next_frame().map_err(|e| proto(proto_error(e)))? {
-                match decode(frame, Dir::FromHolder) {
-                    Ok(Msg::HelloReply { major, minor, .. }) => break (major, minor),
-                    Ok(_) | Err(ProtoError::UnknownKind(_)) => {
-                        return Err(proto(io::Error::new(io::ErrorKind::InvalidData, "no hello first")));
-                    }
-                    Err(e) => return Err(proto(proto_error(e))),
-                }
-            }
+            Err(e) => return Err(proto(proto_error(e))),
         };
         if major != VERSION_MAJOR {
             return Err(ConnectError::Mismatch { major, minor });

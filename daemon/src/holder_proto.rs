@@ -7,7 +7,9 @@
 //! It owns:
 //! - **Framing:** `[len: u16 LE][kind: u8][port: u8][payload]`, `len` = 2 + payload length, at
 //!   most [`MAX_LEN`] ([`Frame`]). Reads take whatever is there and parse complete frames; a
-//!   partial frame stays buffered ([`InBuf`]).
+//!   partial frame stays buffered ([`InBuf`]). The blocking clients (the daemon's hello,
+//!   `resume-barrier`, `status`) read a frame with one deadline over every read
+//!   ([`read_frame_until`]).
 //! - **The hello:** the first message on a connection, client → holder, `H` with
 //!   `[major][minor][role]` ([`Role`]); the holder answers `H` with its `[major][minor]` and its
 //!   8-byte build id (Decision 4). A different major closes the connection.
@@ -33,6 +35,8 @@
 //! writers that take 0, 1 or k bytes, the cap).
 
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
 
 /// The holder's socket (directory 0700, socket 0600, root only).
 pub(crate) const SOCKET_PATH: &str = "/run/nvidia-dp-cec/holder.sock";
@@ -441,6 +445,11 @@ impl InBuf {
     /// The next complete frame; None while only a partial frame (or nothing) is buffered. A bad
     /// `len` is an error as soon as its two bytes are in.
     pub(crate) fn next_frame(&mut self) -> Result<Option<Frame<'_>>, ProtoError> {
+        Ok(self.complete()?.map(|total| self.take(total)))
+    }
+
+    /// The size of the complete frame at the front, `len` included; None while there is none.
+    fn complete(&self) -> Result<Option<usize>, ProtoError> {
         let have = &self.buf[self.start..self.end];
         if have.len() < 2 {
             return Ok(None);
@@ -450,13 +459,50 @@ impl InBuf {
             return Err(ProtoError::BadLen(len));
         }
         let total = 2 + usize::from(len);
-        if have.len() < total {
-            return Ok(None);
-        }
+        Ok((have.len() >= total).then_some(total))
+    }
+
+    /// Takes the frame of `total` bytes at the front ([`InBuf::complete`]).
+    fn take(&mut self, total: usize) -> Frame<'_> {
         let at = self.start;
         self.start += total;
         let f = &self.buf[at..at + total];
-        Ok(Some(Frame { kind: f[2], port: f[3], payload: &f[4..] }))
+        Frame { kind: f[2], port: f[3], payload: &f[4..] }
+    }
+}
+
+/// Why [`read_frame_until`] returned no frame.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// The peer hung up.
+    Eof,
+    /// No complete frame by the deadline.
+    TimedOut,
+    Io(io::Error),
+    Proto(ProtoError),
+}
+
+/// The next frame on the blocking `sock`, read into `inbuf`: every read ends at `deadline`
+/// (`SO_RCVTIMEO` set to what is left before each), so a peer sending a byte at a time can't
+/// stretch the wait.
+pub(crate) fn read_frame_until<'a>(
+    sock: &UnixStream,
+    inbuf: &'a mut InBuf,
+    deadline: Instant,
+) -> Result<Frame<'a>, ReadError> {
+    loop {
+        if let Some(total) = inbuf.complete().map_err(ReadError::Proto)? {
+            return Ok(inbuf.take(total));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ReadError::TimedOut);
+        }
+        sock.set_read_timeout(Some(left)).map_err(ReadError::Io)?;
+        // The timeout's expiry reads as `Ok(true)` with nothing new: the deadline check ends it.
+        if !inbuf.fill(&mut &*sock).map_err(ReadError::Io)? {
+            return Err(ReadError::Eof);
+        }
     }
 }
 
