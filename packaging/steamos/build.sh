@@ -45,7 +45,6 @@ SIGN_KEY=
 SIGN_CERT=
 T=
 M=
-LOCKED=0
 
 say() {
 	printf '%s: %s\n' "$PROG" "$*" >&2
@@ -92,25 +91,9 @@ in_chroot() {
 	}
 }
 
-# lock: hold $LOCK (flock on fd 9) for this run. The holder removes the file
-# when it exits, so a file opened just before that removal locks nothing:
-# retry until the locked file is the one at $LOCK.
-lock() {
-	local _
-	for _ in 1 2 3; do
-		exec 9>"$LOCK"
-		flock -n 9 || die "another nvidia-dp-cec build is running"
-		if [ /dev/fd/9 -ef "$LOCK" ]; then
-			LOCKED=1
-			return 0
-		fi
-	done
-	die "could not lock $LOCK"
-}
-
-# cleanup: undo every mount, innermost first, then remove the lock file if
-# this run holds it. Never deletes a directory tree: the tmpfs takes the
-# chroot with it, and only the then empty mount point is removed.
+# cleanup: undo every mount, innermost first. Never deletes anything: the
+# tmpfs takes the chroot with it, and only the then empty mount point is
+# removed.
 cleanup() {
 	set +e
 	if [ -n "$M" ] && mountpoint -q "$M"; then
@@ -122,8 +105,6 @@ cleanup() {
 	if [ -n "$T" ] && ! mountpoint -q "$T"; then
 		rmdir "$T"
 	fi
-	# still locked (fd 9 stays open until exit): no other run holds this file
-	[ "$LOCKED" = 0 ] || rm -f "$LOCK"
 }
 
 while [ $# -gt 0 ]; do
@@ -156,12 +137,15 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 [ "$(id -u)" = 0 ] || die "run as root (packaging/steamos/install.sh does)"
 
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
-lock
+# the lock file stays: /run is a tmpfs, and a file nobody unlinks cannot be
+# locked twice
+exec 9>"$LOCK"
+flock -n 9 || die "another nvidia-dp-cec build is running"
 mkdir -p "$OUT"
 LOG=$OUT/build.log
 : >"$LOG"
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 T=$(mktemp -d /tmp/nvidia-dp-cec-build.XXXXXX)
 mount -t tmpfs -o "size=$TMPFS_SIZE,mode=0700" nvidia-dp-cec-build "$T"
 # the chroot's mounts stay out of other mount namespaces
