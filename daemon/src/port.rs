@@ -144,7 +144,7 @@ impl DaemonPort<'_> {
                             );
                         }
                     }
-                    sig.hotplug();
+                    sig.rescan();
                 }
                 Event::Node { path } => self.host.log(Level::Info, format_args!("{}: {path}", name_str(&a.name))),
             }

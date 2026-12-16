@@ -191,12 +191,18 @@ pub(crate) trait CecPort {
 pub(crate) struct Signals {
     irqs: IrqLog,
     hotplug: AtomicBool,
+    rescan: AtomicBool,
     resumed: AtomicBool,
 }
 
 impl Signals {
     pub(crate) const fn new() -> Self {
-        Signals { irqs: IrqLog::new(), hotplug: AtomicBool::new(false), resumed: AtomicBool::new(false) }
+        Signals {
+            irqs: IrqLog::new(),
+            hotplug: AtomicBool::new(false),
+            rescan: AtomicBool::new(false),
+            resumed: AtomicBool::new(false),
+        }
     }
 
     /// A DP IRQ of GPU index `gpu` for `display_id` at `now`. Returns the time to run the engine
@@ -208,10 +214,18 @@ impl Signals {
         self.irqs.record(gpu, display_id, now)
     }
 
-    /// A display was connected or disconnected; the caller runs the engine at once, which
-    /// rescans, reads every EDID and probes every display again.
+    /// RM's hotplug notification: a display was connected or disconnected. The caller runs the
+    /// engine at once, which rescans, reads every EDID and probes every display again, and counts
+    /// the notification as working ([`GpuDisplays::hotplug`]).
     pub(crate) fn hotplug(&self) {
         self.hotplug.store(true, SeqCst);
+    }
+
+    /// The daemon wants a fresh look at the displays (a holder port died): as
+    /// [`Signals::hotplug`], but no RM notification arrived, so it says nothing about whether
+    /// those work.
+    pub(crate) fn rescan(&self) {
+        self.rescan.store(true, SeqCst);
     }
 
     /// The system resumed from suspend (design §5.2); the caller runs the engine at once, which
@@ -396,13 +410,17 @@ impl<R: RmClient> Engine<R> {
             self.pump.on_resume();
         }
         let hotplug = sig.hotplug.swap(false, SeqCst);
-        if hotplug | resumed {
+        let rescan = sig.rescan.swap(false, SeqCst);
+        if hotplug | rescan | resumed {
             self.pump.request_scan();
             for g in self.gpus.iter_mut() {
+                if hotplug {
+                    g.hotplug();
+                } else {
+                    g.forget();
+                }
                 if resumed {
                     g.resumed();
-                } else {
-                    g.hotplug();
                 }
             }
         }

@@ -115,6 +115,24 @@ fn connect_changes_without_a_notification_stop_trusting_it() {
 }
 
 #[test]
+fn a_scan_ahead_of_the_notification_is_forgiven_by_it() {
+    // The scan reads the new connect mask a few ms before RM's notification arrives: a miss,
+    // which the notification takes back; the scan after it sees no change.
+    let mut g = listed(true);
+    for mask in [0x0100, 0x0300] {
+        g.dp_displays(mask);
+        g.hotplug();
+        g.dp_displays(mask);
+        assert!(g.hotplug_works(), "{mask:#x}");
+    }
+    // the daemon's own rescan is no notification
+    g.dp_displays(0x0100);
+    g.forget();
+    g.dp_displays(0x0300);
+    assert!(!g.hotplug_works());
+}
+
+#[test]
 fn known_displays_are_probed_again_only_on_an_edid_change() {
     let mut g = GpuDisplays::new();
     assert!(g.needs_probe(0x0100, edid_hash(MONITOR)));

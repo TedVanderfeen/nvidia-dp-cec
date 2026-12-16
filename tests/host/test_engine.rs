@@ -919,6 +919,49 @@ fn without_working_hotplug_events_every_scan_reads_the_edids() {
     assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
 }
 
+/// Two connect changes of the monitor (display 1 of `r`'s GPU), each read by a periodic scan,
+/// then `after` (a signal) and the run for it 10 ms later.
+fn two_connect_changes(r: &mut Rig, after: fn(&Signals)) {
+    let mut t = RESCAN_MS;
+    for connected in [false, true] {
+        r.rm.with(|s| s.gpus[0].displays[1].connected = connected);
+        assert_eq!(r.run_at(t), RESCAN_MS, "a periodic scan at {t}");
+        after(&r.sig);
+        r.run_at(t + 10);
+        t += 10 + RESCAN_MS;
+    }
+}
+
+const NO_HOTPLUG_EVENT: &str = "without a hotplug event; reading the EDIDs at every scan";
+
+#[test]
+fn scans_ahead_of_hotplug_events_keep_them_trusted() {
+    // Each change is scanned a few ms before RM's notification arrives.
+    let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
+    r.run();
+    two_connect_changes(&mut r, Signals::hotplug);
+    assert!(!r.host.logged(Level::Warn, NO_HOTPLUG_EVENT));
+    // the next periodic scan reads no EDID
+    let reads = edid_reads(&r);
+    assert_eq!(r.run_at(3 * RESCAN_MS + 20), RESCAN_MS);
+    assert_eq!(edid_reads(&r), reads);
+}
+
+#[test]
+fn a_rescan_the_daemon_asks_for_is_no_hotplug_event() {
+    // A holder port's death: every EDID is read again, as after a hotplug event.
+    let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
+    r.run();
+    r.sig.rescan();
+    r.run_at(10);
+    assert_eq!(edid_reads(&r), 4);
+    // but it doesn't vouch for the hotplug events: connect changes it follows are misses
+    let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
+    r.run();
+    two_connect_changes(&mut r, Signals::rescan);
+    assert!(r.host.logged(Level::Warn, NO_HOTPLUG_EVENT));
+}
+
 /// Runs the engine from `from` as the daemon's loop does, at each time it asks for, through
 /// `to`; returns the time of the next run.
 fn run_through(r: &mut Rig, from: u64, to: u64) -> u64 {

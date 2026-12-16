@@ -13,8 +13,9 @@
 //!   assumed to come with one of the two, and then everything is re-queried.
 //! - Which displays were probed ([`super::tunnel::probe`], CEC-capable or
 //!   not), each with a hash of the EDID RM had cached at the time. A display
-//!   is probed again when it is new, after a hotplug notification, a resume or
-//!   a connect mask change, or when its EDID changed: a cable swap that somehow
+//!   is probed again when it is new, after a hotplug notification, a resume, a
+//!   rescan the daemon asks for ([`GpuDisplays::forget`]) or a connect mask
+//!   change, or when its EDID changed: a cable swap that somehow
 //!   came without a notification. Reading RM's cached EDID (`GET_EDID_V2`,
 //!   `COPY_CACHE_YES`) costs an RM call but no AUX traffic, so known non-CEC
 //!   monitors stay off the AUX bus between real changes.
@@ -23,17 +24,18 @@
 //!   without a notification or a connect mask change, so a display probed
 //!   since the last of those needs no EDID read at all
 //!   ([`GpuDisplays::edid_unchanged`]). It stops counting as working after
-//!   [`HOTPLUG_MAX_MISSES`] connect mask changes in a row that came without a
-//!   notification (a change after a notification resets the count; a change
-//!   across a resume counts neither way); there is no way back, and the
-//!   EDID is then read at every scan, as on a GPU without the notification.
+//!   [`HOTPLUG_MAX_MISSES`] connect mask changes that came without a
+//!   notification, with no notification in between (each notification resets
+//!   the count; a change across a resume counts neither way, and the daemon's
+//!   own rescans are no notification); there is no way back, and the EDID is
+//!   then read at every scan, as on a GPU without the notification.
 //! - Registered adapters are not probed periodically either: the pump's reads
 //!   already show they are there.
 
-/// Connect mask changes in a row without a hotplug notification after which
-/// the GPU's notification no longer counts as working. Two, not one: the
-/// notification may reach the engine just after a scan read the new connect
-/// state (a race of a few ms against the 5 s scan).
+/// Connect mask changes without a hotplug notification, and no notification
+/// in between, after which the GPU's notification no longer counts as
+/// working. Two, not one: the notification may reach the engine just after a
+/// scan read the new connect state (a race of a few ms against the 5 s scan).
 pub(crate) const HOTPLUG_MAX_MISSES: u8 = 2;
 
 /// Display ids are one bit each of a `u32`.
@@ -112,22 +114,27 @@ impl GpuDisplays {
         self.hotplug
     }
 
-    /// A hotplug notification (of any GPU): query the display list again and
-    /// probe every display again.
+    /// An RM hotplug notification (of any GPU): as [`GpuDisplays::forget`];
+    /// the notification works, so the connect changes it didn't announce (it
+    /// may come just after a scan read the change) start counting again from
+    /// zero, and a change the next scan reads is no miss.
     pub(crate) fn hotplug(&mut self) {
         self.forget();
         self.notified = true;
+        self.hotplug_misses = 0;
     }
 
-    /// The system resumed: as [`GpuDisplays::hotplug`], and a connect mask
+    /// The system resumed: as [`GpuDisplays::forget`], and a connect mask
     /// change across the sleep says nothing about the notification.
     pub(crate) fn resumed(&mut self) {
         self.forget();
         self.connected = None;
     }
 
-    /// Query the display list again and probe every display again.
-    fn forget(&mut self) {
+    /// Query the display list again and probe every display again (a rescan
+    /// the daemon asks for, a connect mask change). No hotplug notification:
+    /// a connect change the next scan reads still counts as a miss.
+    pub(crate) fn forget(&mut self) {
         self.list = None;
         self.supported = None;
         self.probed = 0;
@@ -151,13 +158,9 @@ impl GpuDisplays {
     /// [`GpuDisplays::set_list`]. Call it once per scan with the mask it read:
     /// it also counts the changes that came without a hotplug notification.
     pub(crate) fn dp_displays(&mut self, connected: u32) -> Option<u32> {
-        if self.connected.is_some_and(|c| c != connected) {
-            if self.notified {
-                self.hotplug_misses = 0;
-            } else if self.hotplug {
-                self.hotplug_misses += 1;
-                self.hotplug = self.hotplug_misses < HOTPLUG_MAX_MISSES;
-            }
+        if self.connected.is_some_and(|c| c != connected) && !self.notified && self.hotplug {
+            self.hotplug_misses += 1;
+            self.hotplug = self.hotplug_misses < HOTPLUG_MAX_MISSES;
         }
         self.connected = Some(connected);
         self.notified = false;
