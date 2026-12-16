@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # The Rust daemon and every host test, through cargo (design docs/reports/oo-design-76859d7.md
-# §8.2). The workspace has no dependencies, so --locked --offline always works. The kernel
-# module builds with kmod/Makefile.
+# §8.2). The workspace has no dependencies, so --locked --offline always works. There is no
+# kernel part.
 #   make          build/nvidia-dp-cecd, dynamically linked (glibc)
 #   make static   build/nvidia-dp-cecd, static (musl; needs that rustup target or rust-musl)
 #   make test     every host test, warnings as errors
-#   make vmtest   the port holder in VMs (build/nvidia-dp-cecd): the host kernel, a debug
-#                 kernel, Debian 6.12, Ubuntu 5.15 (tests/vm/README.md)
+#   make vmtest   builds the daemon, then runs the holder's two VM suites on the host kernel,
+#                 a debug kernel, Debian 6.12 and Ubuntu 5.15: the main suite (the real
+#                 holder, a fake daemon and bus) and the systemd suite (packaging/'s units)
+#                 (tests/vm/README.md)
 CARGO      ?= cargo
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 MUSL       := $(shell uname -m)-unknown-linux-musl

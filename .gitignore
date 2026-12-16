@@ -1,13 +1,6 @@
 /build/
-*.o
-*.ko
-*.mod*
-.*.cmd
-Module.symvers
-modules.order
 __pycache__/
 target/
-.*.d
 # makepkg in packaging/
 /packaging/src/
 /packaging/pkg/
