@@ -560,6 +560,9 @@ uninstall_all() {
 	remove "$DIR"
 	! daemon_outside || remove "$DAEMON"
 	priv systemctl daemon-reload
+	# a unit that had failed (the daemon's exit 2 without a GPU) stays listed,
+	# not-found, until its failed state is reset
+	priv systemctl reset-failed 'nvidia-dp-cec*'
 	priv modprobe -r pulse8-cec serport ||
 		say "pulse8-cec or serport stays loaded (in use, or not loaded) until reboot"
 	finish "removed $NAME"
