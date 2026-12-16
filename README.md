@@ -117,11 +117,12 @@ with cecd claiming its logical address on the new `/dev/cec0`; daemon
 restarts and a daemon-only upgrade on the same `/dev/cec0`; holder
 restarts; suspends with the resume barrier and the TV wake sent after
 each, and the logical address back after a suspend with the TV in
-standby; idle CPU equal to the kernel-module version; no kernel warning.
+standby; Steam's "Sleep when turning off the TV" and the wake that
+follows; the TV remote's keys and TV volume; no kernel warning.
 
-Not tested on hardware: round-trip times; the TV remote's keys and TV
-volume through Steam; HDMI replug; several HDMI displays; suspend through
-`nvidia-suspend.service`; the Arch package on a machine; other
+Not tested on hardware: round-trip times; the idle cost (about 24 RM calls
+per minute in the host tests); HDMI replug; several HDMI displays; suspend
+through `nvidia-suspend.service`; the Arch package on a machine; other
 distributions; the closed driver; drivers 535–550; more than one GPU;
 `cec-compliance`; long-running use; adapters without DisplayPort IRQ
 events (polling).

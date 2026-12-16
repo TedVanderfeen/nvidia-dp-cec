@@ -395,6 +395,16 @@ the adapters of that GPU; an unknown handle polls every adapter. OS events
 carry no display id (F16), so with several CEC displays on one GPU each IRQ
 polls all of them.
 
+**Hotplug events:** RM's hotplug notification runs the engine at once: it
+rescans every GPU with the caches forgotten (every EDID read, every display
+probed again), and polls and checks every enabled adapter, because an
+adapter that lost its tunneling state raises no DP IRQ. The notification
+counts as working only for the GPU its handle names (every GPU for an
+unknown handle). While a GPU's notifications work, the 5 s rescans read no
+EDID of a display they already probed; two connect changes in a row that no
+notification followed stop that for the GPU, with one warning. A holder
+port's death asks for the same rescan, but counts as no notification.
+
 **RM calls** are counted by kind (AUX, connect state, EDID, other); `run -v`
 logs the last minute's when the loop wakes after a minute.
 
@@ -446,7 +456,7 @@ The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 |`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm (rewrite the tunneling control `0x3001` and the mask `0x300E` when the adapter reset them), idle (tunneling off, mask broadcast-only), the capability probe, and the transmit results `TX_OK`, `TX_NACK`, `TX_ERROR`|
 |`edid.rs`|Physical address and manufacturer from the EDID|
 |`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 5 s safety poll that also checks the tunneling control and mask (1 s without IRQ events), a check at once after an RM hotplug event or a resume, a 5 s rescan, a 2 s transmit timeout, which GPUs' adapters an IRQ polls, and coalescing|
-|`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
+|`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again; no `GET_EDID_V2` for an unchanged display while the GPU's hotplug events work, and two connect changes in a row without one stop trusting them for that GPU (logged once)|
 |`rm/`|`RmCall`, `RmClient` (with the GPUs card info lists, `Card`), the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs with a display, set up once at the start)|
 |`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the inputs from the event loop|
 
