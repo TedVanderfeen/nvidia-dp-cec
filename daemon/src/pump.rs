@@ -175,8 +175,8 @@ impl Pump {
         self.last_check.map_or(0, |t| t + every)
     }
 
-    /// Rescan at `at` (absolute ms) at the latest, e.g. while an adapter waits
-    /// for its DRM connector. Call it after [`Pump::begin`] in a run that
+    /// Rescan at `at` (absolute ms) at the latest: a missing display's
+    /// unregister deadline. Call it after [`Pump::begin`] in a run that
     /// scanned, which sets the regular rescan.
     pub(crate) fn scan_by(&mut self, at: u64) {
         self.next_scan = self.next_scan.min(at);

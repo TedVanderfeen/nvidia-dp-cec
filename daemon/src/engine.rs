@@ -324,11 +324,11 @@ impl<R: RmClient> Engine<R> {
                 continue;
             };
             let who = Who { pci: gpu.pci(), display_id: a.display_id };
-            let signalled = irqs & (1 << a.gpu) != 0;
+            let signalled = irqs & gpu_bits(a.gpu) != 0;
             // This run's scan found the display disconnected: its AUX fails, and the framework
             // has yet to disable the adapter (the table just took its physical address), so no
             // poll in this run.
-            let just_gone = !a.reported && scanned & (1 << a.gpu) != 0;
+            let just_gone = !a.reported && scanned & gpu_bits(a.gpu) != 0;
             if just_gone {
                 a.io.forget_poll_errors();
             }
@@ -381,7 +381,7 @@ impl<R: RmClient> Engine<R> {
             let Ok(dp) = dp else {
                 continue;
             };
-            scanned |= 1 << gi;
+            scanned |= gpu_bits(gi);
             let pci = gpu.pci();
             for bit in 0..scan::DISPLAY_BITS {
                 let display_id = 1u32 << bit;
@@ -578,7 +578,7 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
         Request::Enable(on) => {
             // `ctl` is the state the framework asked for, recorded before the write and kept when
             // the write fails (an unplugged cable: EIO): the state check ([`tunnel::service`])
-            // rewrites it once the adapter can be reached and doesn't match (the re-arm, F61).
+            // rewrites it once the adapter can be reached and doesn't match (the re-arm).
             // Polling meanwhile fails, which the run of poll errors reports once.
             io.ctl.enabled = on;
             io.clock.state_written(host.now_ms());

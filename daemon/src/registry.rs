@@ -82,15 +82,12 @@ pub(crate) struct Adapter {
     pub(crate) handle: Option<u8>,
     /// Tunnelling state the framework asked for; fresh per registration.
     pub(crate) io: AdapterIo,
-    /// The display's last report.
-    facts: DisplayFacts,
     /// Its name in the logs.
     name: [u8; NAME_LEN],
     /// Physical address last given to the framework.
     pa: u16,
     slot: Slot,
-    /// The last registration failed with this negative errno, logged; cleared once a port is
-    /// attached.
+    /// The last registration failed with this errno, logged; cleared once a port is attached.
     failed: Option<i32>,
     /// The holder's sequence number of the transmit on the bus, whose result goes back as `T`;
     /// None when no result is owed (none sent, or the holder cancelled it).
@@ -128,9 +125,9 @@ impl Adapter {
     }
 }
 
-/// A negative errno as text.
+/// An errno as text.
 fn errno_str(err: i32) -> io::Error {
-    io::Error::from_raw_os_error(err.saturating_neg())
+    io::Error::from_raw_os_error(err)
 }
 
 fn log_phys_addr<H: Host>(host: &H, name: &str, pa: u16, edid: &[u8]) {
@@ -192,7 +189,6 @@ impl Registry {
             reported: false,
             handle: None,
             io: AdapterIo::default(),
-            facts,
             name: [0; NAME_LEN],
             pa: PHYS_ADDR_INVALID,
             slot: Slot::default(),
@@ -211,11 +207,10 @@ impl Registry {
             return;
         };
         a.seen = true;
-        a.facts = facts;
         a.slot.seen();
         if a.handle.is_none() {
             // The engine reads the EDID of a display without a port.
-            self.register(i, edid.unwrap_or_default(), host);
+            self.register(i, &facts, edid.unwrap_or_default(), host);
         }
         let Self { adapters, link, .. } = self;
         let a = &mut adapters[i];
@@ -230,28 +225,27 @@ impl Registry {
         }
     }
 
-    /// Opens entry `i`'s port, named after the DRM connector showing `edid` if there is one, and
-    /// logs it (at Info for the first attempt, Debug for the retries after a failure); leaves it
-    /// unregistered when every handle is in use, logged once per errno.
-    fn register<H: Host>(&mut self, i: usize, edid: &[u8], host: &H) {
+    /// Opens entry `i`'s port for the display the scan reported as `d`, named after the DRM
+    /// connector showing `edid` if there is one, and logs it (at Info for the first attempt, Debug
+    /// for the retries after a failure); leaves it unregistered when every handle is in use,
+    /// logged once per errno.
+    fn register<H: Host>(&mut self, i: usize, d: &DisplayFacts, edid: &[u8], host: &H) {
         let Self { adapters, link, drm, .. } = self;
         let a = &mut adapters[i];
-        let d = a.facts;
         let found = drm::find_connector(drm, d.pci, edid);
         let name = discover::adapter_name(found.as_ref().ok().map(|c| &c.name[..]), d.display_id);
-        let Some(handle) = link.open(&discover::adapter_key(&d)) else {
-            let err = -EMFILE;
-            if a.failed != Some(err) {
+        let Some(handle) = link.open(&discover::adapter_key(d)) else {
+            if a.failed != Some(EMFILE) {
                 host.log(
                     Level::Warn,
                     format_args!(
                         "GPU {} display {:#x}: registering the CEC adapter failed ({}); trying again at a later scan",
                         d.pci,
                         d.display_id,
-                        errno_str(err)
+                        errno_str(EMFILE)
                     ),
                 );
-                a.failed = Some(err);
+                a.failed = Some(EMFILE);
             }
             return;
         };
@@ -438,7 +432,8 @@ impl Registry {
         let Some(h) = a.handle.take() else {
             return;
         };
-        let err = -errno.saturating_abs();
+        // The holder's errno, whatever its sign.
+        let err = errno.saturating_abs();
         if a.failed != Some(err) {
             host.log(
                 Level::Warn,
