@@ -23,19 +23,20 @@
 //! cached EDID of each, and a DPCD probe only when [`GpuDisplays::needs_probe`] says so. The EDID
 //! is not read while [`GpuDisplays::edid_unchanged`] holds (the GPU's hotplug notification works
 //! and nothing changed since the display's probe) and either the display has no CEC tunnelling,
-//! or the previous scan reported it and the port still services the adapter it got then (the
-//! port has its physical address). A display the previous scan missed (its GPU's scan failed) or
-//! reported without an adapter (registration pending or failed) has its EDID read. Every
-//! CEC-capable display goes to [`Registry::seen`] in every scan, then [`Registry::scan_done`]
-//! ends the scan and may ask for an earlier rescan (an unregister deadline). A display the scan
-//! no longer reports keeps being serviced while the table keeps its adapter (its unregister
-//! delay); its entry goes with that, or at once when it never had an adapter, and its display is
-//! probed again should a later scan list it. It is not polled in a run whose scan found it missing:
-//! its AUX fails there, and the framework's disable (after the table took the physical
-//! address) arrives only after the run. That run, like a disable, ends its run of poll errors
-//! without a recovery. With DP IRQ events the timed checks come with the rescans (both every
-//! 5 s, from the same start, a hotplug event or a resume), so a missing display is polled by
-//! IRQs and by checks a daemon-requested rescan moved apart from the scans.
+//! or the last scan of its GPU reported it and the port still services the adapter it got then
+//! (the port has its physical address). A display reported without an adapter (registration
+//! pending or failed) has its EDID read. Every CEC-capable display goes to [`Registry::seen`] in
+//! every scan, then [`Registry::scan_done`] ends the scan and may ask for an earlier rescan (an
+//! unregister deadline). A GPU whose display list can't be read leaves its displays' entries as
+//! they were: none is reported or found missing, and their adapters keep being polled. A display
+//! the scan no longer reports keeps being serviced while the table keeps its adapter (its
+//! unregister delay); its entry goes with that, or at once when it never had an adapter, and its
+//! display is probed again should a later scan list it. It is not polled in a run whose scan
+//! found it missing: its AUX fails there, and the framework's disable (after the table took the
+//! physical address) arrives only after the run. That run, like a disable, ends its run of poll
+//! errors without a recovery. With DP IRQ events the timed checks come with the rescans (both
+//! every 5 s, from the same start, a hotplug event or a resume), so a missing display is polled
+//! by IRQs and by checks a daemon-requested rescan moved apart from the scans.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -145,7 +146,7 @@ pub(crate) struct Signals {
 
 /// The bit of GPU index `gpu`; every bit for an index beyond them (`usize::MAX`: an RM event whose
 /// GPU is unknown).
-fn gpu_bits(gpu: usize) -> u32 {
+pub(crate) fn gpu_bits(gpu: usize) -> u32 {
     u32::try_from(gpu).ok().and_then(|g| 1u32.checked_shl(g)).unwrap_or(u32::MAX)
 }
 
@@ -425,7 +426,7 @@ impl<R: RmClient> Engine<R> {
                 g.unprobed(display_id);
             }
         };
-        if let Some(t) = reg.scan_done(now, forget, host) {
+        if let Some(t) = reg.scan_done(now, scanned, forget, host) {
             pump.scan_by(t);
         }
         scanned

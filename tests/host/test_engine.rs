@@ -926,12 +926,32 @@ fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
     r.run();
     r.enable(TV);
     r.run_at(10);
-    // The display list can't be read: TV is not seen, but not known to be gone either.
-    r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
+    r.got();
+    // The display list can't be read: TV is not seen, but not known to be gone either. Its
+    // adapter keeps its physical address and is polled.
+    let connect = system_ctrl_ids(620).1;
+    r.rm.fail(Op::Control(connect), 0x1f);
     r.sig.hotplug(0);
     let calls = r.dpcd(TV, |f| f.calls);
     r.run_at(20);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
+    assert_eq!(r.got(), []);
+    assert!(!r.host.logged(Level::Info, "display disconnected"));
+    // The next scan finds it as it was: nothing for the holder.
+    r.rm.heal(Op::Control(connect));
+    r.run_at(20 + RESCAN_MS);
+    assert_eq!(r.got(), []);
+}
+
+#[test]
+fn a_failed_scan_of_the_gpu_does_not_count_towards_the_unregister_delay() {
+    let mut r = Rig::with_delay(vec![cec_display(TV)], Some(0));
+    r.run();
+    r.got();
+    r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
+    r.run_at(RESCAN_MS);
+    assert_eq!(r.got(), []);
+    assert_eq!(r.handle(TV), 1);
 }
 
 #[test]
@@ -977,7 +997,7 @@ fn with_hotplug_events_unchanged_displays_have_no_edid_read() {
 }
 
 #[test]
-fn a_display_without_a_port_or_missed_by_a_scan_has_its_edid_read() {
+fn a_display_without_a_port_has_its_edid_read() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     assert_eq!(edid_reads(&r), 1);
@@ -990,17 +1010,6 @@ fn a_display_without_a_port_or_missed_by_a_scan_has_its_edid_read() {
     // registered: the scan after is the first without a read
     r.run_at(2 * RESCAN_MS);
     assert_eq!(edid_reads(&r), 2);
-    // a scan whose GPU failed sees nothing (the table invalidates the physical address): the
-    // next reads the EDID again
-    let connect = system_ctrl_ids(620).1;
-    r.rm.fail(Op::Control(connect), 0x1f);
-    r.run_at(3 * RESCAN_MS);
-    r.rm.heal(Op::Control(connect));
-    r.run_at(4 * RESCAN_MS);
-    assert_eq!(edid_reads(&r), 3);
-    assert_eq!(r.got(), [sent(2, Msg::PhysAddr { pa: INVALID }), sent(2, Msg::PhysAddr { pa: PA })]);
-    r.run_at(5 * RESCAN_MS);
-    assert_eq!(edid_reads(&r), 3);
 }
 
 #[test]

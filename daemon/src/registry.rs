@@ -49,7 +49,7 @@ use crate::cmd::strerror;
 use crate::discover::{self, name_str, Slot, NAME_LEN, PHYS_ADDR_INVALID};
 use crate::drm;
 use crate::edid;
-use crate::engine::{adapter_release, adapter_request, adapter_transmit, AdapterIo, DisplayFacts, Request, Signals};
+use crate::engine::{adapter_release, adapter_request, adapter_transmit, gpu_bits, AdapterIo, DisplayFacts, Request, Signals};
 use crate::holder_link::{Event, HolderLink};
 use crate::holder_proto::{Msg, TxStatus};
 use crate::host::{Host, Level, PhysAddr};
@@ -75,7 +75,7 @@ pub(crate) struct Adapter {
     pub(crate) probe: Probe,
     /// Reported in the current scan.
     seen: bool,
-    /// Reported in the last scan done ([`Registry::scan_done`]).
+    /// Reported in the last scan done ([`Registry::scan_done`]) that read its GPU's displays.
     pub(crate) reported: bool,
     /// The holder's handle of the display's port; None while it is not registered.
     pub(crate) handle: Option<u8>,
@@ -303,17 +303,28 @@ impl Registry {
         a.tx_seq = None;
     }
 
-    /// End of a scan at `now`: the physical address of displays the scan did not report becomes
-    /// invalid, and those [`Slot::missing`] says are gone leave the table, their ports closed
-    /// (no idle: the display is gone), each passed to `forget` (GPU index, display id); the
-    /// others' `reported` says whether this scan reported them. Returns when to scan next at the
-    /// latest: the earliest unregister deadline of the displays still missing
-    /// ([`Slot::unregister_at`]); None when nothing waits.
-    pub(crate) fn scan_done<H: Host>(&mut self, now: u64, mut forget: impl FnMut(usize, u32), host: &H) -> Option<u64> {
+    /// End of a scan at `now` that read the displays of the GPUs in `scanned` (one bit per
+    /// index): the physical address of displays the scan did not report becomes invalid, and
+    /// those [`Slot::missing`] says are gone leave the table, their ports closed (no idle: the
+    /// display is gone), each passed to `forget` (GPU index, display id); the others' `reported`
+    /// says whether this scan reported them. The entries of the other GPUs stay as they were:
+    /// their displays are not known to be gone, and the next scan of their GPU tells. Returns
+    /// when to scan next at the latest: the earliest unregister deadline of the displays still
+    /// missing ([`Slot::unregister_at`]); None when nothing waits.
+    pub(crate) fn scan_done<H: Host>(
+        &mut self,
+        now: u64,
+        scanned: u32,
+        mut forget: impl FnMut(usize, u32),
+        host: &H,
+    ) -> Option<u64> {
         let Self { adapters, link, unregister_delay, .. } = self;
         let delay = *unregister_delay;
         let mut by: Option<u64> = None;
         adapters.retain_mut(|a| {
+            if scanned & gpu_bits(a.gpu) == 0 {
+                return true;
+            }
             a.reported = core::mem::take(&mut a.seen);
             if a.reported {
                 return true;

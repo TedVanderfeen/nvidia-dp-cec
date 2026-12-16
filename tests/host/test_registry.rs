@@ -88,9 +88,15 @@ impl Table {
         self.reg.adapters[i].handle
     }
 
+    /// The end of a scan at `now` that read every GPU's displays.
     fn scan_done(&mut self, now: u64) -> Option<u64> {
+        self.scan_done_of(now, u32::MAX)
+    }
+
+    /// The end of a scan at `now` that read the displays of the GPUs in `scanned`.
+    fn scan_done_of(&mut self, now: u64, scanned: u32) -> Option<u64> {
         let forgotten = &mut self.forgotten;
-        self.reg.scan_done(now, |gpu, id| forgotten.push((gpu, id)), &self.host)
+        self.reg.scan_done(now, scanned, |gpu, id| forgotten.push((gpu, id)), &self.host)
     }
 
     /// What the daemon sent the holder since the last call.
@@ -478,6 +484,29 @@ fn only_entries_with_a_port_are_registered() {
     let handles: Vec<Option<u8>> = t.reg.adapters.iter().map(|a| a.handle).collect();
     assert_eq!(handles, [Some(1)]);
     assert_eq!(t.forgotten, [(0, 0x200), (1, 0x100)]);
+}
+
+#[test]
+fn a_scan_that_could_not_read_a_gpu_leaves_its_displays_as_they_were() {
+    // No unregister delay: a display a scan misses loses its port at once.
+    let mut t = Table::with_delay(Some(0));
+    let e = edid(0x1000);
+    assert_eq!(t.seen(0, &facts(PCI, 0x100), Some(&e)), Some(1));
+    assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(2));
+    assert_eq!(t.seen(1, &facts(PCI2, 0x200), Some(&e)), Some(3));
+    t.scan_done(0);
+    t.got();
+    // GPU 1's display 0x200 goes missing.
+    assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(2));
+    t.scan_done_of(500, 0b10);
+    assert_eq!(t.got(), [sent(3, Msg::PhysAddr { pa: INVALID }), sent(3, Msg::Close)]);
+    // Only GPU 0's display list was read: GPU 1's display keeps its port and address.
+    assert_eq!(t.seen(0, &facts(PCI, 0x100), Some(&e)), Some(1));
+    assert_eq!(t.scan_done_of(1_000, 0b01), None);
+    assert_eq!(t.got(), []);
+    assert_eq!(t.handle(1, 0x100), Some(2));
+    assert!(t.reg.adapters[t.reg.position(1, 0x100).unwrap()].reported);
+    assert_eq!(t.forgotten, [(1, 0x200)]);
 }
 
 #[test]
