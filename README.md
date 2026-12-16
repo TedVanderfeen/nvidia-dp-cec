@@ -106,21 +106,26 @@ dongle and the daemon; the VM test (`make vmtest`,
 [`tests/vm/README.md`](tests/vm/README.md)) runs the holder against the
 kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 `cec-client`, and both units under systemd, on four kernels from Ubuntu
-22.04's 5.15 to 7.3. Neither needs a GPU. This version has not yet run on
-the test rig: RTX 5060, open driver 620.85.02 with
-`NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 (kernel 7.2.15),
-Chrontel CH7218 adapter, TCL TV.
+22.04's 5.15 to 7.3. Neither needs a GPU.
 
-Not tested on hardware: install, update, migration from the kernel-module
-version and uninstall with `install.sh`; both units confined; daemon and
-holder restarts; suspend and resume with the resume barrier, and the TV
-wake after it; the logical address after a suspend with the TV in standby;
-round-trip times and idle CPU; the TV remote's keys and TV volume through
-Steam; HDMI replug; several HDMI displays; suspend through
-`nvidia-suspend.service`; the Arch package on a machine; other
-distributions; the closed driver; drivers 535–550; more than one GPU;
-`cec-compliance`; long-running use; adapters without DisplayPort IRQ events
-(polling).
+On the test rig (RTX 5060, open driver 620.85.02 with
+`NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 with kernel 7.2.15,
+Chrontel CH7218 adapter, TCL TV) it passed: migration from the
+kernel-module version, uninstall and re-install with `install.sh`; both
+units confined with no denials; daemon restarts and a daemon-only upgrade
+on the same `/dev/cec0`; holder restarts; five suspends with the resume
+barrier and the TV wake sent after each, and the logical address back
+after a suspend with the TV in standby; idle CPU equal to the
+kernel-module version; no kernel warning. The holder's barrier after a
+suspend and its detection of consumers the node watch missed came later
+and have not yet run there.
+
+Not tested on hardware: starting at boot; round-trip times; the TV
+remote's keys and TV volume through Steam; HDMI replug; several HDMI
+displays; suspend through `nvidia-suspend.service`; the Arch package on a
+machine; other distributions; the closed driver; drivers 535–550; more
+than one GPU; `cec-compliance`; long-running use; adapters without
+DisplayPort IRQ events (polling).
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).

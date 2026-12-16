@@ -136,6 +136,14 @@ directly.
   worker uses that fd. It is closed with its watch at a port death and when
   the port goes, because an open fd keeps the old adapter's minor, and the
   re-created adapter would come back as `/dev/cec1` instead of `/dev/cec0`.
+- **Consumers the watch missed:** cecd or libcec can open a new node between
+  its creation and the holder's watch. `pulse8-cec` sends `SET_CONTROLLED 1`
+  or a non-zero `SET_ACK_MASK` only when a consumer configures the adapter
+  (logical addresses or monitor-all; the holder's PA ioctl claims nothing),
+  so a port whose adapter was configured since its last death counts as
+  having a consumer at the next death, and that configuration counts as the
+  new node's first open for the barrier. The mark stays until the death:
+  the dying adapter unconfigures itself through the pty first.
 - **Transmits:** `pulse8-cec`'s per-byte commands become one frame at
   `TRANSMIT_EOM`, sent to the daemon as `X seq bcast frame`. The daemon's
   result becomes `TRANSMIT_SUCCEEDED`, `TRANSMIT_FAILED_ACK` or
@@ -175,7 +183,9 @@ Protocol 1.0.
   role `D` (the daemon), `B` (the resume barrier) or `S` (`status`). The
   holder answers `H` with its own version and its 8-byte build id. A
   different major closes the connection. The hello's leading bytes never
-  change across majors.
+  change across majors. The daemon waits 2 s for the answer in all, one
+  deadline across its reads, so a holder that sends a byte at a time can't
+  stretch it; no answer is exit 4.
 
 |Direction|Kind|Payload|Meaning|
 |---|---|---|---|
@@ -251,8 +261,26 @@ once without a holder. The holder answers:
 |A new node nobody opened within 300 ms|After those 300 ms|
 |Otherwise|1.5 s after `W`|
 
+"Died" and "opened" include what the holder hasn't seen yet when `W`
+arrives:
+
+- **After a suspend:** the holder compares `CLOCK_BOOTTIME` −
+  `CLOCK_MONOTONIC` after every `poll()`; when it grew by at least 1 s
+  (`sys::RESUME_GAP_MS`), every port live at that moment is due to die, and
+  the barrier waits, within its 1.5 s cap, until each of them has died,
+  because a reader's wake can reach the main thread after the barrier's `W`.
+  Then the rules above apply.
+- **Without a suspend seen** (a shorter sleep or a freeze without one): when
+  one port died and others are still live, the barrier waits 100 ms
+  (`BARRIER_GRACE_MS`) for their deaths before applying the rules.
+- **Opened:** an `IN_OPEN` from another process, or the new adapter
+  configured by a consumer (`SET_CONTROLLED 1` or a non-zero ack mask, as
+  [above](#the-holder)).
+
 The 20 ms cover cecd's step from opening the node to subscribing that
-device's task to `PrepareForSleep`. The holder logs one line per barrier
+device's task to `PrepareForSleep`. On the rig cecd took about 160 ms from
+finding the node to publishing its D-Bus object, but it subscribes before it
+publishes, and every wake went out (F99). The holder logs one line per barrier
 with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
 after the resume, so the barrier then answers at once in the normal case; it
@@ -291,10 +319,12 @@ send.
   running holder's (D42); otherwise only the daemon restarts, when its unit
   or the binary changed, and `/dev/cecN` stays. Changed units are compared
   against a copy taken before the install (`restart.sh save-units` on
-  SteamOS, the scriptlet's `pre_upgrade` on Arch). The
-  build id is `daemon/build.rs`'s 64-bit FNV-1a hash of `holder.rs`,
-  `holder_proto.rs`, `pulse8.rs` and `sys.rs`; `nvidia-dp-cecd status` prints
-  the running holder's and the binary's:
+  SteamOS, the scriptlet's `pre_upgrade` on Arch). The build id is
+  `daemon/build.rs`'s 64-bit FNV-1a hash of every file `hold` is built from:
+  `main.rs` (the dispatch), `holder.rs`, `holder_proto.rs`, `pulse8.rs`,
+  `sys.rs`, `host.rs`, `exit.rs`, `shared/host.rs`, the crate's
+  `Cargo.toml` and the workspace's (the release profile);
+  `nvidia-dp-cecd status` prints the running holder's and the binary's:
 
   ```
   holder protocol 1.0 build <16 hex digits>
@@ -567,7 +597,9 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   transmit failed at disconnect, `K` for a replaced transmit, `K` before `D`
   at a death, the kept fd's lifecycle, the seat gate and the daemon gate with
   their generations and races, a close during a gate, orphans, every barrier
-  row, the status lines, no deadline at idle;
+  row, the barrier after a suspend (a `W` before the death, deaths split
+  around the `W`) and its grace without one, a consumer known by its
+  configuration, the status lines, no deadline at idle;
 - the protocol (`test_holder_proto.rs`): every kind both ways, partial reads
   at every byte boundary, bad `len`, unknown kinds, malformed payloads, the
   hello's major across versions, the bounded buffer against writers that
@@ -575,9 +607,9 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
 - the emulator (`test_pulse8.rs`): command sequences from rig logs replayed
   byte for byte, framing and escapes, one result per transmit, broadcast
   NACK, late results, the sysfs match of a `cecN` to its pts tag;
-- the daemon's end (`test_holder_link.rs`): the hello and its exit codes,
-  handles, a `K` before or while a transmit is taken, `U gen` only after an
-  RM call returned after the `D`, the output cap;
+- the daemon's end (`test_holder_link.rs`): the hello, its one deadline and
+  its exit codes, handles, a `K` before or while a transmit is taken, `U gen`
+  only after an RM call returned after the `D`, the output cap;
 - the registry (`test_registry.rs`, `test_discover.rs`): registration in the
   scan that finds a display, never again for a connector, names, keys,
   physical addresses, the holder's `F` retried with one log line, the

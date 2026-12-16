@@ -49,11 +49,14 @@ invariants:
   (bytes appended to the hello, kinds the other end skips after the hello);
   anything else bumps the major, which makes the daemon exit 3 and the
   installer restart the holder. The hello's leading bytes never change.
-- **The holder's build id** (`daemon/build.rs`, D42) hashes `holder.rs`,
-  `holder_proto.rs`, `pulse8.rs` and `sys.rs`; installers restart the holder
-  (re-creating every `/dev/cecN`) only when it or the protocol major changed.
-  Keep holder code in those files, and keep daemon-only code out of them
-  except `sys.rs`.
+- **The holder's build id** (`daemon/build.rs`, D42) hashes every file
+  `hold` is built from: `main.rs`, `holder.rs`, `holder_proto.rs`,
+  `pulse8.rs`, `sys.rs`, `host.rs`, `exit.rs`, `shared/host.rs` and both
+  `Cargo.toml`. Installers restart the holder (re-creating every
+  `/dev/cecN`) only when it, the protocol major or the holder's unit
+  changed. Keep holder code in those files, keep daemon-only code out of
+  them except `main.rs`'s dispatch and `sys.rs`, and add a file to
+  `HOLDER_SOURCES` when `hold` starts using it.
 - **One implementation per behaviour** (D23):
   - AUX, tunneling, EDID, pump, scan, RM display logic and the engine live
     once in `shared/`, which the daemon and the host tests include by
