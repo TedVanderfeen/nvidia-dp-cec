@@ -239,6 +239,7 @@ stage() {
 	done
 	install -m 0644 "$PACKAGING/90-nvidia-dp-cec-volume.conf" "$d/share/"
 	printf '%s\n' "$VERSION" >"$d/version"
+	chmod 0644 "$d/version"
 	sed "s|@LIBDIR@|$DIR/lib|g" "$PACKAGING/nvidia-dp-cec-volume@.service" >"$u/nvidia-dp-cec-volume@.service"
 	# the daemon lives under /home, which both units otherwise hide: only
 	# this tree is made visible, read-only
@@ -260,10 +261,11 @@ stage() {
 }
 
 # replace_files FROM TO: each file below FROM to the same path below TO, as
-# root: copied to NAME.new beside it, then renamed over NAME, so NAME is
-# never missing (a holder or daemon start, or the resume barrier, in between
-# runs the old binary or the new one). The running holder and daemon keep
-# the replaced binary, which restart.sh sees as deleted.
+# root, with its staged mode: copied to NAME.new beside it, then renamed
+# over NAME, so NAME is never missing (a holder or daemon start, or the
+# resume barrier, in between runs the old binary or the new one). The
+# running holder and daemon keep the replaced binary, which restart.sh sees
+# as deleted.
 replace_files() {
 	local from=$1 to=$2 f
 	while IFS= read -r -d '' f; do
@@ -271,7 +273,7 @@ replace_files() {
 		if [ -d "$from$f" ]; then
 			[ -d "$to$f" ] || priv install -d -m 0755 -o root -g root "$to$f"
 		else
-			priv cp --no-preserve=ownership "$from$f" "$to$f.new"
+			priv cp --preserve=mode --no-preserve=ownership "$from$f" "$to$f.new"
 			priv mv -f "$to$f.new" "$to$f"
 		fi
 	done < <(find "$from" -mindepth 1 \( -type d -o -type f \) -print0)

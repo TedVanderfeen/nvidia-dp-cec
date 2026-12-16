@@ -54,10 +54,13 @@ post_install() {
 
 # The installed units and drop-ins before the upgrade, for the hook's
 # restart.sh if-changed (what its save-units does; the installed restart.sh
-# is still the old package's). A copy no hook has read yet stays.
+# is still the old package's). A copy no hook has read yet stays. None from
+# the C-module package: post_upgrade starts these units (or the hook does,
+# after unloading its module), so the hook must not restart them as
+# changed; its binary-replaced check still restarts a daemon left running.
 pre_upgrade() {
 	local d=/run/nvidia-dp-cec-units u=/usr/lib/systemd/system f
-	_booted && [ ! -e $d ] || return 0
+	_booted && [ ! -e $d ] && [ "$(vercmp "$2" $_first_serport)" -ge 0 ] || return 0
 	mkdir -m 0700 $d
 	for f in nvidia-dp-cec-holder.service nvidia-dp-cecd.service nvidia-dp-cec-volume@.service \
 		systemd-suspend.service.d/90-nvidia-dp-cec.conf \

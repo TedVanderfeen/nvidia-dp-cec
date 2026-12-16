@@ -195,8 +195,9 @@ save_units() {
 	done
 }
 
-# changed_units: the unit_files the install changed, added or removed; none
-# without a copy from before the install
+# changed_units: the unit_files the install changed or removed; none without
+# a copy from before the install. An added one is no change: nothing runs
+# from it yet (a first install; reload_if_needed covers its daemon-reload)
 changed_units() {
 	local f old new
 	if [ "$DRY_RUN" = 1 ] && [ -n "${NVDPCEC_DRY_UNITS-}" ]; then
@@ -207,10 +208,9 @@ changed_units() {
 		return 0
 	fi
 	for f in $(unit_files); do
-		if [ -e "$old/$f" ] && [ -e "$new/$f" ]; then
+		[ -e "$old/$f" ] || continue
+		if [ -e "$new/$f" ]; then
 			[ "$(sha256sum <"$old/$f")" != "$(sha256sum <"$new/$f")" ] || continue
-		elif [ ! -e "$old/$f" ] && [ ! -e "$new/$f" ]; then
-			continue
 		fi
 		printf '%s\n' "$f"
 	done
@@ -221,8 +221,8 @@ unit_changed() {
 	grep -qxF "$1" <<<"$CHANGED"
 }
 
-# reload_if_needed: daemon-reload when systemd has not read the changed
-# files yet (on Arch systemd's own hook has, before this one; install.sh
+# reload_if_needed: daemon-reload when systemd has not read the installed
+# units yet (on Arch systemd's own hook has, before this one; install.sh
 # reloads before if-changed)
 reload_if_needed() {
 	local need
@@ -311,10 +311,8 @@ if_changed() {
 	if [ -d /sys/module/$LEGACY_MODNAME ] && [ -z "${NVDPCEC_DRY_UNLOADED-}" ]; then
 		unload_module
 	fi
-	if [ -n "$CHANGED" ]; then
-		say "changed units and drop-ins: ${CHANGED//$'\n'/ }"
-		reload_if_needed
-	fi
+	[ -z "$CHANGED" ] || say "changed units and drop-ins: ${CHANGED//$'\n'/ }"
+	reload_if_needed
 	if unit_changed "$HOLDER_UNIT"; then
 		say "restarting $HOLDER_UNIT if running (its unit changed): every /dev/cecN is re-created"
 		run systemctl try-restart "$HOLDER_UNIT"
