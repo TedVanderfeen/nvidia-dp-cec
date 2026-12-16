@@ -26,7 +26,7 @@ use crate::host::{log, UserHost};
 use crate::shared::attach::MAX_GPUS;
 use crate::shared::host::{Host, Level, PciAddr};
 use crate::shared::rm::abi::{Nvos00Params, Nvos54Params, Nvos64Params, RmParams, NV_OK};
-use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
+use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient, EINTR};
 use crate::shared::uapi::{ioc, IOC_READ, IOC_WRITE};
 use crate::sys;
 use crate::version::driver_version;
@@ -625,7 +625,11 @@ impl RmClient for IoctlRm {
             return Err(-19); // -ENODEV: not a listed GPU.
         };
         let path = format!("/dev/nvidia{}", self.minors[i]);
-        let errno = |e: &io::Error| -e.raw_os_error().unwrap_or(5);
+        let errno = |e: &io::Error| match e.kind() {
+            // A stop request ended the wait for the node.
+            io::ErrorKind::Interrupted => -EINTR,
+            _ => -e.raw_os_error().unwrap_or(5),
+        };
         let mut wait = self.wait.get();
         let dev = wait.open(&self.host, &sys::terminated, &path, || OpenOptions::new().read(true).write(true).open(&path));
         self.wait.set(wait);

@@ -28,6 +28,8 @@ pub(crate) struct Attach {
     /// The GPUs it set up, as indices into [`Session::gpus`].
     pub(crate) added: Range<usize>,
     /// What to log about waiting for GPUs. [`Note::CheckFailed`] is logged by `attach` itself.
+    /// None when a stop request ended a GPU's set-up ([`super::RmClient::open_gpu`]'s `-EINTR`):
+    /// that GPU stays untried and the ones after it are not tried.
     pub(crate) note: Option<Note>,
 }
 
@@ -89,7 +91,9 @@ impl<R: RmClient> Session<R> {
         if let Ok(n) = listed {
             for &gpu_id in &ids[..n.min(MAX_GPUS)] {
                 if watch.is_new(gpu_id) {
-                    let usable = self.add_gpu(gpu_id, host);
+                    let Some(usable) = self.add_gpu(gpu_id, host) else {
+                        return Attach { added: first..self.gpus().len(), note: None };
+                    };
                     watch.tried(gpu_id, usable);
                 }
             }
@@ -104,22 +108,24 @@ impl<R: RmClient> Session<R> {
         Attach { added: first..self.gpus().len(), note }
     }
 
-    /// Sets up GPU `gpu_id` and publishes it; whether it is usable (has a display).
-    fn add_gpu<H: Host>(&self, gpu_id: u32, host: &H) -> bool {
-        match self.setup_gpu(gpu_id, host) {
-            Ok(Some(gpu)) => match self.gpus.push(gpu) {
+    /// Sets up GPU `gpu_id` and publishes it; whether it is usable (has a display). None: a stop
+    /// request ended the set-up.
+    fn add_gpu<H: Host>(&self, gpu_id: u32, host: &H) -> Option<bool> {
+        Some(match self.setup_gpu(gpu_id, host) {
+            Ok(gpu) => match self.gpus.push(gpu) {
                 Ok(()) => true,
                 Err(mut gpu) => {
                     gpu.release(&self.rm);
                     false
                 }
             },
-            Ok(None) => false,
-            Err(()) => {
+            Err(NoGpu::NoDisplay) => false,
+            Err(NoGpu::Stopped) => return None,
+            Err(NoGpu::Failed) => {
                 host.log(Level::Warn, format_args!("GPU {:#x}: skipped", gpu_id));
                 false
             }
-        }
+        })
     }
 
     /// A client control that logs its failure.
@@ -133,17 +139,24 @@ impl<R: RmClient> Session<R> {
         Ok(())
     }
 
-    /// Opens one GPU and allocates its objects. `Ok(None)`: the GPU has no display (closed
-    /// again). Err: logged, the GPU is closed.
-    fn setup_gpu<H: Host>(&self, gpu_id: u32, host: &H) -> Result<Option<Gpu<R>>, ()> {
+    /// Opens one GPU and allocates its objects. Err: why there is no GPU; the GPU is closed, and
+    /// a failure logged.
+    fn setup_gpu<H: Host>(&self, gpu_id: u32, host: &H) -> Result<Gpu<R>, NoGpu> {
         let mut id = abi::Nv0000CtrlGpuGetIdInfoV2Params::zeroed();
         id.gpu_id = gpu_id;
-        self.client_control(gpu_id, abi::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, "GET_ID_INFO_V2", &mut id, host)?;
+        self.client_control(gpu_id, abi::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, "GET_ID_INFO_V2", &mut id, host)
+            .map_err(|()| NoGpu::Failed)?;
         let mut pci = abi::Nv0000CtrlGpuGetPciInfoParams::zeroed();
         pci.gpu_id = gpu_id;
-        self.client_control(gpu_id, abi::NV0000_CTRL_CMD_GPU_GET_PCI_INFO, "GET_PCI_INFO", &mut pci, host)?;
+        self.client_control(gpu_id, abi::NV0000_CTRL_CMD_GPU_GET_PCI_INFO, "GET_PCI_INFO", &mut pci, host)
+            .map_err(|()| NoGpu::Failed)?;
         let call = self.rm.open_gpu(gpu_id).map_err(|rc| {
+            if rc == -super::EINTR {
+                // The caller reports the stop.
+                return NoGpu::Stopped;
+            }
             host.log(Level::Warn, format_args!("GPU {:#x}: open_gpu failed ({})", gpu_id, rc));
+            NoGpu::Failed
         })?;
         let info = GpuInfo {
             gpu_id,
@@ -154,17 +167,27 @@ impl<R: RmClient> Session<R> {
             ctrl: SystemCtrl::for_major(self.rm.driver_major()),
         };
         let mut gpu = Gpu::new(call, info);
-        let res = match gpu.alloc_objects(self.gpus(), host) {
+        let why = match gpu.alloc_objects(self.gpus(), host) {
             Ok(true) => {
                 gpu.arm_events(&self.rm, host);
-                return Ok(Some(gpu));
+                return Ok(gpu);
             }
-            Ok(false) => Ok(None),
-            Err(()) => Err(()),
+            Ok(false) => NoGpu::NoDisplay,
+            Err(()) => NoGpu::Failed,
         };
         gpu.release(&self.rm);
-        res
+        Err(why)
     }
+}
+
+/// Why [`Session::setup_gpu`] set up no GPU.
+enum NoGpu {
+    /// The GPU has no display.
+    NoDisplay,
+    /// A step failed (logged).
+    Failed,
+    /// A stop request ended `open_gpu` ([`super::RmClient::open_gpu`]'s `-EINTR`).
+    Stopped,
 }
 
 /// Frees the client (every object under it, so no event callback runs after it: the kernel's

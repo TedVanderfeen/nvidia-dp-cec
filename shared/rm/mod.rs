@@ -60,7 +60,8 @@ pub(crate) trait RmClient: RmCall {
     /// 620.85.02). Err: the RM status.
     fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> Result<usize, u32>;
     /// Kernel: `open_gpu` + `alloc_stack`. Helper: open /dev/nvidiaN + NV_ESC_REGISTER_FD. Err: a
-    /// negative errno.
+    /// negative errno; `-EINTR` ([`EINTR`]) when a stop request ended it (the helper's wait for
+    /// the device node), which is not a failure to report.
     fn open_gpu(&self, gpu_id: u32) -> Result<Self::Gpu, i32>;
     /// Kernel: `close_gpu` (the stack frees on drop). Helper: nothing (the fd closes on drop).
     fn close_gpu(&self, gpu_id: u32);
@@ -69,6 +70,9 @@ pub(crate) trait RmClient: RmCall {
     /// `data` = ctl fd (after NV_ESC_ALLOC_OS_EVENT at open). None: not available.
     fn event_target(&self, gpu: usize, kind: EventKind) -> Option<EventTarget<Self::EventKeep>>;
 }
+
+/// `EINTR`, negated by [`RmClient::open_gpu`] for a stop request.
+pub(crate) const EINTR: i32 = 4;
 
 /// The RM notifications the backends subscribe to (both broadcasts, AGENTS.md rule 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

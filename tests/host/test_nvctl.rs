@@ -105,6 +105,9 @@ fn a_stop_during_the_wait_ends_it() {
     assert_eq!(got.unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(calls.get(), 2);
     assert_eq!(host.slept_us.get(), NODE_RETRY_MS * 1000);
+    // Only the one "waiting" line; the stop itself is the caller's to report.
+    assert!(host.logs.borrow().iter().all(|(l, _)| *l == Level::Info), "{:?}", host.logs.borrow());
+    assert_eq!(host.logs.borrow().len(), 1);
 }
 
 #[test]

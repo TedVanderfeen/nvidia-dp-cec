@@ -156,6 +156,8 @@ pub(crate) struct State {
     pub(crate) gpu_ids_status: Option<u32>,
     /// `open_gpu` refuses these GPU ids.
     pub(crate) open_refused: Vec<u32>,
+    /// The negative errno `open_gpu` refuses with (default [`OPEN_GPU_ERR`]).
+    pub(crate) open_refused_with: i32,
     /// GPUs opened and not closed.
     pub(crate) open: Vec<u32>,
     /// `event_target` has nothing for these (GPU index, kind).
@@ -205,6 +207,7 @@ impl FakeRm {
                 attached,
                 gpu_ids_status: None,
                 open_refused: Vec::new(),
+                open_refused_with: OPEN_GPU_ERR,
                 open: Vec::new(),
                 no_events: Vec::new(),
                 fail: BTreeMap::new(),
@@ -590,7 +593,10 @@ impl RmClient for FakeRm {
     fn open_gpu(&self, gpu_id: u32) -> Result<FakeGpuCall, i32> {
         let mut s = self.state.borrow_mut();
         s.calls.push(Call::OpenGpu(gpu_id));
-        if s.open_refused.contains(&gpu_id) || !s.gpus.iter().any(|g| g.gpu_id == gpu_id) {
+        if s.open_refused.contains(&gpu_id) {
+            return Err(s.open_refused_with);
+        }
+        if !s.gpus.iter().any(|g| g.gpu_id == gpu_id) {
             return Err(OPEN_GPU_ERR);
         }
         assert!(!s.open.contains(&gpu_id), "GPU {gpu_id:#x} opened twice");

@@ -179,6 +179,24 @@ fn failed_gpu_listing_is_logged_once_per_run_of_failures() {
 }
 
 #[test]
+fn a_stop_during_open_gpu_logs_nothing_and_tries_no_further_gpu() {
+    // The helper's wait for /dev/nvidiaN ended by SIGTERM: open_gpu answers -EINTR.
+    let host = FakeHost::new();
+    let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
+    rm.with(|s| {
+        s.open_refused.push(0x100);
+        s.open_refused_with = -crate::shared::rm::EINTR;
+    });
+    let s = rm.session();
+    let att = s.attach(&mut GpuWatch::new(), &host);
+    assert_eq!((att.added, att.note), (0..0, None));
+    // No "open_gpu failed", no "skipped", no waiting note: the shell reports the stop.
+    assert!(host.logs.borrow().is_empty(), "{:?}", host.logs.borrow());
+    assert!(!rm.calls().contains(&Call::OpenGpu(0x200)));
+    assert!(rm.with(|s| s.open.is_empty()));
+}
+
+#[test]
 fn gpu_without_display_is_closed_and_not_tried_again() {
     let host = FakeHost::new();
     let mut g = FakeGpu::new(0x100, 0, 1);
