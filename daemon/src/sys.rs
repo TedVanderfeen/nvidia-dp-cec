@@ -245,7 +245,6 @@ extern "C" {
     fn unlockpt(fd: c_int) -> c_int;
     fn inotify_init1(flags: c_int) -> c_int;
     fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
-    fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
 }
 
 /// What [`ioctl_ptr`] does with an `EINTR` ([`eintr_action`]).
@@ -550,10 +549,7 @@ pub(crate) fn cec_dqevent(node: &File) -> io::Result<Option<CecEvent>> {
 }
 
 /// inotify event bits (`uapi/linux/inotify.h`; glibc and musl `sys/inotify.h`).
-pub(crate) const IN_ATTRIB: u32 = 0x0000_0004;
 pub(crate) const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-pub(crate) const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
-pub(crate) const IN_OPEN: u32 = 0x0000_0020;
 pub(crate) const IN_MOVED_TO: u32 = 0x0000_0080;
 pub(crate) const IN_CREATE: u32 = 0x0000_0100;
 pub(crate) const IN_DELETE: u32 = 0x0000_0200;
@@ -606,16 +602,6 @@ impl Inotify {
             return Err(io::Error::last_os_error());
         }
         Ok(Watch(wd))
-    }
-
-    /// `inotify_rm_watch()`; the watch's last event is then `IN_IGNORED`. `EINVAL` when the
-    /// kernel removed it already (its `IN_IGNORED` came: the file was deleted, or unmounted).
-    pub(crate) fn rm_watch(&self, watch: Watch) -> io::Result<()> {
-        // SAFETY: no pointers.
-        if unsafe { inotify_rm_watch(self.fd(), watch.0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     /// Reads the queued events, as many as the buffer takes; none when the queue is empty.

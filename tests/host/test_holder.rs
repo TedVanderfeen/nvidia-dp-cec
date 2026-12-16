@@ -6,20 +6,20 @@
 //! replaced transmit, `K` before `D` at a death (R7), the kept fd's lifecycle, the seat gate
 //! (R3) and the daemon gate with its generations (§3.3, Revision 1's races), a close during a
 //! gate (R9), orphans, every barrier row of §3.5, the status lines, no deadline at idle (R8); a
-//! consumer whose open the node watch missed, known by its configuration; the barrier after a
-//! suspend waits for every live port's death.
+//! consumer known by its configuration (D55); the barrier after a suspend waits for every live
+//! port's death.
 
 use std::io;
 use std::iter;
 
 use crate::holder::{
     is_cec_name, seat_active, version_line, Core, Ms, PortIo, BARRIER_CAP_MS, BARRIER_GRACE_MS, BARRIER_SEAT_MS,
-    BARRIER_SETTLE_MS, BARRIER_UNOPENED_MS, GATE_CAP_MS, ORPHAN_GRACE_MS, TX_BOUND_MS,
+    BARRIER_UNCONFIGURED_MS, GATE_CAP_MS, ORPHAN_GRACE_MS, TX_BOUND_MS,
 };
 use crate::holder_proto::{
     decode, BarrierOutcome, Dir, Frame, Msg, OutBuf, Role, TxStatus, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR,
 };
-use crate::sys::{self, IN_CLOSE_NOWRITE, IN_OPEN};
+use crate::sys;
 
 const KEY: &str = "0000:01:00.0/0x100";
 const KEY2: &str = "0000:01:00.0/0x200";
@@ -203,8 +203,9 @@ impl H {
         self.core.node_created(name, tag(id), "serio1", self.now, &mut self.io);
     }
 
-    fn node_ev(&mut self, id: u32, mask: u32) {
-        self.core.node_event(id, mask, self.now, &mut self.io);
+    /// A consumer configures port `id`'s adapter: `SET_CONTROLLED` 1.
+    fn claim(&mut self, id: u32) {
+        self.driver(id, &cmd(SET_CONTROLLED, &[1]));
     }
 
     fn seat(&mut self, active: bool) {
@@ -233,14 +234,14 @@ impl H {
     }
 
     /// Ports 1 (`KEY`, `/dev/cec0`) and 2 (`KEY2`, `/dev/cec1`) kept after their daemon hung up
-    /// at time 0, seat0 active; port 2's node open by a consumer.
+    /// at time 0, seat0 active; port 2's adapter configured by a consumer.
     fn two_detached() -> H {
         let (mut h, d) = H::with_daemon(true);
         h.send(d, 2, Msg::Open { key: KEY2 });
         h.hangup(d);
         h.node(1, "cec0");
         h.node(2, "cec1");
-        h.node_ev(2, IN_OPEN);
+        h.claim(2);
         h.calls();
         h
     }
@@ -659,12 +660,12 @@ fn status_lines() {
     let (mut h, d) = H::with_daemon(true);
     h.send(d, 1, Msg::PhysAddr { pa: 0x2000 });
     h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.send(d, 2, Msg::Open { key: KEY2 });
     let s = h.client(Role::Status);
     h.send(s, 0, Msg::Query);
-    let line1 = format!("{KEY} node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live opens 1");
-    let line2 = format!("{KEY2} node - adapter - pts 4 pa f.f.f.f daemon attached state live opens 0");
+    let line1 = format!("{KEY} node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live claimed");
+    let line2 = format!("{KEY2} node - adapter - pts 4 pa f.f.f.f daemon attached state live idle");
     assert_eq!(
         msgs(&h.out(s)),
         [(0, Msg::Status { text: &line1 }), (0, Msg::Status { text: &line2 }), (0, Msg::Status { text: "" })]
@@ -675,8 +676,8 @@ fn status_lines() {
     h.seat(false);
     h.died(2);
     h.send(s, 0, Msg::Query);
-    let line1 = format!("{KEY} node - adapter - pts 3 pa 2.0.0.0 daemon detached state live opens 0");
-    let line2 = format!("{KEY2} node - adapter - pts 4 pa f.f.f.f daemon detached state waiting-for-seat0 opens 0");
+    let line1 = format!("{KEY} node - adapter - pts 3 pa 2.0.0.0 daemon detached state live idle");
+    let line2 = format!("{KEY2} node - adapter - pts 4 pa f.f.f.f daemon detached state waiting-for-seat0 idle");
     assert_eq!(
         msgs(&h.out(s)),
         [(0, Msg::Status { text: &line1 }), (0, Msg::Status { text: &line2 }), (0, Msg::Status { text: "" })]
@@ -703,11 +704,11 @@ fn barrier(h: &mut H) -> u32 {
     b
 }
 
-/// Port 1 without a daemon, its node open by a consumer, died at 1000 with seat0 active.
+/// Port 1 without a daemon, its adapter configured by a consumer, died at 1000 with seat0 active.
 fn died_with_consumer() -> H {
     let mut h = H::detached(true);
     h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.at(1000);
     h.died(1);
     assert_eq!(h.calls(), [OpenNode(1, "/dev/cec0".to_owned()), CloseNode(1), Release(1)]);
@@ -722,7 +723,7 @@ fn barrier_without_a_death_or_seat_or_consumer_answers_at_once() {
 
     let mut h = H::detached(false);
     h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.died(1);
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoSeat, 0)));
@@ -735,58 +736,48 @@ fn barrier_without_a_death_or_seat_or_consumer_answers_at_once() {
 }
 
 #[test]
-fn barrier_counts_a_consumer_that_closed_just_before_the_death() {
-    let mut h = H::detached(true);
-    h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
-    h.at(900);
-    h.node_ev(1, IN_CLOSE_NOWRITE);
-    h.at(905);
-    h.died(1);
-    let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), None);
-}
-
-#[test]
-fn barrier_answers_after_the_new_node_is_opened() {
+fn barrier_answers_when_the_new_node_is_configured() {
     let mut h = died_with_consumer();
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), None);
     h.at(1010);
     h.node(1, "cec0");
     h.at(1030);
-    h.node_ev(1, IN_OPEN);
-    assert_eq!(h.core.next_deadline(h.now), Some(1030 + BARRIER_SETTLE_MS));
-    h.at(1030 + BARRIER_SETTLE_MS - 1);
-    assert_eq!(answer(&mut h, b), None);
-    h.at(1030 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 50)));
+    h.claim(1);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 30)));
     // The deaths are answered.
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
+
+    // Configured before the node reached the holder.
+    let mut h = died_with_consumer();
+    let b = barrier(&mut h);
+    h.at(1010);
+    h.driver(1, &cmd(SET_ACK_MASK, &[0x00, 0x10]));
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 10)));
 }
 
 #[test]
-fn barrier_answers_at_once_when_the_node_was_opened_before_w() {
+fn barrier_answers_at_once_when_the_node_was_configured_before_w() {
     let mut h = died_with_consumer();
     h.node(1, "cec0");
     h.at(1005);
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.at(1100);
     let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 0)));
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 0)));
 }
 
 #[test]
-fn barrier_gives_up_on_a_node_nobody_opens() {
+fn barrier_gives_up_on_a_node_nobody_configures() {
     let mut h = died_with_consumer();
     let b = barrier(&mut h);
     h.at(1010);
     h.node(1, "cec0");
-    h.at(1010 + BARRIER_UNOPENED_MS - 1);
+    h.at(1010 + BARRIER_UNCONFIGURED_MS - 1);
     assert_eq!(answer(&mut h, b), None);
-    h.at(1010 + BARRIER_UNOPENED_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NotOpened, 310)));
+    h.at(1010 + BARRIER_UNCONFIGURED_MS);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NotConfigured, 310)));
 }
 
 #[test]
@@ -803,7 +794,7 @@ fn barrier_cap_when_no_node_comes() {
 fn barrier_answers_when_seat0_stays_inactive() {
     let mut h = H::detached(true);
     h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.at(1000);
     h.seat(false);
     h.at(3000);
@@ -818,9 +809,8 @@ fn barrier_answers_when_seat0_stays_inactive() {
 }
 
 #[test]
-fn a_configured_adapter_is_a_consumer_at_the_death_even_without_its_open() {
-    // The consumer opened the node before the holder's watch: no IN_OPEN; it then claimed a
-    // logical address (SET_CONTROLLED 1, then the ack mask).
+fn a_configured_adapter_is_a_consumer_at_the_death() {
+    // A consumer claimed a logical address: SET_CONTROLLED 1, then the ack mask.
     for setup in [cmd(SET_CONTROLLED, &[1]), cmd(SET_ACK_MASK, &[0x00, 0x10])] {
         let mut h = H::detached(true);
         h.node(1, "cec0");
@@ -853,34 +843,10 @@ fn a_configured_adapter_is_a_consumer_at_the_death_even_without_its_open() {
 }
 
 #[test]
-fn barrier_counts_the_configuration_of_a_new_node_as_its_open() {
-    // Opened before the watch, configured after the node reached the holder.
-    let mut h = died_with_consumer();
-    let b = barrier(&mut h);
-    h.at(1010);
-    h.node(1, "cec0");
-    h.at(1030);
-    h.driver(1, &cmd(SET_CONTROLLED, &[1]));
-    h.at(1030 + BARRIER_SETTLE_MS - 1);
-    assert_eq!(answer(&mut h, b), None);
-    h.at(1030 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 50)));
-
-    // Configured before the node reached the holder.
-    let mut h = died_with_consumer();
-    let b = barrier(&mut h);
-    h.at(1010);
-    h.driver(1, &cmd(SET_ACK_MASK, &[0x00, 0x10]));
-    h.node(1, "cec0");
-    h.at(1010 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 30)));
-}
-
-#[test]
 fn barrier_after_a_suspend_waits_for_a_death_that_comes_after_w() {
     let mut h = H::detached(true);
     h.node(1, "cec0");
-    h.node_ev(1, IN_OPEN);
+    h.claim(1);
     h.at(1000);
     h.resumed();
     // The reader's wake datagram is still on its way.
@@ -893,9 +859,8 @@ fn barrier_after_a_suspend_waits_for_a_death_that_comes_after_w() {
     h.at(1010);
     h.node(1, "cec0");
     h.at(1030);
-    h.node_ev(1, IN_OPEN);
-    h.at(1030 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 50)));
+    h.claim(1);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 30)));
 }
 
 #[test]
@@ -911,9 +876,8 @@ fn barrier_after_a_suspend_waits_for_every_live_port_s_death() {
     h.died(2);
     assert_eq!(answer(&mut h, b), None);
     h.node(2, "cec1");
-    h.node_ev(2, IN_OPEN);
-    h.at(1100 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 120)));
+    h.claim(2);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 100)));
     // Answered: the next barrier waits for nothing.
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
@@ -972,9 +936,8 @@ fn barrier_without_a_suspend_answers_at_once_or_after_the_grace() {
     h.at(1050);
     h.died(2);
     h.node(2, "cec1");
-    h.node_ev(2, IN_OPEN);
-    h.at(1050 + BARRIER_SETTLE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Opened, 70)));
+    h.claim(2);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 50)));
 }
 
 #[test]

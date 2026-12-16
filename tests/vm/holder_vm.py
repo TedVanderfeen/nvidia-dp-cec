@@ -43,9 +43,6 @@ CEC_ADAP_G_PHYS_ADDR = 0x80026101  # _IOR('a', 1, __u16)
 CEC_ADAP_S_PHYS_ADDR = 0x40026102  # _IOW('a', 2, __u16)
 CEC_ADAP_S_LOG_ADDRS = 0xC05C6104  # _IOWR('a', 4, struct cec_log_addrs), 92 bytes
 
-# inotify
-IN_ATTRIB, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_OPEN = 0x4, 0x8, 0x10, 0x20
-
 # A kernel splat or a corrupted structure, anywhere in the log
 BAD = re.compile(r"(?-i:BUG[: ])|WARNING:|Oops|KASAN|UBSAN|general protection|refcount_t:|ODEBUG|"
                  r"list_(add|del) corruption|circular locking|recursive locking|lock held|"
@@ -215,49 +212,6 @@ def freeze():
         write("/sys/power/state", "freeze")
     finally:
         write("/sys/power/pm_test", "none")
-
-
-class Inotify:
-    """An inotify watch of our own on path."""
-
-    def __init__(self, path, mask=IN_OPEN | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE):
-        import ctypes
-        self.libc = ctypes.CDLL(None, use_errno=True)
-        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        check(self.fd >= 0, "inotify_init1 failed")
-        wd = self.libc.inotify_add_watch(self.fd, path.encode(), mask)
-        check(wd >= 0, f"inotify_add_watch {path}: errno {ctypes.get_errno()}")
-
-    def events(self):
-        out = []
-        while True:
-            try:
-                data = os.read(self.fd, 4096)
-            except BlockingIOError:
-                return out
-            i = 0
-            while i + 16 <= len(data):
-                _, mask, _, n = struct.unpack_from("iIII", data, i)
-                out.append(mask)
-                i += 16 + n
-
-    def close(self):
-        os.close(self.fd)
-
-
-def names(masks):
-    return [n for m in masks for b, n in ((IN_OPEN, "OPEN"), (IN_ATTRIB, "ATTRIB"),
-            (IN_CLOSE_WRITE, "CLOSE_WRITE"), (IN_CLOSE_NOWRITE, "CLOSE_NOWRITE")) if m & b]
-
-
-def set_acl(path, uid=65534):
-    """What udev's uaccess does to a node: a POSIX ACL entry for a user, by setxattr()
-    (acl_set_file()), without opening it."""
-    mode = os.stat(path).st_mode
-    ent = [(0x01, (mode >> 6) & 7, 0xFFFFFFFF), (0x02, 6, uid), (0x04, (mode >> 3) & 7, 0xFFFFFFFF),
-           (0x10, 6, 0xFFFFFFFF), (0x20, mode & 7, 0xFFFFFFFF)]
-    os.setxattr(path, "system.posix_acl_access",
-                struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in ent))
 
 
 # ------------------------------------------------------------------ fake daemon
@@ -534,68 +488,6 @@ def claim_playback(fd):
     fcntl.ioctl(fd, CEC_ADAP_S_LOG_ADDRS, la)
 
 
-def open_before_watch(pid, trigger, timeout):
-    """Holds the holder's main thread (pid) at its inotify_add_watch() of a new /dev/cecN by
-    syscall tracing (x86_64) and opens the node then: an open the holder's watch can't see, as
-    by a consumer that opens the node on its /dev IN_CREATE before the watch exists (the holder
-    opens its own fd first). trigger() starts the node's creation once the trace runs. Returns
-    (node, fd)."""
-    import ctypes
-    PTRACE_SYSCALL, PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT = 24, 17, 0x4206, 0x4207
-    PTRACE_GET_SYSCALL_INFO, PTRACE_O_TRACESYSGOOD, WALL = 0x420E, 1, 0x40000000
-    NR_INOTIFY_ADD_WATCH = 254
-    check(os.uname().machine == "x86_64", "syscall numbers are x86_64's")
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-    libc.ptrace.restype = ctypes.c_long
-
-    def stopped(deadline):
-        """The tracee's next stop: its wait status. Polled, so that the scenario never hangs."""
-        while True:
-            wpid, st = os.waitpid(pid, WALL | os.WNOHANG)
-            if wpid:
-                check(os.WIFSTOPPED(st), f"holder ended while traced: status {st:#x}")
-                return st
-            if time.monotonic() > deadline:
-                return None
-            time.sleep(0.0002)
-
-    check(libc.ptrace(PTRACE_SEIZE, pid, None, PTRACE_O_TRACESYSGOOD) == 0,
-          f"PTRACE_SEIZE: errno {ctypes.get_errno()}")
-    try:
-        libc.ptrace(PTRACE_INTERRUPT, pid, None, None)
-        check(stopped(time.monotonic() + 5) is not None, "PTRACE_INTERRUPT: no stop")
-        trigger()
-        end = time.monotonic() + timeout
-        info_buf = ctypes.create_string_buffer(88)
-        sig = 0
-        while True:
-            libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
-            sig = 0
-            st = stopped(end)
-            if st is None:
-                libc.ptrace(PTRACE_INTERRUPT, pid, None, None)
-                stopped(time.monotonic() + 5)
-                raise Fail("the holder added no watch on a new node")
-            s = os.WSTOPSIG(st)
-            if s == signal.SIGTRAP | 0x80:
-                libc.ptrace(PTRACE_GET_SYSCALL_INFO, pid, ctypes.c_void_p(88), info_buf)
-                if info_buf.raw[0] != 1:  # PTRACE_SYSCALL_INFO_ENTRY
-                    continue
-                nr, _, path_at = struct.unpack_from("<QQQ", info_buf.raw, 24)
-                if nr != NR_INOTIFY_ADD_WATCH:
-                    continue
-                with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
-                    mem.seek(path_at)
-                    path = mem.read(64).split(b"\0", 1)[0].decode(errors="replace")
-                if re.fullmatch(r"/dev/cec\d+", path):
-                    return path, os.open(path, os.O_RDWR)
-            elif st >> 16 == 0:  # a signal-delivery stop: deliver it
-                sig = s
-    finally:
-        libc.ptrace(PTRACE_DETACH, pid, None, None)
-
-
 def seat(active):
     """logind's seat file, written as logind does: seat0.XXXXXX, then a rename (§2.5)."""
     os.makedirs(SEATS, exist_ok=True)
@@ -607,9 +499,9 @@ def seat(active):
 
 
 class Consumer:
-    """A CEC application such as cecd: keeps the holder's node open; with reopen, opens the
-    re-created node 50 ms after it appears (cecd opens it on udev's add, after the holder's
-    inotify watch exists)."""
+    """A CEC application such as cecd: opens the holder's node and configures it (a playback
+    device); with reopen, opens and configures the re-created node 50 ms after it appears (cecd
+    does so on udev's add)."""
 
     def __init__(self, reopen=True):
         self.reopen, self.fd, self.opens = reopen, None, 0
@@ -633,11 +525,16 @@ class Consumer:
                     seen.setdefault((n, ctime(n)), now)
                     if now - seen[(n, ctime(n))] >= 0.05 or self.opens == 0:
                         try:
-                            self.fd = os.open(n, os.O_RDWR)
-                            self.opens += 1
-                            break
+                            fd = os.open(n, os.O_RDWR | os.O_NONBLOCK)
                         except OSError:
+                            continue
+                        try:
+                            claim_playback(fd)
+                        except OSError:  # EBUSY: configured already
                             pass
+                        self.fd = fd
+                        self.opens += 1
+                        break
             time.sleep(0.005)
 
     def stop(self):
@@ -726,7 +623,7 @@ def sc_node_pa():
     line = port_line()
     info(f"status: {line}")
     # The holder opened the node and set the PA on that fd: neither counts as a consumer.
-    check(re.search(rf"node {node} adapter serio\d+ pts \d+ pa 2\.0\.0\.0 daemon attached state live opens 0$",
+    check(re.search(rf"node {node} adapter serio\d+ pts \d+ pa 2\.0\.0\.0 daemon attached state live idle$",
                     line), "status line")
     rc, out = run("cec-ctl", "-d", node)
     check("pulse8-cec" in out, f"driver: {out[:300]}")
@@ -746,39 +643,6 @@ def sc_playback_round_trip():
     check(ok, f"no power status reply: {out[-300:]}")
     X = d.got("X", m)
     info(f"cec-ctl round trip {took * 1000:.0f} ms; transmits {[e[3].hex() for e in X]}")
-
-
-@scenario("inotify_node")
-def sc_inotify_node():
-    """§2.5's open question: IN_OPEN on a cecN node for other processes' opens, none for the
-    holder's kept fd or its PA ioctls; an ACL change is IN_ATTRIB without IN_OPEN."""
-    node = live()
-    d = G.daemon
-    ino = Inotify(node)
-    d.send(b"P", 1, struct.pack("<H", PA))  # the PA worker's ioctl on the kept fd
-    time.sleep(0.3)
-    own = ino.events()
-    check(not any(e & IN_OPEN for e in own), f"IN_OPEN for the holder's PA ioctl: {names(own)}")
-    fd = os.open(node, os.O_RDWR)
-    opened = wait_for(lambda: " opens 1" in port_line(), 2 * SLOW)
-    ev_open = ino.events()
-    os.close(fd)
-    closed = wait_for(lambda: port_line().endswith(" opens 0"), 2 * SLOW)
-    ev_close = ino.events()
-    check(any(e & IN_OPEN for e in ev_open), f"no IN_OPEN for another process's open: {names(ev_open)}")
-    check(opened and closed, f"holder's consumer count did not follow: {port_line()}")
-    check(any(e & (IN_CLOSE_WRITE | IN_CLOSE_NOWRITE) for e in ev_close), "no IN_CLOSE")
-    h0 = len(G.holder.text())
-    set_acl(node)
-    time.sleep(0.3)
-    ev_acl = ino.events()
-    ino.close()
-    info(f"own watch: PA ioctl {names(own) or 'nothing'}; open {names(ev_open)}; "
-         f"close {names(ev_close)}; ACL {names(ev_acl)}")
-    check(any(e & IN_ATTRIB for e in ev_acl) and not any(e & IN_OPEN for e in ev_acl),
-          f"ACL: {names(ev_acl)}")
-    check(G.holder.wait_log(r"changed its attributes \(ACL\)", h0), "holder did not see the ACL change")
-    check(port_line().endswith(" opens 0"), f"ACL counted as an open: {port_line()}")
 
 
 @scenario("daemon_restarts")
@@ -1297,7 +1161,7 @@ def sc_status_live():
     b = re.fullmatch(r"binary protocol 1\.0 build ([0-9a-f]{16})", lines[1])
     check(h and b and h.group(1) == b.group(1), "version lines")
     check(re.fullmatch(rf"{re.escape(KEY)} node {node} adapter serio\d+ pts \d+ pa 2\.0\.0\.0 "
-                       rf"daemon attached state live opens 0", lines[2]), "port line")
+                       rf"daemon attached state live (idle|claimed)", lines[2]), "port line")
 
 
 @scenario("barrier_no_death")
@@ -1329,17 +1193,55 @@ def sc_barrier_no_consumer():
     live(seats=True)
     d = G.daemon
     seat(True)
-    time.sleep(1.2)  # no consumer's close within CLOSE_WINDOW_MS of the death
     m = d.mark()
     freeze()
     died_and_back(d, m)
     rc, outcome, waited, took = barrier()
     info(f"{outcome}, holder {waited} ms")
-    check(outcome == "no other process had a node open before the freeze", outcome)
+    check(outcome == "no consumer had configured a node before the freeze", outcome)
 
 
-@scenario("barrier_opened")
-def sc_barrier_opened():
+@scenario("barrier_passive_opener")
+def sc_barrier_passive_opener():
+    """D55: a process that only opens the node (cec-ctl -d0, a reader) is no consumer: the
+    barrier doesn't wait for it."""
+    node = live(seats=True)
+    d = G.daemon
+    seat(True)
+    fd = os.open(node, os.O_RDWR)
+    try:
+        line = port_line()
+        m = d.mark()
+        freeze()
+        died_and_back(d, m)
+    finally:
+        os.close(fd)
+    rc, outcome, waited, took = barrier()
+    info(f"status with the node open: {line}; barrier: {outcome}, holder {waited} ms")
+    check(line.endswith(" idle"), f"an open counted: {line}")
+    check(outcome == "no consumer had configured a node before the freeze", outcome)
+
+
+@scenario("barrier_cec_ctl_consumer")
+def sc_barrier_cec_ctl_consumer():
+    """D55: `cec-ctl --playback` configures the adapter and exits: a consumer at the next
+    death, so the barrier waits for the new node's configuration (nobody configures it here)."""
+    node = live(seats=True)
+    d = G.daemon
+    seat(True)
+    playback(node)
+    line = port_line()
+    m = d.mark()
+    freeze()
+    died_and_back(d, m)
+    rc, outcome, waited, took = barrier()
+    info(f"status after cec-ctl: {line}; barrier: {outcome}, holder {waited} ms")
+    check(line.endswith(" claimed"), f"the configuration not seen: {line}")
+    check(outcome == "a new node was not configured within 300 ms", outcome)
+
+
+@scenario("barrier_configured")
+def sc_barrier_configured():
     live(seats=True)
     d = G.daemon
     seat(True)
@@ -1350,14 +1252,14 @@ def sc_barrier_opened():
         check(d.wait("D", m, timeout=5 * SLOW), "no D")
         rc, outcome, waited, took = barrier()
         info(f"{outcome}, holder {waited} ms, client {took * 1000:.0f} ms; consumer opens {c.opens}")
-        check(outcome == "every new node was opened by its consumer", outcome)
+        check(outcome == "every new node was configured by its consumer", outcome)
         check(waited < 1500, f"waited {waited} ms")
     finally:
         c.stop()
 
 
-@scenario("barrier_not_opened")
-def sc_barrier_not_opened():
+@scenario("barrier_not_configured")
+def sc_barrier_not_configured():
     live(seats=True)
     d = G.daemon
     seat(True)
@@ -1368,7 +1270,7 @@ def sc_barrier_not_opened():
         check(d.wait("D", m, timeout=5 * SLOW), "no D")
         rc, outcome, waited, took = barrier()
         info(f"{outcome}, holder {waited} ms")
-        check(outcome == "a new node was not opened within 300 ms", outcome)
+        check(outcome == "a new node was not configured within 300 ms", outcome)
     finally:
         c.stop()
 
@@ -1390,69 +1292,6 @@ def sc_barrier_cap():
         check(d.wait_node(1, 5 * SLOW), "no node after the U")
     finally:
         c.stop()
-
-
-@scenario("consumer_open_before_watch")
-def sc_consumer_open_before_watch():
-    """A consumer that opens a new node before the holder's watch exists (its IN_OPEN missed)
-    and configures it, as cecd on udev's add: the holder counts it as a consumer at the next
-    death, so the barrier waits for the new node instead of answering "no consumer"."""
-    live(seats=True)
-    d = G.daemon
-    seat(True)
-
-    def recreate():
-        d.send(b"C", 1)
-        d.send(b"O", 1, KEY.encode())
-
-    node, fd = open_before_watch(G.holder.p.pid, recreate, 10 * SLOW)
-    try:
-        claim_playback(fd)
-        check(wait_for(lambda: status_mask(node) == LA4_MASK, 5 * SLOW),
-              f"LA 4 not claimed on {node}: {cec_status(node)!r}")
-        line = port_line()
-        check(line.endswith(" opens 0"), f"the holder saw the open: {line}")
-        m = d.mark()
-        freeze()
-        died_and_back(d, m)
-    finally:
-        os.close(fd)
-    rc, outcome, waited, took = barrier()
-    info(f"{node} opened before the watch, LA 4 claimed; barrier after the freeze: {outcome}, "
-         f"holder {waited} ms")
-    check(outcome == "a new node was not opened within 300 ms", outcome)
-
-
-@scenario("consumer_open_new_node_before_watch")
-def sc_consumer_open_new_node_before_watch():
-    """After a death with a consumer, the consumer opens the re-created node before the
-    holder's watch exists and configures it: the barrier counts that as the node's open."""
-    live(seats=True)
-    d = G.daemon
-    seat(True)
-    c = Consumer(reopen=False)
-    try:
-        d.up = 0.3  # the node comes after the trace runs
-        m = d.mark()
-        freeze()
-        check(d.wait("D", m, timeout=5 * SLOW), "no D")
-        res = {}
-        bt = threading.Thread(target=lambda: res.update(r=barrier()), daemon=True)
-        bt.start()
-        node, fd = open_before_watch(G.holder.p.pid, lambda: None, 5 * SLOW)
-        try:
-            claim_playback(fd)
-            bt.join(5 * SLOW)
-            line = port_line()
-        finally:
-            os.close(fd)
-    finally:
-        c.stop()
-    check("r" in res, "the barrier did not return")
-    rc, outcome, waited, took = res["r"]
-    info(f"{node} opened before the watch and configured; barrier: {outcome}, holder {waited} ms")
-    check(line.endswith(" opens 0"), f"the holder saw the open: {line}")
-    check(outcome == "every new node was opened by its consumer" and waited < 1500, f"{outcome}, {waited} ms")
 
 
 @scenario("seat_gate_waits")
@@ -1662,23 +1501,6 @@ def sc_systemd_start():
     rc, out = run(BIN, "status")
     info(out.strip().replace("\n", " | "))
     check(rc == 0 and f"node {node}" in out, "status")
-
-
-@scenario("systemd_udev_change", suite="systemd")
-def sc_systemd_udev_change():
-    """Step 4's question with the real udevd: a change uevent re-applies the node's
-    permissions (IN_ATTRIB) without opening it (no IN_OPEN, no consumer)."""
-    node = unit_node()
-    check(node, "no node")
-    ino = Inotify(node)
-    rc, out = run("udevadm", "trigger", "--action=change", "--settle", node)
-    time.sleep(0.3)
-    ev = ino.events()
-    ino.close()
-    rc2, out2 = run(BIN, "status")
-    info(f"udevadm trigger rc {rc}: own watch {names(ev) or 'nothing'}")
-    check(not any(e & IN_OPEN for e in ev), f"udevd opened the node: {names(ev)}")
-    check(out2.rstrip().endswith(" opens 0"), f"counted as a consumer: {out2}")
 
 
 @scenario("systemd_suspend_barrier", suite="systemd")

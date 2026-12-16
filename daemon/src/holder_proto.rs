@@ -86,14 +86,14 @@ pub(crate) enum BarrierOutcome {
     NoDeath,
     /// seat0 had no active session before the freeze.
     NoSeat,
-    /// No other process had the old node open before the freeze.
+    /// No consumer had configured the old adapter before the freeze.
     NoConsumer,
     /// seat0 not active when `W` arrived nor within 250 ms.
     SeatLate,
-    /// Every port that had a consumer has its new node, opened by another process, plus 20 ms.
-    Opened,
-    /// A new node exists but nobody opened it within 300 ms.
-    NotOpened,
+    /// Every port that had a consumer has its new adapter configured by a consumer.
+    Configured,
+    /// A new node exists but no consumer configured it within 300 ms.
+    NotConfigured,
     /// The hard cap, 1.5 s after `W`.
     Cap,
 }
@@ -226,8 +226,8 @@ impl BarrierOutcome {
         BarrierOutcome::NoSeat,
         BarrierOutcome::NoConsumer,
         BarrierOutcome::SeatLate,
-        BarrierOutcome::Opened,
-        BarrierOutcome::NotOpened,
+        BarrierOutcome::Configured,
+        BarrierOutcome::NotConfigured,
         BarrierOutcome::Cap,
     ];
 

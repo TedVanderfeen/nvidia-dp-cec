@@ -36,9 +36,8 @@ Main suite:
 
 | Scenario | Checks |
 |---|---|
-| `node_pa` | the daemon's `O` creates `/dev/cec0` (`A` new), driver `pulse8-cec`, PA 2.0.0.0 from `P`; `status` counts no opens for the holder's own fd and PA ioctl |
+| `node_pa` | the daemon's `O` creates `/dev/cec0` (`A` new), driver `pulse8-cec`, PA 2.0.0.0 from `P`; `status` shows `idle`: the holder's own fd and PA ioctl configure nothing |
 | `playback_round_trip` | `cec-ctl --playback`: `E` on, `M` 0x0010, LA 4; `<Give Device Power Status>` answered |
-| `inotify_node` | a watch of our own on the node: `IN_OPEN` for another process's open, nothing for the holder's PA ioctl; an ACL set as udev does gives `IN_ATTRIB` without `IN_OPEN`; the holder's consumer count follows |
 | `daemon_restarts` | 12 restarts: same node, ctime, adapter and LA 4, an fd opened before still works; `A` existing, `E`, `M`, `N` replayed; a transmit sent while no daemon is attached is held and answered through the next one (Decision 5) |
 | `tx_bound_late_result` | a result 2 s late: `K` 1.5 s after `X`, the core's retry answered, the late result dropped |
 | `tx_disconnect_fails_taken` | a transmit a daemon took fails when it disconnects and is never given to the next daemon |
@@ -59,9 +58,9 @@ Main suite:
 | `r2_peer_not_reading` | a client that sends 8000 `Q` and reads nothing is dropped at the 64 KiB cap; `pulse8-cec` and the daemon are served meanwhile |
 | `libcec` | libcec 8.1.7's `cec-client`: registers and keeps PA 2.0.0.0, `tx 40:8f` answered; a daemon restart goes unnoticed; a freeze ends its connection and it registers again on the re-created node |
 | `status_live` | `nvidia-dp-cecd status`: both version lines with the same build id, the port line |
-| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_opened`, `barrier_not_opened`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of §3.5's table, with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that keeps the node open and re-opens it 50 ms after it appears |
-| `consumer_open_before_watch` | a consumer opens a new node while the holder is held (syscall tracing) at its node watch, so its `IN_OPEN` is missed (`status`: `opens 0`), and claims LA 4 on that fd: the next freeze's barrier waits for the new node ("not opened within 300 ms", not "no consumer") |
-| `consumer_open_new_node_before_watch` | after a death with a consumer, the re-created node is opened the same way before the watch and configured: the barrier answers "every new node was opened" |
+| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_configured`, `barrier_not_configured`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of §3.5's table, with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that configures the node (a playback device) and configures the re-created one 50 ms after it appears |
+| `barrier_passive_opener` | D55: a process that only opens the node is no consumer (`status`: `idle`); the barrier after a freeze answers "no consumer" |
+| `barrier_cec_ctl_consumer` | D55: `cec-ctl --playback` configures the adapter and exits (`status`: `claimed`); after a freeze the barrier waits for the new node's configuration ("not configured within 300 ms") |
 | `seat_gate_waits` | seat0 lost just before the freeze: no node until it is active again (`waiting-for-seat0`); the barrier answers after 250 ms meanwhile |
 | `seat_gate_cap` | seat0 never comes back: the node after 10 s, with a warning |
 | `seat_lost_long_before` | seat0 lost more than 30 s before the death: no wait |
@@ -72,7 +71,6 @@ systemd suite:
 | Scenario | Checks |
 |---|---|
 | `systemd_start` | with `serport`/`pulse8-cec` unloaded and `dev.tty.ldisc_autoload=0`: starting the holder unit loads them (`modprobe` without a path), pulls in the daemon after `READY=1`, the node gets its PA, LA 4 and a round trip work through the confined holder; no denial or warning in either unit's journal |
-| `systemd_udev_change` | a `change` uevent through the real udevd: no `IN_OPEN` on the node, no consumer counted |
 | `systemd_suspend_barrier` | `systemctl suspend` with `pm_test=freezer`: the port dies and comes back, the barrier drop-in runs in `systemd-suspend.service` and logs its answer |
 | `systemd_holder_kill` | `kill -9` of the holder: systemd restarts it, the daemon is stopped (`Requires=`) and started again (`Wants=`), a new node and a round trip |
 | `systemd_exit_codes` | the daemon exiting 2, 3 or 0 is not restarted; 1 is; 4 is, after 2 s and then a longer delay (`RestartSteps=`, systemd ≥ 254) |

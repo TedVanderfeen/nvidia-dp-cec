@@ -9,15 +9,13 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::sys::{
     boot_offset_ms, eintr_action, notify_socket, poll_fds, serio_tag, slept_ms, spawn_signals_blocked, Eintr,
-    Inotify, PollFd, Pty, Watch, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_IGNORED, IN_MOVED_TO,
-    IN_ONLYDIR, IN_OPEN, RESUME_GAP_MS,
+    Inotify, PollFd, Pty, Watch, IN_CLOSE_WRITE, IN_CREATE, IN_IGNORED, IN_MOVED_TO, IN_ONLYDIR, RESUME_GAP_MS,
 };
 
 #[test]
@@ -191,30 +189,11 @@ fn inotify_reports_the_seat_file_rename_in_a_watched_directory() {
     );
     // An empty queue reads as no events.
     assert_eq!(ino.read().expect("read").count(), 0);
-    // A removed watch says so once, and can't be removed again.
-    ino.rm_watch(w).expect("rm the watch");
-    assert_eq!(inotify_read(&mut ino), [(w, IN_IGNORED, String::new())]);
-    assert_eq!(ino.rm_watch(w).unwrap_err().raw_os_error(), Some(22));
     // IN_ONLYDIR refuses a file.
     assert_eq!(ino.add_watch(&dir.join("seat0"), IN_CREATE | IN_ONLYDIR).unwrap_err().raw_os_error(), Some(20));
+    // A watched directory that goes says so once.
     fs::remove_dir_all(&dir).expect("clean up");
-}
-
-#[test]
-fn inotify_reports_opens_closes_and_attribute_changes_of_a_watched_file() {
-    let dir = scratch_dir("inotify-file");
-    let node = dir.join("cec0");
-    fs::write(&node, "").expect("create");
-    let mut ino = Inotify::new().expect("inotify");
-    let w = ino.add_watch(&node, IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_ATTRIB).expect("watch the file");
-    // A consumer opening and closing the node, then udevd changing its ACL.
-    drop(File::open(&node).expect("open"));
-    fs::set_permissions(&node, fs::Permissions::from_mode(0o600)).expect("chmod");
-    assert_eq!(
-        inotify_read(&mut ino),
-        [(w, IN_OPEN, String::new()), (w, IN_CLOSE_NOWRITE, String::new()), (w, IN_ATTRIB, String::new())]
-    );
-    fs::remove_dir_all(&dir).expect("clean up");
+    assert_eq!(inotify_read(&mut ino), [(w, IN_IGNORED, String::new())]);
 }
 
 #[test]

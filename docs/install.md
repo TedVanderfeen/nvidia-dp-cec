@@ -262,13 +262,14 @@ one line per port:
 ```
 holder protocol 1.0 build 9c41d2e07a3b5f18
 binary protocol 1.0 build 9c41d2e07a3b5f18
-0000:01:00.0/0x00000200 node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live opens 1
+0000:01:00.0/0x00000200 node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live claimed
 ```
 
 The port's key is the GPU's PCI address and RM's display id (the `DP
-display` of [probe](#check-your-adapter)); `opens` counts the other
-processes (cecd, `cec-ctl`) that have the node open. A `state` other than
-`live` means the port is re-creating its `/dev/cecN` after a suspend.
+display` of [probe](#check-your-adapter)); `claimed` means a CEC
+application (cecd, `cec-ctl --playback`) configured the adapter, `idle`
+that none did. A `state` other than `live` means the port is re-creating
+its `/dev/cecN` after a suspend.
 
 A working start, among other lines. The holder:
 

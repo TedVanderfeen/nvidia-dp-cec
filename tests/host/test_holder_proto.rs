@@ -53,8 +53,8 @@ fn every_kind() -> Vec<(Dir, u8, Msg<'static>)> {
         BarrierOutcome::NoSeat,
         BarrierOutcome::NoConsumer,
         BarrierOutcome::SeatLate,
-        BarrierOutcome::Opened,
-        BarrierOutcome::NotOpened,
+        BarrierOutcome::Configured,
+        BarrierOutcome::NotConfigured,
         BarrierOutcome::Cap,
     ] {
         v.push((H, 0, Msg::WaitDone { outcome, waited_ms: 1500 }));
@@ -136,7 +136,7 @@ fn wire_layout() {
     );
     assert_eq!(encoded(3, &Msg::OpenFailed { errno: 19 }), [6, 0, b'F', 3, 19, 0, 0, 0]);
     assert_eq!(
-        encoded(0, &Msg::WaitDone { outcome: BarrierOutcome::NotOpened, waited_ms: 300 }),
+        encoded(0, &Msg::WaitDone { outcome: BarrierOutcome::NotConfigured, waited_ms: 300 }),
         [5, 0, b'W', 0, 5, 0x2c, 0x01]
     );
     let long = "x".repeat(MAX_LEN - 2);

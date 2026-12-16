@@ -8,14 +8,14 @@
 //! - **Ports** (§2.2): per display key, the pty master and the `serport` slave, a reader thread
 //!   (all signals blocked) in the `read()` that keeps the serio port and its `/dev/cecN`
 //!   registered, a `pulse8::PaWorker`, the emulator state (`pulse8::Firmware`), and the kept
-//!   `/dev/cecN` fd with its lifecycle (§2.5: one open per adapter, before its inotify watch;
-//!   closed with the watch at a death and when the port goes).
+//!   `/dev/cecN` fd with its lifecycle (§2.5: one open per adapter; closed at a death and when
+//!   the port goes).
 //! - **The main thread** (§2.2): one `poll()` over the listening socket, the connections, every
 //!   pty master, the readers' wake socket and one inotify fd; it answers `pulse8-cec` from
 //!   cached state and never blocks (R2: bounded outbound buffers, flushed on `POLLOUT`).
 //! - **Discovery without polling** (§2.5, R6, R8): inotify on `/dev` (new `cecN`, matched to its
-//!   port through the serio tag in sysfs), `/run/systemd/seats` (seat0's `ACTIVE=`) and each
-//!   port's node (other processes' opens and closes, ACL changes). No timer at idle.
+//!   port through the serio tag in sysfs) and `/run/systemd/seats` (seat0's `ACTIVE=`). No timer
+//!   at idle.
 //! - **Transmits** (§2.3): the 1.5 s bound with `K seq`; the hold while a daemon is expected
 //!   (Decision 5: one was connected within the last 10 s) for transmits no daemon took yet; a
 //!   transmit a daemon took fails when it disconnects (never sent twice, AGENTS.md rule 8); `K`
@@ -27,13 +27,15 @@
 //! - **Clients** (§2.4): one daemon at a time, handles from the daemon, `F errno` when a port
 //!   can't be created (R4), orphans closed 10 s after a daemon connects; the barrier's answer
 //!   (§3.5, [`BarrierOutcome`]) and the status lines.
-//! - **Consumers the node watch missed**: another process can open a new `/dev/cecN` between its
-//!   creation and the holder's watch. `pulse8-cec` enables the adapter and sets a non-zero ack
-//!   mask only for a consumer that configured it (logical addresses or monitor-all; the holder's
-//!   own PA ioctl claims nothing), so an adapter configured since the port's last death counts
-//!   as an open node at the next death and as the new node's first open for the barrier. Sticky
-//!   until the death: the dying adapter unconfigures and disables itself through the pty
-//!   (`cec_devnode_unregister`) before its reader returns.
+//! - **Consumers, from `pulse8-cec` alone** (D55): a consumer is a process that configured the
+//!   adapter. `pulse8-cec` enables it and sets a non-zero ack mask only then (logical addresses
+//!   or monitor-all; the holder's own PA ioctl claims nothing), so an adapter configured since
+//!   the port's last death (`claimed`) has a consumer at the next death, and the new node's
+//!   configuration is what the barrier waits for. cecd subscribes to `PrepareForSleep` before
+//!   it configures a device, so a configured node is one its wake reaches. A process that only
+//!   opens the node (`cec-ctl -d0`, a passive reader) doesn't count. Sticky until the death: the
+//!   dying adapter unconfigures and disables itself through the pty (`cec_devnode_unregister`)
+//!   before its reader returns.
 //! - **A truthful physical address**: while the daemon's last PA for a port is f.f.f.f (its
 //!   display is gone), a valid PA another process sets on the node (cecd writes one from DRM's
 //!   cached EDID for an adapter without connector info) is set back to f.f.f.f, so that the
@@ -99,14 +101,10 @@ pub(crate) const GATE_CAP_MS: Ms = 10_000;
 /// seat0 counts as active before the freeze when it lost its session at most this long before
 /// the death (§3.2).
 pub(crate) const SEAT_WINDOW_MS: Ms = 30_000;
-/// A consumer's last close at most this long before the death counts as an open node: at thaw a
-/// consumer can close its dead fd before the holder has processed the death.
-pub(crate) const CLOSE_WINDOW_MS: Ms = 1000;
-/// The barrier's rules (§3.5): seat0 inactive this long after `W`; settle time after another
-/// process opened the new node; a new node nobody opened for this long; the hard cap.
+/// The barrier's rules (§3.5): seat0 inactive this long after `W`; a new node no consumer
+/// configured for this long; the hard cap.
 pub(crate) const BARRIER_SEAT_MS: Ms = 250;
-pub(crate) const BARRIER_SETTLE_MS: Ms = 20;
-pub(crate) const BARRIER_UNOPENED_MS: Ms = 300;
+pub(crate) const BARRIER_UNCONFIGURED_MS: Ms = 300;
 pub(crate) const BARRIER_CAP_MS: Ms = 1500;
 /// Without a suspend seen, the barrier waits this long after `W` for the deaths of the live
 /// ports when another port died: an undetected sleep (shorter than [`sys::RESUME_GAP_MS`], or a
@@ -171,10 +169,10 @@ pub(crate) fn outcome_text(o: BarrierOutcome) -> &'static str {
     match o {
         BarrierOutcome::NoDeath => "no port died since the last barrier",
         BarrierOutcome::NoSeat => "seat0 had no active session before the freeze",
-        BarrierOutcome::NoConsumer => "no other process had a node open before the freeze",
+        BarrierOutcome::NoConsumer => "no consumer had configured a node before the freeze",
         BarrierOutcome::SeatLate => "seat0 not active within 250 ms",
-        BarrierOutcome::Opened => "every new node was opened by its consumer",
-        BarrierOutcome::NotOpened => "a new node was not opened within 300 ms",
+        BarrierOutcome::Configured => "every new node was configured by its consumer",
+        BarrierOutcome::NotConfigured => "a new node was not configured within 300 ms",
         BarrierOutcome::Cap => "hard cap of 1.5 s",
     }
 }
@@ -193,9 +191,9 @@ pub(crate) trait PortIo {
     /// Opens the gate of port `id`'s reader: it calls `read()` again, registering a new serio
     /// port.
     fn release(&mut self, id: u32);
-    /// Opens the node at `path` once for port `id`, keeps the fd and only then watches it.
+    /// Opens the node at `path` once for port `id` and keeps the fd.
     fn open_node(&mut self, id: u32, path: &str) -> io::Result<()>;
-    /// Removes port `id`'s node watch, has the PA worker forget the kept fd, and closes it.
+    /// Has port `id`'s PA worker forget the kept fd, and closes it.
     fn close_node(&mut self, id: u32);
     /// Has port `id`'s PA worker set `pa` on the kept fd.
     fn set_pa(&mut self, id: u32, pa: u16);
@@ -229,12 +227,10 @@ struct Tx {
 struct Node {
     path: String,
     serio: String,
-    /// The holder has it open (and watched).
+    /// The holder has it open.
     kept: bool,
     /// Matched to the port at this time.
     at: Ms,
-    /// Another process first opened it at this time.
-    opened: Option<Ms>,
 }
 
 /// A death the next barrier looks at.
@@ -242,7 +238,7 @@ struct Node {
 struct Death {
     /// seat0 was active before the freeze (§3.2's rule).
     seat: bool,
-    /// Another process had the old node open.
+    /// A consumer had configured the old adapter.
     consumer: bool,
 }
 
@@ -262,9 +258,6 @@ struct Port {
     node: Option<Node>,
     /// The daemon's last physical address, applied to every new node.
     pa: u16,
-    /// Other processes' opens of the node, and when the last one closed.
-    consumers: u32,
-    last_close: Option<Ms>,
     tx: Option<Tx>,
     /// A connected daemon hasn't re-opened it: closed then.
     orphan_at: Option<Ms>,
@@ -294,12 +287,12 @@ impl Port {
             Some(_) => "re-registering",
         };
         let mut line = format!(
-            "{} node {node} adapter {serio} pts {} pa {} daemon {} state {state} opens {}",
+            "{} node {node} adapter {serio} pts {} pa {} daemon {} state {state} {}",
             self.key,
             self.pts,
             PhysAddr(self.pa),
             if self.handle.is_some() { "attached" } else { "detached" },
-            self.consumers,
+            if self.claimed { "claimed" } else { "idle" },
         );
         let mut max = MAX_LEN - 2;
         while line.len() > max {
@@ -586,8 +579,6 @@ impl Core {
                     gate: None,
                     node: None,
                     pa: PA_INVALID,
-                    consumers: 0,
-                    last_close: None,
                     tx: None,
                     orphan_at: None,
                     death: None,
@@ -698,13 +689,10 @@ impl Core {
                 None => None,
             };
             p.to_pty(&self.scratch);
-            // A consumer configured the adapter; its open may have come before the node watch.
-            if matches!(event, Some(Msg::Enable { on: true } | Msg::AckMask { mask: 1.. })) {
+            // A consumer configured the adapter.
+            if !p.claimed && matches!(event, Some(Msg::Enable { on: true } | Msg::AckMask { mask: 1.. })) {
                 p.claimed = true;
-                if let Some(n) = p.node.as_mut().filter(|n| n.opened.is_none()) {
-                    n.opened = Some(now);
-                    log(Level::Debug, format_args!("{}: {} configured by a consumer", p.key, n.path));
-                }
+                log(Level::Debug, format_args!("{}: the adapter was configured by a consumer", p.key));
             }
             if let Some(m) = event {
                 to_daemon(&mut self.clients, self.daemon, p.handle, &m);
@@ -773,15 +761,11 @@ impl Core {
         let daemon_gate = self.daemon.is_some();
         let daemon = self.daemon;
         let p = &mut self.ports[i];
-        // A configured adapter: a consumer the node watch may have missed.
-        let consumer =
-            p.consumers > 0 || p.last_close.is_some_and(|t| now.saturating_sub(t) <= CLOSE_WINDOW_MS) || p.claimed;
+        let consumer = p.claimed;
         // The kept fd first: it would keep the old adapter's minor (§2.5).
         if p.node.take().is_some_and(|n| n.kept) {
             io.close_node(id);
         }
-        p.consumers = 0;
-        p.last_close = None;
         p.claimed = false;
         // R7: the daemon must not send it late.
         if let Some(t) = p.tx.take() {
@@ -848,9 +832,7 @@ impl Core {
         }
         to_daemon(&mut self.clients, self.daemon, p.handle, &Msg::Node { path: &path });
         log(Level::Info, format_args!("{}: {path} on {serio} (pts {})", p.key, p.pts));
-        // Configured before its creation reached us: opened by a consumer already.
-        let opened = p.claimed.then_some(now);
-        p.node = Some(Node { path, serio: serio.to_owned(), kept, at: now, opened });
+        p.node = Some(Node { path, serio: serio.to_owned(), kept, at: now });
         self.settle(now, io);
     }
 
@@ -887,33 +869,6 @@ impl Core {
             );
             io.set_pa(id, PA_INVALID);
         }
-    }
-
-    /// inotify `mask` on port `id`'s node: another process opened or closed it, or its
-    /// attributes (the ACL) changed.
-    pub(crate) fn node_event(&mut self, id: u32, mask: u32, now: Ms, io: &mut impl PortIo) {
-        let Some(i) = self.port_index(id) else {
-            return;
-        };
-        let p = &mut self.ports[i];
-        let Some(n) = p.node.as_mut() else {
-            return;
-        };
-        if mask & sys::IN_OPEN != 0 {
-            p.consumers += 1;
-            n.opened.get_or_insert(now);
-        }
-        if mask & (sys::IN_CLOSE_WRITE | sys::IN_CLOSE_NOWRITE) != 0 {
-            p.consumers = p.consumers.saturating_sub(1);
-            if p.consumers == 0 {
-                p.last_close = Some(now);
-            }
-        }
-        if mask & sys::IN_ATTRIB != 0 {
-            log(Level::Debug, format_args!("{}: {} changed its attributes (ACL)", p.key, n.path));
-        }
-        log(Level::Debug, format_args!("{}: {} opened by {} other process(es)", p.key, n.path, p.consumers));
-        self.settle(now, io);
     }
 
     /// seat0's state from its file (§3.2).
@@ -1039,25 +994,21 @@ impl Core {
             }
             next = next.min(late);
         }
-        let (mut done, mut unopened) = (true, false);
-        for p in relevant {
+        // The new adapter configured: its consumer subscribed to `PrepareForSleep` before.
+        let (mut done, mut unconfigured) = (true, false);
+        for p in relevant.filter(|p| !p.claimed) {
             match &p.node {
-                Some(Node { opened: Some(t), .. }) if now < t + BARRIER_SETTLE_MS => {
-                    done = false;
-                    next = next.min(t + BARRIER_SETTLE_MS);
-                }
-                Some(Node { opened: Some(_), .. }) => {}
-                Some(n) if now >= n.at + BARRIER_UNOPENED_MS => unopened = true,
+                Some(n) if now >= n.at + BARRIER_UNCONFIGURED_MS => unconfigured = true,
                 Some(n) => {
                     done = false;
-                    next = next.min(n.at + BARRIER_UNOPENED_MS);
+                    next = next.min(n.at + BARRIER_UNCONFIGURED_MS);
                 }
                 None => done = false,
             }
         }
-        match (done, unopened) {
-            (true, false) => Verdict::Answer(BarrierOutcome::Opened),
-            (true, true) => Verdict::Answer(BarrierOutcome::NotOpened),
+        match (done, unconfigured) {
+            (true, false) => Verdict::Answer(BarrierOutcome::Configured),
+            (true, true) => Verdict::Answer(BarrierOutcome::NotConfigured),
             (false, _) => Verdict::WaitUntil(next),
         }
     }
@@ -1153,7 +1104,6 @@ fn lock(ctl: &ReaderCtl) -> MutexGuard<'_, ReaderGate> {
 /// A port's kept `/dev/cecN`.
 struct KeptNode {
     file: Arc<File>,
-    watch: Watch,
     /// Tags its watcher's datagrams: one from an earlier node of the port is dropped.
     serial: u32,
 }
@@ -1252,7 +1202,6 @@ fn state_datagram(id: u32, serial: u32, pa: u16) -> [u8; 10] {
 struct Shell {
     ports: HashMap<u32, PortRes>,
     inotify: Inotify,
-    node_watches: HashMap<Watch, u32>,
     /// The readers' and node watchers' end of the wake socket.
     wake: UnixDatagram,
     /// The last [`KeptNode::serial`].
@@ -1287,9 +1236,6 @@ impl PortIo for Shell {
     fn open_node(&mut self, id: u32, path: &str) -> io::Result<()> {
         let res = self.ports.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
         let node = sys::open_cec(Path::new(path))?;
-        let mask = sys::IN_OPEN | sys::IN_CLOSE_WRITE | sys::IN_CLOSE_NOWRITE | sys::IN_ATTRIB;
-        let w = self.inotify.add_watch(Path::new(path), mask)?;
-        self.node_watches.insert(w, id);
         self.serial = self.serial.wrapping_add(1);
         let (file, serial) = (Arc::new(node), self.serial);
         let watched = self.wake.try_clone().and_then(|wake| {
@@ -1299,7 +1245,7 @@ impl PortIo for Shell {
         if let Err(e) = watched {
             log(Level::Warn, format_args!("port {id}: watching {path}: {e}: its PA is not kept truthful"));
         }
-        res.node = Some(KeptNode { file, watch: w, serial });
+        res.node = Some(KeptNode { file, serial });
         Ok(())
     }
 
@@ -1307,14 +1253,8 @@ impl PortIo for Shell {
         let Some(res) = self.ports.get_mut(&id) else {
             return;
         };
-        if let Some(KeptNode { file, watch, .. }) = res.node.take() {
-            // Before the close, so that the holder's own close isn't an event.
-            if let Err(e) = self.inotify.rm_watch(watch) {
-                log(Level::Debug, format_args!("port {id}: inotify_rm_watch: {e}"));
-            }
-            self.node_watches.remove(&watch);
+        if res.node.take().is_some() {
             res.pa.forget();
-            drop(file);
         }
     }
 
@@ -1380,7 +1320,7 @@ pub(crate) fn main(path: &Path) -> u8 {
         let dev = inotify.add_watch(Path::new(DEV), sys::IN_CREATE | sys::IN_ONLYDIR)?;
         let (wake_main, wake) = UnixDatagram::pair()?;
         wake_main.set_nonblocking(true)?;
-        let shell = Shell { ports: HashMap::new(), inotify, node_watches: HashMap::new(), wake, serial: 0 };
+        let shell = Shell { ports: HashMap::new(), inotify, wake, serial: 0 };
         Ok((listener, shell, wake_main, dev))
     };
     let (listener, mut shell, wake, dev) = match setup() {
@@ -1567,12 +1507,8 @@ fn handle_inotify(core: &mut Core, shell: &mut Shell, dev: Watch, seats: Option<
             } else if mask & sys::IN_IGNORED != 0 {
                 log(Level::Warn, format_args!("{DEV}: watch removed: no new nodes are seen"));
             }
-        } else if Some(w) == seats {
-            if name == SEAT0 {
-                core.seat(read_seat0(), now, shell);
-            }
-        } else if let Some(&id) = shell.node_watches.get(&w) {
-            core.node_event(id, mask, now, shell);
+        } else if Some(w) == seats && name == SEAT0 {
+            core.seat(read_seat0(), now, shell);
         }
     }
 }

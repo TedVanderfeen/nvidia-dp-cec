@@ -106,9 +106,9 @@ rarely changes ([Restarts and upgrades](#restarts-and-upgrades)).
 
 `daemon/src/holder.rs` is a pure state machine, `Core`, fed the clock
 (`CLOCK_MONOTONIC` ms, which stops during suspend), socket and pty bytes,
-reader deaths, inotify events and seat0's state, plus an I/O shell that runs
-the `poll()` loop and owns the threads and fds. The host tests drive `Core`
-directly.
+reader deaths, new nodes, node states and seat0's state, plus an I/O shell
+that runs the `poll()` loop and owns the threads and fds. The host tests
+drive `Core` directly.
 
 - **Per port:** the pty master and the `serport` slave (`TIOCSETD`
   `N_MOUSE`, which `serport` allows only with `CAP_SYS_ADMIN`; `SPIOCSTYPE`
@@ -128,24 +128,24 @@ directly.
   appends whole messages to a bounded buffer and writes what the fd takes;
   the rest goes on `POLLOUT` (64 KiB per connection, 4 KiB per pty).
 - **Discovery without polling:** inotify on `/dev` (`IN_CREATE` of `cecN`,
-  matched to its port through the serio tag in sysfs), on
-  `/run/systemd/seats` (logind renames `seat0.XXXXXX` to `seat0`) and on each
-  port's node (other processes' opens and closes, udev's ACL changes). There
+  matched to its port through the serio tag in sysfs) and on
+  `/run/systemd/seats` (logind renames `seat0.XXXXXX` to `seat0`). There
   is no timer at idle; `pulse8-cec` pings every 15 s, which the main thread
   answers.
-- **The kept fd:** the holder opens each new node exactly once, before
-  adding its watch, so every `IN_OPEN` it sees is someone else's; the PA
-  worker uses that fd. It is closed with its watch at a port death and when
-  the port goes, because an open fd keeps the old adapter's minor, and the
-  re-created adapter would come back as `/dev/cec1` instead of `/dev/cec0`.
-- **Consumers the watch missed:** cecd or libcec can open a new node between
-  its creation and the holder's watch. `pulse8-cec` sends `SET_CONTROLLED 1`
-  or a non-zero `SET_ACK_MASK` only when a consumer configures the adapter
-  (logical addresses or monitor-all; the holder's PA ioctl claims nothing),
-  so a port whose adapter was configured since its last death counts as
-  having a consumer at the next death, and that configuration counts as the
-  new node's first open for the barrier. The mark stays until the death:
-  the dying adapter unconfigures itself through the pty first.
+- **The kept fd:** the holder opens each new node exactly once; the PA
+  worker and the node watcher use that fd. It is closed at a port death and
+  when the port goes, because an open fd keeps the old adapter's minor, and
+  the re-created adapter would come back as `/dev/cec1` instead of
+  `/dev/cec0`.
+- **Consumers, from `pulse8-cec` alone (D55):** a consumer is a process
+  that configured the adapter. `pulse8-cec` sends `SET_CONTROLLED 1` or a
+  non-zero `SET_ACK_MASK` only then (logical addresses or monitor-all; the
+  holder's PA ioctl claims nothing), so a port whose adapter was configured
+  since its last death is `claimed` in `status`, has a consumer at its next
+  death, and the new adapter's configuration is what the barrier waits for.
+  A process that only opens the node (`cec-ctl -d0`, a reader) doesn't
+  count. The mark stays until the death: the dying adapter unconfigures
+  itself through the pty first.
 - **A truthful physical address** (F103): while the daemon's last PA for a
   port is f.f.f.f (its display is gone), a valid PA that another process
   sets on the node is set back to f.f.f.f through the PA worker, with one
@@ -229,7 +229,7 @@ Protocol 1.0.
 
 At a system sleep the freezer ends each reader's `read()`, so `serport`
 unregisters the serio port and `pulse8-cec` its adapter: `/dev/cecN` goes.
-After thaw the holder closes the port's kept fd and watch, sends `K` for a
+After thaw the holder closes the port's kept fd, sends `K` for a
 transmit in flight and then `D gen` to the daemon, resets the emulated
 firmware, and holds the reader before its next `read()` until two gates are
 open. Each gate opens at the latest 10 s after the death (with a warning),
@@ -264,7 +264,7 @@ physical address the daemon sent.
 moment. logind sends that signal only after `systemd-suspend.service` (and
 the hibernate variants) finished, so the barrier, an `ExecStartPost=-`
 drop-in (`packaging/90-nvidia-dp-cec.conf`) running `nvidia-dp-cecd
-resume-barrier`, delays it until the re-created nodes are open. The client
+resume-barrier`, delays it until the re-created nodes are configured. The client
 connects as role `B`, sends `W`, and exits 0 on the answer, after 2 s, or at
 once without a holder. The holder answers:
 
@@ -272,14 +272,13 @@ once without a holder. The holder answers:
 |---|---|
 |No port died since the last barrier|At once|
 |seat0 had no active session before the freeze|At once|
-|No other process had the old node open before the freeze|At once|
+|No consumer had configured the old adapter before the freeze|At once|
 |seat0 not active when `W` arrives, nor 250 ms later (the VT switch back runs in a later unit)|After 250 ms|
-|Every port that had a consumer has its new node, opened by another process (`IN_OPEN`)|20 ms after that open|
-|A new node nobody opened within 300 ms|After those 300 ms|
+|Every port that had a consumer has its new adapter configured by a consumer|At that configuration|
+|A new node no consumer configured within 300 ms|After those 300 ms|
 |Otherwise|1.5 s after `W`|
 
-"Died" and "opened" include what the holder hasn't seen yet when `W`
-arrives:
+"Died" includes what the holder hasn't seen yet when `W` arrives:
 
 - **After a suspend:** the holder compares `CLOCK_BOOTTIME` −
   `CLOCK_MONOTONIC` after every `poll()`; when it grew by at least 1 s
@@ -290,14 +289,12 @@ arrives:
 - **Without a suspend seen** (a shorter sleep or a freeze without one): when
   one port died and others are still live, the barrier waits 100 ms
   (`BARRIER_GRACE_MS`) for their deaths before applying the rules.
-- **Opened:** an `IN_OPEN` from another process, or the new adapter
-  configured by a consumer (`SET_CONTROLLED 1` or a non-zero ack mask, as
-  [above](#the-holder)).
 
-The 20 ms cover cecd's step from opening the node to subscribing that
-device's task to `PrepareForSleep`. On the rig cecd took about 160 ms from
-finding the node to publishing its D-Bus object, but it subscribes before it
-publishes, and every wake went out (F99). The holder logs one line per barrier
+cecd subscribes the device's task to `PrepareForSleep` before it configures
+the device (`cecd/src/dbus.rs:458`, then `configure_dev` in
+`cecd/src/device.rs:107-111`), so a configured node is one its wake
+reaches; on the rig `SET_CONTROLLED 1` reached the holder 1.2 ms after cecd
+found the node (F102's `wake2.txt`). The holder logs one line per barrier
 with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
 after the resume, so the barrier then answers at once in the normal case; it
@@ -617,8 +614,8 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   their generations and races, a close during a gate, orphans, every barrier
   row, the barrier after a suspend (a `W` before the death, deaths split
   around the `W`) and its grace without one, a consumer known by its
-  configuration, a valid PA from elsewhere set back only while the daemon's
-  is f.f.f.f, the status lines, no deadline at idle;
+  configuration (D55), a valid PA from elsewhere set back only while the
+  daemon's is f.f.f.f, the status lines, no deadline at idle;
 - the protocol (`test_holder_proto.rs`): every kind both ways, partial reads
   at every byte boundary, bad `len`, unknown kinds, malformed payloads, the
   hello's major across versions, the bounded buffer against writers that
@@ -663,9 +660,9 @@ host kernel, a debug kernel (mainline with KASAN, lockdep,
   `DEBUG_KOBJECT_RELEASE` frees minors late), the daemon gate and its
   races, the transmit bound, the hold and a taken transmit at disconnect,
   the 64 KiB client cap, `status`, every `resume-barrier` row and the seat
-  gate, the inotify events the holder relies on, a PA set from elsewhere
-  while the display is gone, no `poll()` spin at a freeze, and libcec's
-  `cec-client` across a daemon restart and a freeze;
+  gate, a passive opener against a configuring consumer, a PA set from
+  elsewhere while the display is gone, no `poll()` spin at a freeze, and
+  libcec's `cec-client` across a daemon restart and a freeze;
 - the systemd suite (`vng --systemd`), with the units from `packaging/` as
   written: the modules loaded by the holder unit, start order, a real
   `systemctl suspend` with the barrier drop-in, holder crash recovery
