@@ -120,7 +120,7 @@ pub(crate) enum Msg<'a> {
     HelloReply { major: u8, minor: u8, build_id: [u8; 8] },
     /// `O`, D → H: open the port for this display key (`PCI/display-id`), creating it if new.
     Open { key: &'a str },
-    /// `C`, D → H: the display is gone (the registry's unregister).
+    /// `C`, D → H: the display is gone (the adapter table's unregister).
     Close,
     /// `R`, D → H: a frame received from the bus.
     Rx { frame: &'a [u8] },

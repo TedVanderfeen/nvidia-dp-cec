@@ -188,3 +188,19 @@ impl Host for FakeHost {
         level != Level::Debug || self.debug
     }
 }
+
+/// An EDID of manufacturer "DEL" with physical address `pa` in its HDMI VSDB.
+pub(crate) fn hdmi_edid(pa: u16) -> Vec<u8> {
+    let block = crate::edid::EDID_BLOCK;
+    let mut e = vec![0u8; 2 * block];
+    e[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+    e[8] = 0x10;
+    e[9] = 0xac;
+    e[126] = 1;
+    let c = &mut e[block..];
+    c[0] = 0x02;
+    c[1] = 0x03;
+    c[2] = 10;
+    c[4..10].copy_from_slice(&[0x65, 0x03, 0x0c, 0x00, (pa >> 8) as u8, pa as u8]);
+    e
+}

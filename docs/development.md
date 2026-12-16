@@ -46,7 +46,7 @@ pulse8-cec ── serio ── serport line discipline on /dev/pts/K
         │ Pulse-Eight frames (0xff … 0xfe) on the pty
 port holder: pty master; answers set-up, ping, ack mask, controlled mode itself
         │ SOCK_STREAM, /run/nvidia-dp-cec/holder.sock
-daemon: engine, registry
+daemon: engine, adapter table
         │ NV0073_CTRL_CMD_DP_AUXCH_CTRL, one RM call per AUX transaction
 adapter firmware ── HDMI CEC line ── TV
 ```
@@ -213,7 +213,7 @@ Protocol 1.0.
 |D → H|`P`|PA (2 bytes)|Physical address; `ffff` invalid|
 |D → H|`U`|gen|Answer to `D gen`: an RM call returned after the daemon read that `D`|
 |H → D|`A`|existing|Port attached; for an existing port `E`, `M` and `N` follow|
-|H → D|`F`|errno|Opening the port failed; the registry retries at a later scan|
+|H → D|`F`|errno|Opening the port failed; the daemon retries at a later scan|
 |H → D|`E`|on|`SET_CONTROLLED` (the driver's `adap_enable`)|
 |H → D|`M`|mask (2 bytes)|`SET_ACK_MASK`; the daemon adds the broadcast bit|
 |H → D|`X`|seq, bcast, frame|A transmit|
@@ -357,10 +357,9 @@ host tests include its files by `#[path]`.
 |`holder.rs`|The port holder ([above](#the-holder)) and its one-shot clients, `resume-barrier` and `status`|
 |`holder_proto.rs`|The holder protocol, both ends ([above](#the-holder-protocol)), and the bounded outbound buffer|
 |`pulse8.rs`|The emulated Pulse-Eight firmware: the driver's framing with its escapes, the command answers, transmit collection and results, the sysfs match of a new `cecN` to its pts tag, the PA worker|
-|`holder_link.rs`|The daemon's end: `HolderLink` (hello, handles, the inbound queue that lets the daemon look ahead for `K`, the `U gen` answers) and `HolderRegistrar`, the registry's `Registrar` over the holder's ports|
+|`holder_link.rs`|The daemon's end: `HolderLink` (hello, handles, the inbound queue that lets the daemon look ahead for `K`, the `U gen` answers)|
 |`run.rs`|The service loop: `poll()` on the holder's socket and the RM event fd, the engine runs, resume detection, the daemon gate's answers, the stop|
-|`port.rs`|`DaemonPort`, the engine's `CecPort` over the registry, and what the holder sends: `E`/`M` as the engine's requests (with `run --snoop`, `E` also switches the adapter's snooping), `X` with one attempt, `K`, `D gen`|
-|`registry.rs`|`DisplayRegistry`: when to register and unregister each display's port|
+|`registry.rs`|The adapter table, `Registry`: one `Adapter` per CEC-capable display, keyed by GPU and RM display id, with its probe, its holder handle, name and physical address, its unregister delay and its tunneling state, next to the `HolderLink`. When to register and unregister each display's port, and what the holder sends: `A`/`F`, `E`/`M` as the engine's requests (with `run --snoop`, `E` also switches the adapter's snooping), `X` with one attempt, `K`, `D gen`|
 |`discover.rs`|Names, the port key, the physical address, the unregister delay and its constants|
 |`drm.rs`|The DRM connector of a display through `/sys/class/drm`, for `probe` and the registration log line|
 |`nvctl.rs`|`/dev/nvidiactl` and `/dev/nvidiaN`, `IoctlRm` (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`), the ioctl-only RM ABI, RM events on a file descriptor and which GPU each one is for; the wait for the device nodes; the RM call counter; refuses drivers older than 535|
@@ -451,10 +450,11 @@ The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 |`rm/`|`RmCall`, `RmClient` (with the GPUs card info lists, `Card`), the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs with a display, set up once at the start)|
 |`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the inputs from the event loop|
 
-The engine reports raw facts to a `CecPort`: each CEC-capable display it
-sees, the end of each scan, received messages and transmit results. It makes
-no registration decisions and knows no adapter names, so its log lines name
-the GPU and display ([troubleshooting](install.md#troubleshooting)). The
+The engine hands raw facts to the adapter table (`registry.rs`): each
+CEC-capable display it sees, the end of each scan, received messages and
+transmit results, and it services the adapters the table has registered. It
+makes no registration decisions and knows no adapter names, so its log lines
+name the GPU and display ([troubleshooting](install.md#troubleshooting)). The
 first failed poll of a run logs at debug; a second in a row warns once with
 both failures' AUX details. The idle cost is the RM calls: with DP IRQ and
 hotplug events one state check per enabled adapter and one connect-state
@@ -469,8 +469,9 @@ and a test fake:
 |`RmCall`, `RmClient: RmCall`|`IoctlRm` (`daemon/src/nvctl.rs`), `FakeRm`|
 |`AuxBackend`|`GpuAux`, the DPCD fake|
 |`Clock`, `Host`|daemon, test|
-|`CecPort`|`DaemonPort` (`daemon/src/port.rs`), `FakePort`|
-|`Registrar`|`HolderRegistrar` (`daemon/src/holder_link.rs`), `FakeRegistrar`|
+
+The adapter table has no trait: the tests drive the real one over a real
+`HolderLink` whose other end is a fake holder.
 
 The engine is generic, not `dyn`: the daemon instantiates it once.
 
@@ -585,7 +586,9 @@ daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
 over a socket pair, and the parts of `sys.rs` and `nvctl.rs` that run
 unprivileged), and the fakes live only there: `fake.rs` (a DPCD that enforces
 rule 1 and the 16-byte limit, and `Host`), `fake_rm.rs` (RM that panics on a
-second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
+second call within one transaction), `fake_holder.rs` (the holder's end of a
+socket pair whose other end is a real `HolderLink`), `fake_drm.rs` (a
+temporary `/sys/class/drm` tree).
 `build.rs` sets a fixed holder build id. The `test_*.rs` files cover:
 
 - the holder's state core (`test_holder.rs`): the hello, handles and `F`,
@@ -607,14 +610,17 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
 - the daemon's end (`test_holder_link.rs`): the hello, its one deadline and
   its exit codes, handles, a `K` before or while a transmit is taken, `U gen`
   only after an RM call returned after the `D`, the output cap;
-- the registry (`test_registry.rs`, `test_discover.rs`): registration in the
-  scan that finds a display, never again for a connector, names, keys,
-  physical addresses, the holder's `F` retried with one log line, the
-  unregister delay;
+- the adapter table (`test_registry.rs`, `test_discover.rs`): registration
+  in the scan that finds a display, never again for a connector, names,
+  keys, physical addresses, fresh handles, the holder's `F` retried with one
+  log line, the unregister delay, a full table, the level of a failing
+  disable;
 - the AUX layer, the tunneling registers, DPCD, EDID, pump timing, the scan
   cache, GPU set-up and RM discovery (`test_rm_gpu.rs`), whole engine runs
-  (`test_engine.rs`), the sysfs connector lookup on temporary trees
-  (`test_drm.rs`), the RM event and node-wait logic (`test_nvctl.rs`), the
+  over the adapter table with what reaches the holder and the holder's `E`,
+  `M`, `X`, `K` and `D` (`test_engine.rs`), the sysfs connector lookup on
+  temporary trees (`test_drm.rs`), the RM event and node-wait logic
+  (`test_nvctl.rs`), the
   `EINTR` and resume rules and the holder's unprivileged platform calls (pty,
   `poll`, signal masks, inotify, `sd_notify`; `test_sys.rs`), `probe` and
   `test-tx` against `FakeRm` (`test_cmd.rs`), and driver version parsing.

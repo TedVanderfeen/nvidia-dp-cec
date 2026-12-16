@@ -1,44 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! End-to-end runs of the engine (`daemon/src/engine.rs`) against `FakeRm` and `FakePort`
-//! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the
-//! adapters an IRQ polls per GPU, system resume, block-off, poll-error counting, and the end of
-//! an adapter's registration. The `registry_*` tests report into the daemon's real display
-//! registry instead (`RegistryPort`, as the daemon's `DaemonPort` does), for what `FakePort` does
-//! not model: fresh ids per registration and the unregister delay.
+//! End-to-end runs of the engine (`daemon/src/engine.rs`) against `FakeRm` and the daemon's real
+//! adapter table (`daemon/src/registry.rs`), whose holder link ends in a `FakeHolder` (design
+//! §3.1): what each scan registers and reads, the unregister deadline, what reaches the holder
+//! (received frames, transmit results), the holder's `E`, `M`, `X`, `K` and `D`, transmit
+//! abort and timeout, the adapters an IRQ polls per GPU, system resume, block-off, poll-error
+//! counting, and the end of an adapter's tunnelling.
 
-use crate::fake::{rm, Fake, FakeHost, NACK};
-use crate::fake_port::{FakePort, RegistryPort, Report};
-use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
-use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
-use crate::discover::UNREGISTER_DELAY_MS;
-use crate::registry::DisplayRegistry;
 use crate::aux::AuxError;
+use crate::discover::UNREGISTER_DELAY_MS;
 use crate::dpcd::*;
-use crate::engine::{
-    adapter_release, adapter_request, adapter_transmit, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals,
-};
-use crate::host::{Level, PciAddr};
+use crate::engine::{adapter_release, adapter_request, adapter_transmit, Engine, Request, Signals};
+use crate::fake::{hdmi_edid, rm, Fake, FakeHost, NACK};
+use crate::fake_drm::DrmTree;
+use crate::fake_holder::{link, sent, FakeHolder};
+use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
+use crate::holder_proto::{Msg, TxStatus};
+use crate::host::Level;
 use crate::pump::{IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, TX_TIMEOUT_MS};
+use crate::registry::Registry;
 use crate::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
 use crate::rm::session::Session;
 use crate::rm::EventKind;
-use crate::tunnel::{TX_ERROR, TX_OK};
+use crate::sys;
 
 const TV: u32 = 0x0100;
 const TV2: u32 = 0x0200;
 const MONITOR: u32 = 0x0400;
 const HDMI: u32 = 0x0800;
 const BUS: u8 = 0x01;
-const PCI: PciAddr = PciAddr { domain: 0, bus: BUS as u32, devfn: 0 };
-const TV_EDID: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00tv edid";
+const KEY: &str = "0000:01:00.0/0x00000100";
+/// The physical address in the TV's EDID.
+const PA: u16 = 0x1000;
+const INVALID: u16 = 0xffff;
 const IDENT: &[u8; DP_DEVICE_ID_LEN] = b"\x00\x1c\xf87218\0\0\x10\x01\x02";
 /// The state check (and safety poll) interval with DP IRQ events.
 const C: u64 = IRQ_CHECK_MS;
 
-/// A DP→HDMI adapter with CEC tunnelling (CH7218-like) and an EDID.
+/// A DP→HDMI adapter with CEC tunnelling (CH7218-like) and an EDID with physical address
+/// [`PA`].
 fn cec_display(id: u32) -> FakeDisplay {
     let mut d = FakeDisplay::dp(id);
-    d.edid = TV_EDID.to_vec();
+    d.edid = hdmi_edid(PA);
     let f = &mut d.dpcd;
     f.set(DP_DPCD_REV, 0x14);
     f.set(DP_DOWNSTREAMPORT_PRESENT, DP_DWN_STRM_PORT_PRESENT);
@@ -62,33 +64,66 @@ fn hdmi(id: u32) -> FakeDisplay {
     d
 }
 
+/// A received frame from the TV in the DPCD's RX buffer, flagged.
+fn rx_frame(f: &mut Fake, msg: [u8; 2]) {
+    f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
+    f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
+    f.set(DP_CEC_RX_MESSAGE_BUFFER, msg[0]);
+    f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, msg[1]);
+}
+
+/// The holder's transmit `seq` of `40:04`.
+fn x(seq: u8) -> Msg<'static> {
+    Msg::Transmit { seq, bcast: false, frame: &[0x40, 0x04] }
+}
+
+/// The daemon's result `status` for transmit `seq` on port `port`.
+fn t(port: u8, seq: u8, status: TxStatus) -> (u8, String) {
+    sent(port, Msg::TxResult { seq, status })
+}
+
 struct Rig {
     rm: FakeRm,
     s: Session<FakeRm>,
     e: Engine<FakeRm>,
     sig: Signals,
-    port: FakePort,
+    reg: Registry,
+    holder: FakeHolder,
+    drm: DrmTree,
     host: FakeHost,
 }
 
 impl Rig {
     /// One GPU at bus [`BUS`] with these displays.
     fn new(displays: Vec<FakeDisplay>) -> Self {
+        Self::with_delay(displays, Some(UNREGISTER_DELAY_MS))
+    }
+
+    /// As [`Rig::new`], with an unregister delay of `delay` ms.
+    fn with_delay(displays: Vec<FakeDisplay>, delay: Option<u64>) -> Self {
         let mut gpu = FakeGpu::new(0xa00, 0, BUS);
         gpu.displays = displays;
-        Self::with_rm(FakeRm::new(620, vec![gpu]))
+        Self::with(FakeRm::new(620, vec![gpu]), delay)
     }
 
     fn with_rm(rm: FakeRm) -> Self {
+        Self::with(rm, Some(UNREGISTER_DELAY_MS))
+    }
+
+    /// Over `rm`, with an empty DRM tree (the adapters are named after their display ids).
+    fn with(rm: FakeRm, delay: Option<u64>) -> Self {
         let host = FakeHost::new();
         let s = rm.session(&host);
         let e = Engine::new(&s, &host);
-        Rig { rm, s, e, sig: Signals::new(), port: FakePort::new(), host }
+        let (l, holder) = link();
+        let drm = DrmTree::new();
+        let reg = Registry::new(l, delay, drm.root().to_path_buf());
+        Rig { rm, s, e, sig: Signals::new(), reg, holder, drm, host }
     }
 
     /// One engine run; the delay to the next.
     fn run(&mut self) -> u64 {
-        self.e.run(&self.s, &mut self.sig, &mut self.port, &self.host)
+        self.e.run(&self.s, &mut self.reg, &mut self.sig, &self.host)
     }
 
     /// Runs at `now`.
@@ -102,22 +137,27 @@ impl Rig {
         self.rm.with(|s| f(&mut s.gpus[0].displays.iter_mut().find(|d| d.id == id).unwrap().dpcd))
     }
 
-    fn id(&self, display_id: u32) -> AdapterId {
-        self.port.id_of(PCI, display_id).expect("the display has an adapter")
+    /// The table entry of display `display_id` on GPU index `gpu`.
+    fn pos(&self, gpu: usize, display_id: u32) -> usize {
+        self.reg.position(gpu, display_id).expect("the display has an entry")
     }
 
+    /// The holder's handle of display `display_id` (of the first GPU).
+    fn handle(&self, display_id: u32) -> u8 {
+        self.reg.adapters[self.pos(0, display_id)].handle.expect("the display is registered")
+    }
+
+    /// A CEC framework request on display `display_id`'s adapter (of the first GPU).
     fn request(&mut self, display_id: u32, req: Request) -> Result<(), AuxError> {
-        let id = self.id(display_id);
-        let mut io = self.port.io(id).unwrap();
-        adapter_request(&self.s, 0, display_id, &mut io, req, &self.host)
+        let i = self.pos(0, display_id);
+        adapter_request(&self.s, 0, display_id, &mut self.reg.adapters[i].io, req, &self.host)
     }
 
-    /// The framework's transmit of `msg` with `attempts` on `display_id`'s adapter, never
-    /// cancelled; whether it was sent.
+    /// A transmit of `msg` with `attempts` on `display_id`'s adapter, never cancelled; whether it
+    /// was sent.
     fn transmit(&mut self, display_id: u32, attempts: u8, msg: &[u8]) -> Result<bool, AuxError> {
-        let id = self.id(display_id);
-        let mut io = self.port.io(id).unwrap();
-        adapter_transmit(&self.s, 0, display_id, &mut io, msg, attempts, || false, &self.host)
+        let i = self.pos(0, display_id);
+        adapter_transmit(&self.s, 0, display_id, &mut self.reg.adapters[i].io, msg, attempts, || false, &self.host)
     }
 
     /// Enables tunnelling of `display_id` with logical address 4.
@@ -126,130 +166,124 @@ impl Rig {
         self.request(display_id, Request::LogAddrMask(1 << 4)).unwrap();
     }
 
-    /// One engine run at `now` reporting into the display registry `reg`, as the daemon's
-    /// `DaemonPort` does; the delay to the next.
-    fn run_registry(&mut self, reg: &mut DisplayRegistry<FakeRegistrar>, now: u64) -> u64 {
-        self.host.set_now(now);
-        self.e.run(&self.s, &mut self.sig, &mut RegistryPort { registry: reg }, &self.host)
+    /// What the daemon sent the holder since the last call.
+    fn got(&mut self) -> Vec<(u8, String)> {
+        self.holder.flushed(&mut self.reg.link)
     }
 
-    /// A CEC framework request on display [`TV`]'s registered adapter `id`.
-    fn registry_request(&self, reg: &DisplayRegistry<FakeRegistrar>, id: u32, req: Request) -> Result<(), AuxError> {
-        let a = reg.adapter(AdapterId::new(id).unwrap()).expect("adapter registered");
-        adapter_request(&self.s, 0, TV, &mut a.io.borrow_mut(), req, &self.host)
+    /// The daemon reads and handles what the holder sent, with `run --snoop` or not.
+    fn deliver(&mut self, snoop: bool) {
+        assert!(self.reg.link.read().unwrap());
+        self.reg.holder_events(&self.s, &mut self.sig, snoop, sys::boot_offset_ms(), &self.host);
     }
 
-    fn take_reports(&mut self) -> Vec<Report> {
-        std::mem::take(&mut self.port.reports)
-    }
-
-    fn tx_done(&self) -> Vec<u32> {
-        self.port.reports.iter().filter_map(|r| matches!(r, Report::TxDone { .. }).then(|| r.clone())).map(|r| match r {
-            Report::TxDone { status, .. } => status,
-            _ => unreachable!(),
-        }).collect()
+    /// The holder sends `msg` for `port`, which the daemon handles.
+    fn from_holder(&mut self, port: u8, msg: Msg<'_>) {
+        self.holder.send(port, msg);
+        self.deliver(false);
     }
 }
 
+/// `GET_EDID_V2` calls so far.
+fn edid_reads(r: &Rig) -> usize {
+    r.rm.controls(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2)
+}
+
+/// `GET_CONNECT_STATE` calls (the scans' display lists) so far.
+fn connect_reads(r: &Rig) -> usize {
+    r.rm.controls(system_ctrl_ids(620).1)
+}
+
 #[test]
-fn scan_reports_cec_displays_then_scan_done() {
+fn scan_registers_the_cec_displays_only() {
     let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR), hdmi(HDMI)]);
     assert_eq!(r.run(), RESCAN_MS);
-    let facts = DisplayFacts {
-        pci: PCI,
-        display_id: TV,
-        cec_cap: DP_CEC_TUNNELING_CAPABLE | DP_CEC_SNOOPING_CAPABLE,
-        dpcd_rev: 0x14,
-        hdmi_branch: true,
-        ident: *IDENT,
-    };
-    let id = AdapterId::new(1);
-    assert_eq!(
-        r.take_reports(),
-        [
-            Report::DisplaySeen { now: 0, gpu: 0, facts, edid: Some(TV_EDID.to_vec()), id },
-            Report::ScanDone { now: 0, rescan_by: None },
-        ]
-    );
+    assert_eq!(r.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: PA })]);
+    assert!(r.host.logged(
+        Level::Info,
+        "NVIDIA DP 0x100: DP-HDMI branch OUI 001cf8 id \"7218\" hw 0x10 fw 0x1.0x2, DPCD rev 0x14, CEC caps 0x3"
+    ));
+    assert_eq!(r.reg.adapters.len(), 1);
+    assert_eq!((r.reg.adapters[0].gpu, r.reg.adapters[0].display_id), (0, TV));
     // the monitor was probed once: one read of the CEC capability (E2b)
     assert_eq!(r.dpcd(MONITOR, |f| f.reads.clone()), [(DP_CEC_TUNNELING_CAPABILITY, 1)]);
+    // the EDIDs of the DisplayPort displays
+    assert_eq!(edid_reads(&r), 2);
     assert!(r.host.logged(Level::Info, "1 GPU(s) with a display; waking on DisplayPort IRQ events"));
 
-    // every scan reports the display again, without AUX traffic to known displays
+    // every scan sees the display again, without AUX traffic to known displays, EDID reads or
+    // messages
     let (tv_calls, mon_calls) = (r.dpcd(TV, |f| f.calls), r.dpcd(MONITOR, |f| f.calls));
-    r.run_at(RESCAN_MS);
-    assert_eq!(
-        r.take_reports(),
-        [
-            Report::DisplaySeen { now: RESCAN_MS, gpu: 0, facts, edid: None, id },
-            Report::ScanDone { now: RESCAN_MS, rescan_by: None },
-        ]
-    );
+    assert_eq!(r.run_at(RESCAN_MS), RESCAN_MS);
     assert_eq!((r.dpcd(TV, |f| f.calls), r.dpcd(MONITOR, |f| f.calls)), (tv_calls, mon_calls));
+    assert_eq!(edid_reads(&r), 2);
+    assert_eq!(r.got(), []);
+    assert!(r.reg.adapters[0].reported);
 }
 
 #[test]
-fn rescan_request_of_scan_done_is_honoured() {
-    let mut r = Rig::new(vec![cec_display(TV)]);
-    r.port.waiting.push((PCI, TV));
-    r.port.rescan_by = Some(500);
-    assert_eq!(r.run(), 500);
-    assert!(matches!(r.take_reports()[0], Report::DisplaySeen { id: None, .. }));
-    // a run before the requested time does nothing
-    r.port.rescan_by = None;
-    assert_eq!(r.run_at(200), 300);
-    assert!(r.take_reports().is_empty());
-    // the waiting display is reported at every scan, then gets its adapter
-    r.port.waiting.clear();
-    assert_eq!(r.run_at(500), RESCAN_MS);
-    assert!(matches!(r.take_reports()[0], Report::DisplaySeen { now: 500, id: Some(_), .. }));
+fn an_unregister_deadline_brings_the_next_scan_forward() {
+    let mut r = Rig::with_delay(vec![cec_display(TV)], Some(1_000));
+    r.run();
+    r.got();
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug(0);
+    assert_eq!(r.run_at(10), 1_000, "a scan at the deadline, 1010");
+    assert_eq!(r.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    // a run before then scans nothing
+    let lists = connect_reads(&r);
+    assert_eq!(r.run_at(500), 510);
+    assert_eq!(connect_reads(&r), lists);
+    // the scan at the deadline unregisters the display
+    assert_eq!(r.run_at(1_010), RESCAN_MS);
+    assert_eq!(connect_reads(&r), lists + 1);
+    assert_eq!(r.got(), [sent(1, Msg::Close)]);
+    assert!(r.reg.adapters.is_empty());
 }
 
 #[test]
 fn hotplug_rescans_at_once_and_probes_again() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
-    let reads = r.dpcd(TV, |f| f.reads.len());
+    r.got();
+    let (reads, edids) = (r.dpcd(TV, |f| f.reads.len()), edid_reads(&r));
     r.sig.hotplug(0);
     r.run_at(10);
-    assert_eq!(r.port.seen().len(), 2);
-    assert!(matches!(r.take_reports()[..], [_, _, Report::DisplaySeen { now: 10, .. }, Report::ScanDone { now: 10, .. }]));
+    assert_eq!(edid_reads(&r), edids + 1);
     assert!(r.dpcd(TV, |f| f.reads.len()) > reads);
+    // the same adapter, the same physical address
+    assert_eq!(r.got(), []);
+    assert_eq!(r.handle(TV), 1);
 }
 
 #[test]
-fn received_message_reaches_the_port_after_the_irq() {
+fn received_message_reaches_the_holder_after_the_irq() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.host.debug = true;
     r.run();
     r.enable(TV);
     r.run_at(10); // the first poll of an enabled adapter
-    r.take_reports();
-    r.dpcd(TV, |f| {
-        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
-        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
-    });
+    r.got();
+    r.dpcd(TV, |f| rx_frame(f, [0x04, 0x8f]));
     // E4b: the run waits for the IRQ's duplicate about 1 ms later (F16), no longer than 2 ms
     let at = r.sig.dp_irq(0, 100);
     assert_eq!(at, 100 + IRQ_COALESCE_MS);
     assert!((101..=102).contains(&at), "{at}");
     r.run_at(at);
-    let id = r.id(TV);
-    assert_eq!(r.take_reports(), [Report::Received { id, msg: vec![0x04, 0x8f] }]);
+    assert_eq!(r.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x8f] })]);
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_IRQ_FLAGS)), 0);
     assert!(r.host.logged(Level::Debug, "GPU 0000:01:00.0 display 0x100: rx 04:8f"));
 }
 
 #[test]
-fn transmit_result_is_reported_once() {
+fn a_transmit_of_0_attempts_makes_one_and_owes_the_holder_nothing() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.host.debug = true;
     r.run();
     r.enable(TV);
+    r.got();
     r.host.set_now(100);
-    r.transmit(TV, 0, &[0x40, 0x04]).unwrap();
+    assert!(r.transmit(TV, 0, &[0x40, 0x04]).unwrap());
     assert!(r.host.logged(Level::Debug, "display 0x100: tx 40:04 (0 attempts)"));
     // at least one attempt, buffer then info
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
@@ -257,11 +291,54 @@ fn transmit_result_is_reported_once() {
     assert_eq!(r.run_at(100), POLL_MS);
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(100 + POLL_MS);
-    assert_eq!(r.tx_done(), [TX_OK]);
+    // not the holder's transmit: no result goes to it
+    assert_eq!(r.got(), []);
+    assert!(r.host.logged(Level::Debug, "display 0x100: tx result 0"));
+}
+
+#[test]
+fn the_holders_transmit_goes_out_once_and_its_result_back_once() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    r.host.set_now(100);
+    r.from_holder(1, x(5));
+    // one attempt: drivers/media/cec retries
+    assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_TX_MESSAGE_BUFFER), f.at(DP_CEC_TX_MESSAGE_BUFFER + 1))), (0x40, 0x04));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
+    assert_eq!(r.run_at(100), POLL_MS);
+    assert_eq!(r.got(), []);
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(100 + POLL_MS);
+    assert_eq!(r.got(), [t(1, 5, TxStatus::Ok)]);
     // no transmit pending any more: a later result is not reported
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(C);
-    assert_eq!(r.tx_done(), [TX_OK]);
+    assert_eq!(r.got(), []);
+}
+
+#[test]
+fn transmit_results_reach_the_holder_as_its_statuses() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    let cases = [
+        (DP_CEC_TX_MESSAGE_SENT, TxStatus::Ok),
+        (DP_CEC_TX_ADDRESS_NACK_ERROR, TxStatus::Nack),
+        (DP_CEC_TX_DATA_NACK_ERROR, TxStatus::Nack),
+        (DP_CEC_TX_LINE_ERROR, TxStatus::Error),
+    ];
+    let mut now = 100;
+    for (seq, (flags, status)) in (1..).zip(cases) {
+        r.host.set_now(now);
+        r.from_holder(1, x(seq));
+        r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, flags));
+        r.run_at(now + POLL_MS);
+        assert_eq!(r.got(), [t(1, seq, status)], "flags {flags:#x}");
+        now += 1_000;
+    }
 }
 
 #[test]
@@ -269,28 +346,30 @@ fn transmit_without_result_times_out() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
+    r.got();
     r.host.set_now(100);
-    r.transmit(TV, 3, &[0x40, 0x04]).unwrap();
+    r.from_holder(1, x(3));
     r.run_at(100 + TX_TIMEOUT_MS);
-    assert!(r.tx_done().is_empty());
+    assert_eq!(r.got(), []);
     r.run_at(101 + TX_TIMEOUT_MS);
-    assert_eq!(r.tx_done(), [TX_ERROR]);
+    assert_eq!(r.got(), [t(1, 3, TxStatus::Error)]);
     assert!(r.host.logged(Level::Warn, "GPU 0000:01:00.0 display 0x100: no transmit result from the adapter"));
 }
 
 #[test]
-fn disable_with_a_transmit_pending_fails_it_from_the_next_run() {
+fn the_holders_disable_fails_the_pending_transmit_from_the_next_run() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
-    r.request(TV, Request::Enable(false)).unwrap();
-    assert!(r.tx_done().is_empty());
+    r.got();
+    r.from_holder(1, x(1));
+    r.from_holder(1, Msg::Enable { on: false });
+    assert_eq!(r.got(), []);
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
     r.run_at(1);
-    assert_eq!(r.tx_done(), [TX_ERROR]);
+    assert_eq!(r.got(), [t(1, 1, TxStatus::Error)]);
     r.run_at(2);
-    assert_eq!(r.tx_done(), [TX_ERROR]);
+    assert_eq!(r.got(), []);
 }
 
 #[test]
@@ -298,11 +377,13 @@ fn a_new_transmit_ends_the_pending_one_silently() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
-    r.transmit(TV, 1, &[0x40, 0x8f]).unwrap();
+    r.got();
+    r.from_holder(1, x(1));
+    r.from_holder(1, Msg::Transmit { seq: 2, bcast: false, frame: &[0x40, 0x8f] });
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(POLL_MS);
-    assert_eq!(r.tx_done(), [TX_OK]);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), [t(1, 2, TxStatus::Ok)]);
 }
 
 #[test]
@@ -311,12 +392,10 @@ fn a_transmit_cancelled_after_its_buffer_is_never_sent_nor_reported() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
-    let id = r.id(TV);
-    let sent = {
-        let mut io = r.port.io(id).unwrap();
-        adapter_transmit(&r.s, 0, TV, &mut io, &[0x40, 0x8f], 1, || true, &r.host).unwrap()
-    };
+    r.got();
+    r.from_holder(1, x(1));
+    let i = r.pos(0, TV);
+    let sent = adapter_transmit(&r.s, 0, TV, &mut r.reg.adapters[i].io, &[0x40, 0x8f], 1, || true, &r.host).unwrap();
     assert!(!sent);
     // The new frame is in the buffer, but the SEND write is the first transmit's.
     assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_TX_MESSAGE_BUFFER), f.at(DP_CEC_TX_MESSAGE_BUFFER + 1))), (0x40, 0x8f));
@@ -325,7 +404,96 @@ fn a_transmit_cancelled_after_its_buffer_is_never_sent_nor_reported() {
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(POLL_MS);
     r.run_at(TX_TIMEOUT_MS + 1);
-    assert!(r.tx_done().is_empty());
+    assert_eq!(r.got(), []);
+}
+
+#[test]
+fn a_k_read_with_its_transmit_skips_it() {
+    // R7: the holder failed the transmit before the daemon took it.
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    let writes = r.dpcd(TV, |f| f.writes.len());
+    r.holder.send(1, x(3));
+    r.holder.send(1, Msg::Cancel { seq: 3 });
+    r.deliver(false);
+    assert!(r.host.logged(Level::Info, "NVIDIA DP 0x100: skipping transmit 3: the holder failed it"));
+    assert_eq!(r.dpcd(TV, |f| f.writes.len()), writes, "nothing written");
+    r.run_at(POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), []);
+}
+
+#[test]
+fn a_k_for_a_transmit_on_the_bus_drops_its_result() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    r.from_holder(1, x(4));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
+    // A K for another transmit changes nothing.
+    r.from_holder(1, Msg::Cancel { seq: 9 });
+    r.from_holder(1, Msg::Cancel { seq: 4 });
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), []);
+    // The next transmit's result is owed again.
+    r.host.set_now(TX_TIMEOUT_MS + 10);
+    r.from_holder(1, x(5));
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(TX_TIMEOUT_MS + 10 + POLL_MS);
+    assert_eq!(r.got(), [t(1, 5, TxStatus::Ok)]);
+}
+
+#[test]
+fn the_holders_enable_and_mask_reach_the_adapter_with_snooping_under_snoop() {
+    for (snoop, on) in [(false, DP_CEC_TUNNELING_ENABLE), (true, DP_CEC_TUNNELING_ENABLE | DP_CEC_SNOOPING_ENABLE)] {
+        let mut r = Rig::new(vec![cec_display(TV)]);
+        r.run();
+        r.holder.send(1, Msg::Enable { on: true });
+        r.holder.send(1, Msg::AckMask { mask: 1 << 4 });
+        r.deliver(snoop);
+        assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), on, "snoop {snoop}");
+        // the mask with the broadcast bit (F11)
+        assert_eq!(
+            r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))),
+            (0x10, 0x80),
+            "snoop {snoop}"
+        );
+        r.holder.send(1, Msg::Enable { on: false });
+        r.deliver(snoop);
+        assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0, "snoop {snoop}");
+        // monitor-all goes with the disable: enabled again without snoop, no snooping
+        r.from_holder(1, Msg::Enable { on: true });
+        assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE, "snoop {snoop}");
+    }
+}
+
+#[test]
+fn a_port_death_turns_tunnelling_off_and_asks_for_a_rescan() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    let edids = edid_reads(&r);
+    r.from_holder(1, Msg::Died { gen: 2 });
+    assert!(r.host.logged(Level::Info, "NVIDIA DP 0x100: the holder's port died; it registers again (generation 2)"));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
+    // U 2 goes once an RM call that started after the D returned (§3.3).
+    r.reg.link.answer_rm(0);
+    assert_eq!(r.got(), []);
+    r.reg.link.answer_rm(u64::MAX);
+    assert_eq!(r.got(), [sent(1, Msg::Up { gen: 2 })]);
+    // The rescan reads every EDID again; the port stays.
+    r.run_at(10);
+    assert_eq!(edid_reads(&r), edids + 1);
+    assert_eq!(r.got(), []);
+    // The new adapter enables tunnelling again.
+    r.from_holder(1, Msg::Enable { on: true });
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
 }
 
 #[test]
@@ -372,11 +540,18 @@ fn irq_of_one_gpu_polls_only_its_adapters_and_an_unknown_gpu_polls_all() {
     g1.displays = vec![cec_display(TV)];
     let mut r = Rig::with_rm(FakeRm::new(620, vec![g0, g1]));
     r.run();
-    let pci1 = PciAddr { domain: 0, bus: 0x02, devfn: 0 };
-    for (gpu, pci) in [(0, PCI), (1, pci1)] {
-        let id = r.port.id_of(pci, TV).expect("the display has an adapter");
-        let mut io = r.port.io(id).unwrap();
-        adapter_request(&r.s, gpu, TV, &mut io, Request::Enable(true), &r.host).unwrap();
+    assert_eq!(
+        r.got(),
+        [
+            sent(1, Msg::Open { key: KEY }),
+            sent(1, Msg::PhysAddr { pa: PA }),
+            sent(2, Msg::Open { key: "0000:02:00.0/0x00000100" }),
+            sent(2, Msg::PhysAddr { pa: PA }),
+        ]
+    );
+    for gpu in [0, 1] {
+        let i = r.pos(gpu, TV);
+        adapter_request(&r.s, gpu, TV, &mut r.reg.adapters[i].io, Request::Enable(true), &r.host).unwrap();
     }
     r.run_at(10); // timed poll of both
     let calls = |r: &Rig, gpu: usize| r.rm.with(|s| s.gpus[gpu].displays[0].dpcd.calls);
@@ -399,55 +574,31 @@ fn resume_rescans_probes_again_and_polls_at_once() {
     r.run();
     r.enable(TV);
     r.run_at(10); // the first poll of an enabled adapter
-    r.take_reports();
+    r.got();
     let supported = system_ctrl_ids(620).0;
     let lists = |r: &Rig| r.rm.calls().iter().filter(|c| matches!(c, Call::Control { cmd, .. } if *cmd == supported)).count();
     let probes = |r: &Rig| r.dpcd(TV, |f| f.reads.iter().filter(|&&(a, _)| a == DP_CEC_TUNNELING_CAPABILITY).count());
-    let (listed, probed) = (lists(&r), probes(&r));
+    let (listed, probed, edids) = (lists(&r), probes(&r), edid_reads(&r));
     // A message waits, but nothing is due before the check at C: a run at 1500 does nothing.
-    r.dpcd(TV, |f| {
-        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
-        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x36);
-    });
+    r.dpcd(TV, |f| rx_frame(f, [0x04, 0x36]));
     r.run_at(1500);
-    assert!(r.take_reports().is_empty());
+    assert_eq!(r.got(), []);
     // The adapter lost its state during the sleep (its state has been stable for a second).
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
-    // After a resume the next run scans with the caches forgotten (the display list is queried
-    // and the display probed again), polls and checks.
+    // After a resume the next run scans with the caches forgotten (the display list is queried,
+    // the EDID read and the display probed again), polls and checks.
     r.sig.resume();
     assert_eq!(r.run_at(1501), C, "the next timed poll and check count from the resume");
     assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
-    let id = r.id(TV);
-    assert_eq!(
-        r.take_reports(),
-        [
-            Report::DisplaySeen {
-                now: 1501,
-                gpu: 0,
-                facts: DisplayFacts {
-                    pci: PCI,
-                    display_id: TV,
-                    cec_cap: DP_CEC_TUNNELING_CAPABLE | DP_CEC_SNOOPING_CAPABLE,
-                    dpcd_rev: 0x14,
-                    hdmi_branch: true,
-                    ident: *IDENT,
-                },
-                edid: Some(TV_EDID.to_vec()),
-                id: Some(id),
-            },
-            Report::ScanDone { now: 1501, rescan_by: None },
-            Report::Received { id, msg: vec![0x04, 0x36] },
-        ]
-    );
+    assert_eq!(r.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x36] })], "the same port, its physical address unchanged");
     assert!(lists(&r) > listed);
     assert!(probes(&r) > probed);
+    assert_eq!(edid_reads(&r), edids + 1);
     // The resume is taken once.
+    let calls = r.rm.calls().len();
     r.run_at(1502);
-    assert!(r.take_reports().is_empty());
+    assert_eq!(r.rm.calls().len(), calls);
 }
 
 #[test]
@@ -622,116 +773,129 @@ fn lost_state_is_rearmed_and_logged() {
 }
 
 #[test]
-fn release_idles_the_adapter_and_a_new_registration_takes_over() {
+fn release_idles_an_enabled_adapter_and_ends_its_transmit_silently() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    r.transmit(TV, 1, &[0x40, 0x04]).unwrap();
-    let old = r.id(TV);
-    {
-        let mut io = r.port.io(old).unwrap();
-        adapter_release(&r.s, 0, TV, &mut io, true, &r.host);
-    }
+    r.got();
+    r.from_holder(1, x(1));
+    let i = r.pos(0, TV);
+    adapter_release(&r.s, 0, TV, &mut r.reg.adapters[i].io, &r.host);
     // control 0, mask broadcast-only (F11)
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
     assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))), (0, 0x80));
-    r.port.remove(old);
-    r.run_at(10);
-    // the old adapter's transmit ended silently
-    assert!(r.tx_done().is_empty());
-    // the display is still there: the next scan gets a new adapter for it
-    r.take_reports();
-    r.run_at(RESCAN_MS);
-    let new = r.id(TV);
-    assert_ne!(new, old);
-    assert!(matches!(r.take_reports()[0], Report::DisplaySeen { id: Some(id), .. } if id == new));
-}
-
-#[test]
-fn release_without_idle_leaves_the_hardware_alone() {
-    let mut r = Rig::new(vec![cec_display(TV)]);
-    r.run();
-    r.enable(TV);
+    // the transmit ended silently: no result, no timeout
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), []);
+    // a disabled adapter is left alone
+    r.request(TV, Request::Enable(false)).unwrap();
     let writes = r.dpcd(TV, |f| f.writes.len());
-    let id = r.id(TV);
-    let mut io = r.port.io(id).unwrap();
-    adapter_release(&r.s, 0, TV, &mut io, false, &r.host);
-    drop(io);
+    adapter_release(&r.s, 0, TV, &mut r.reg.adapters[i].io, &r.host);
     assert_eq!(r.dpcd(TV, |f| f.writes.len()), writes);
 }
 
-/// The registry's effects since the last call.
-fn effects(reg: &mut DisplayRegistry<FakeRegistrar>) -> Vec<Effect> {
-    std::mem::take(&mut reg.registrar_mut().effects)
+#[test]
+fn stopping_idles_the_registered_adapters_only_and_keeps_their_ports() {
+    let mut r = Rig::new(vec![cec_display(TV), cec_display(TV2)]);
+    r.run();
+    r.enable(TV);
+    r.enable(TV2);
+    r.got();
+    // TV2's port could not be opened after all: it is not registered.
+    r.from_holder(2, Msg::OpenFailed { errno: 13 });
+    let writes = r.dpcd(TV2, |f| f.writes.len());
+    r.reg.idle_all(&r.s, &r.host);
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), 0);
+    assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))), (0, 0x80));
+    assert_eq!(r.dpcd(TV2, |f| f.writes.len()), writes);
+    // the holder keeps the ports for a restarted daemon
+    assert_eq!(r.got(), []);
 }
 
 #[test]
-fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
+fn a_gone_display_leaves_the_table_without_aux() {
+    let mut r = Rig::with_delay(vec![cec_display(TV)], Some(0));
+    r.run();
+    r.enable(TV);
+    r.got();
+    let writes = r.dpcd(TV, |f| f.writes.len());
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug(0);
+    r.run_at(10);
+    assert_eq!(r.got(), [sent(1, Msg::PhysAddr { pa: INVALID }), sent(1, Msg::Close)]);
+    assert!(r.reg.adapters.is_empty());
+    assert_eq!(r.dpcd(TV, |f| f.writes.len()), writes);
+}
+
+#[test]
+fn a_display_named_after_its_drm_connector_is_serviced_until_the_delay_unregisters_it() {
     let mut r = Rig::new(vec![cec_display(TV)]);
-    let mut reg = registry();
-    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, "DP-1")));
-    assert_eq!(r.run_registry(&mut reg, 0), RESCAN_MS);
-    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { gpu: 0, name, .. }] if name == "NVIDIA DP-1"));
-    r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
+    r.drm.card(0, "0000:01:00.0");
+    r.drm.connector("card0-DP-1", &hdmi_edid(PA), Some("95\n"));
+    assert_eq!(r.run_at(0), RESCAN_MS);
+    assert!(r.host.logged(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"));
+    assert_eq!(r.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: PA })]);
+    r.from_holder(1, Msg::Enable { on: true });
 
     // Unplugged: the adapter is still serviced during the unregister delay (by a poll between
     // the scans that find it missing: an IRQ's).
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug(0);
     let gone = 1_000;
-    r.run_registry(&mut reg, gone);
+    r.run_at(gone);
+    assert_eq!(r.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    assert!(r.host.logged(Level::Info, "NVIDIA DP-1: display disconnected or no physical address"));
     let calls = r.dpcd(TV, |f| f.calls);
     let at = r.sig.dp_irq(0, gone + 100);
-    r.run_registry(&mut reg, at);
+    r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
-    assert_eq!(effects(&mut reg), []);
-    // The first scan after the delay unregisters it, without idle, and the engine stops polling.
+    assert_eq!(r.got(), []);
+    // The first scan after the delay unregisters it, without AUX, and the engine stops polling.
     r.sig.hotplug(0);
     let t = gone + UNREGISTER_DELAY_MS + 100;
-    r.run_registry(&mut reg, t);
-    assert!(matches!(&effects(&mut reg)[..], [Effect::Unregister { serial: 1, idle: false, .. }]));
     let calls = r.dpcd(TV, |f| f.calls);
+    r.run_at(t);
+    assert_eq!(r.got(), [sent(1, Msg::Close)]);
+    assert!(r.host.logged(Level::Info, "NVIDIA DP-1: display gone, unregistering the adapter"));
     for n in 1..=3 {
         let at = r.sig.dp_irq(0, t + n * C - 100);
-        r.run_registry(&mut reg, at);
-        r.run_registry(&mut reg, t + n * C);
+        r.run_at(at);
+        r.run_at(t + n * C);
     }
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
 
-    // Plugged in again: probed again and registered under a fresh id.
+    // Plugged in again: probed again and registered on a fresh handle.
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug(0);
-    r.run_registry(&mut reg, t + 4 * C);
+    r.run_at(t + 4 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
-    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { id, serial: 2, .. }] if id.0.get() == 2));
+    assert_eq!(r.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: PA })]);
 }
 
 #[test]
-fn registry_late_connector_keeps_the_adapter_the_engine_services() {
+fn a_drm_connector_showing_up_later_keeps_the_port() {
     // R1: registered without a DRM connector at once, and kept when one shows up later.
     let mut r = Rig::new(vec![cec_display(TV)]);
-    let mut reg = registry();
-    r.run_registry(&mut reg, 0);
-    assert!(matches!(&effects(&mut reg)[..], [Effect::Register { name, .. }] if name == "NVIDIA DP 0x100"));
-    r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
-    r.registry_request(&reg, 1, Request::LogAddrMask(1 << 4)).unwrap();
+    r.run_at(0);
+    assert!(r.host.logged(Level::Info, "NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, no DRM device"));
+    r.enable(TV);
+    r.got();
 
-    reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, "DP-1")));
+    r.drm.card(0, "0000:01:00.0");
+    r.drm.connector("card0-DP-1", &hdmi_edid(PA), Some("95\n"));
     r.sig.hotplug(0);
     let t = RESCAN_MS;
-    r.run_registry(&mut reg, t);
-    assert_eq!(effects(&mut reg), []);
+    r.run_at(t);
+    assert_eq!(r.got(), []);
+    assert!(!r.host.logged(Level::Info, "connector DP-1"));
 
-    // What the TV sends reaches the same adapter.
-    r.dpcd(TV, |f| {
-        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
-        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
-    });
+    // What the TV sends reaches the same port.
+    r.dpcd(TV, |f| rx_frame(f, [0x04, 0x8f]));
     let at = r.sig.dp_irq(0, t + 100);
-    r.run_registry(&mut reg, at);
-    assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(1).unwrap(), msg: vec![0x04, 0x8f] }]);
+    r.run_at(at);
+    assert_eq!(r.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x8f] })]);
 }
 
 #[test]
@@ -749,8 +913,8 @@ fn a_display_the_scan_finds_missing_is_not_polled_in_that_run() {
     r.run_at(20);
     r.run_at(20 + C);
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
-    // A poll between the scans services it again while the port keeps the adapter (the
-    // framework's disable comes from the registry's side meanwhile).
+    // A poll between the scans services it again while the table keeps the adapter (the
+    // framework's disable comes from the holder meanwhile).
     let at = r.sig.dp_irq(0, 20 + C + 100);
     r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
@@ -762,7 +926,7 @@ fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
     r.run();
     r.enable(TV);
     r.run_at(10);
-    // The display list can't be read: TV is not reported, but not known to be gone either.
+    // The display list can't be read: TV is not seen, but not known to be gone either.
     r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
     r.sig.hotplug(0);
     let calls = r.dpcd(TV, |f| f.calls);
@@ -782,22 +946,6 @@ fn disable_failures_on_a_gone_display_are_debug_and_the_rest_warnings() {
     }
 }
 
-/// `GET_EDID_V2` calls so far.
-fn edid_reads(r: &Rig) -> usize {
-    r.rm.controls(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2)
-}
-
-/// The EDIDs of the `DisplaySeen` reports since the last call.
-fn reported_edids(r: &mut Rig) -> Vec<Option<Vec<u8>>> {
-    r.take_reports()
-        .into_iter()
-        .filter_map(|rep| match rep {
-            Report::DisplaySeen { edid, .. } => Some(edid),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn with_hotplug_events_unchanged_displays_have_no_edid_read() {
     // A CEC display and a monitor without CEC tunnelling: both EDIDs at the first scan, none at
@@ -805,59 +953,54 @@ fn with_hotplug_events_unchanged_displays_have_no_edid_read() {
     let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
     r.run();
     assert_eq!(edid_reads(&r), 2);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
     for n in 1..=3 {
         r.run_at(n * RESCAN_MS);
     }
     assert_eq!(edid_reads(&r), 2);
-    assert_eq!(reported_edids(&mut r), [None, None, None]);
     // a hotplug event: read again
     r.sig.hotplug(0);
     r.run_at(3 * RESCAN_MS + 10);
     assert_eq!(edid_reads(&r), 4);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
     // a resume: read again
     r.sig.resume();
     r.run_at(3 * RESCAN_MS + 20);
     assert_eq!(edid_reads(&r), 6);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
-    // a connect change without a hotplug event (the monitor goes): read again
+    // a connect change without a hotplug event (the monitor goes): the TV's read again
     r.rm.with(|s| s.gpus[0].displays[1].connected = false);
     r.run_at(4 * RESCAN_MS + 20);
     assert_eq!(edid_reads(&r), 7);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
     r.run_at(5 * RESCAN_MS + 20);
     assert_eq!(edid_reads(&r), 7);
-    assert_eq!(reported_edids(&mut r), [None]);
     assert!(!r.host.logged(Level::Warn, "without a hotplug event"));
+    // the TV kept its port and physical address throughout
+    assert_eq!(r.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: PA })]);
 }
 
 #[test]
-fn a_display_without_an_adapter_or_missed_by_a_scan_has_its_edid_read() {
+fn a_display_without_a_port_or_missed_by_a_scan_has_its_edid_read() {
     let mut r = Rig::new(vec![cec_display(TV)]);
-    // registration pending: every scan reads the EDID for the port
-    r.port.waiting.push((PCI, TV));
     r.run();
+    assert_eq!(edid_reads(&r), 1);
+    r.got();
+    // the holder could not open its port: the next scan reads the EDID for the new registration
+    r.from_holder(1, Msg::OpenFailed { errno: 13 });
     r.run_at(RESCAN_MS);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), Some(TV_EDID.to_vec())]);
+    assert_eq!(edid_reads(&r), 2);
+    assert_eq!(r.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: PA })]);
     // registered: the scan after is the first without a read
-    r.port.waiting.clear();
     r.run_at(2 * RESCAN_MS);
-    r.run_at(3 * RESCAN_MS);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), None]);
-    // a scan whose GPU failed reports nothing (the port invalidates the physical address): the
+    assert_eq!(edid_reads(&r), 2);
+    // a scan whose GPU failed sees nothing (the table invalidates the physical address): the
     // next reads the EDID again
     let connect = system_ctrl_ids(620).1;
     r.rm.fail(Op::Control(connect), 0x1f);
-    r.run_at(4 * RESCAN_MS);
+    r.run_at(3 * RESCAN_MS);
     r.rm.heal(Op::Control(connect));
+    r.run_at(4 * RESCAN_MS);
+    assert_eq!(edid_reads(&r), 3);
+    assert_eq!(r.got(), [sent(2, Msg::PhysAddr { pa: INVALID }), sent(2, Msg::PhysAddr { pa: PA })]);
     r.run_at(5 * RESCAN_MS);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
-    // the port unregistered the adapter: read for the new registration
-    let id = r.id(TV);
-    r.port.remove(id);
-    r.run_at(6 * RESCAN_MS);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
+    assert_eq!(edid_reads(&r), 3);
 }
 
 #[test]
@@ -870,7 +1013,6 @@ fn without_working_hotplug_events_every_scan_reads_the_edids() {
     r.run();
     r.run_at(RESCAN_MS);
     assert_eq!(edid_reads(&r), 4);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec()), Some(TV_EDID.to_vec())]);
 
     // Armed, but two connect changes in a row came without an event: it doesn't work.
     let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
@@ -884,11 +1026,9 @@ fn without_working_hotplug_events_every_scan_reads_the_edids() {
         "GPU 0000:01:00.0: displays were connected or disconnected without a hotplug event; \
          reading the EDIDs at every scan"
     ));
-    r.take_reports();
     let reads = edid_reads(&r);
     r.run_at(3 * RESCAN_MS);
     assert_eq!(edid_reads(&r), reads + 2);
-    assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
 }
 
 /// Two connect changes of the monitor (display 1 of `r`'s GPU), each read by a periodic scan,
@@ -1001,11 +1141,7 @@ fn run_through(r: &mut Rig, from: u64, to: u64) -> u64 {
 /// RM calls (AUX, connect state, EDID) since the last `clear_calls`; asserts there were no
 /// others.
 fn rm_calls(r: &Rig) -> (usize, usize, usize) {
-    let calls = (
-        r.rm.controls(NV0073_CTRL_CMD_DP_AUXCH_CTRL),
-        r.rm.controls(system_ctrl_ids(620).1),
-        r.rm.controls(NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2),
-    );
+    let calls = (r.rm.controls(NV0073_CTRL_CMD_DP_AUXCH_CTRL), connect_reads(r), edid_reads(r));
     assert_eq!(r.rm.calls().len(), calls.0 + calls.1 + calls.2, "{:?}", r.rm.calls());
     calls
 }
@@ -1039,16 +1175,12 @@ fn checks_stay_five_seconds_apart_and_a_hotplug_event_checks_at_once() {
     r.dpcd(TV, |f| f.script(&[NACK; 2]));
     assert_eq!(r.run_at(t), C);
     r.dpcd(TV, |f| f.script.clear());
+    r.got();
     // an IRQ (a frame): polled at once; the check stays at its time
     let at = r.sig.dp_irq(0, t + 100);
-    r.dpcd(TV, |f| {
-        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
-        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
-        f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
-    });
+    r.dpcd(TV, |f| rx_frame(f, [0x04, 0x8f]));
     assert_eq!(r.run_at(at), t + C - at);
-    assert!(matches!(r.take_reports().last(), Some(Report::Received { .. })));
+    assert_eq!(r.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x8f] })]);
     // The adapter lost its state, which raises no DP IRQ: RM's hotplug event (an HPD bounce)
     // has it re-armed at once.
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
@@ -1060,34 +1192,32 @@ fn checks_stay_five_seconds_apart_and_a_hotplug_event_checks_at_once() {
 
 #[test]
 fn a_gone_display_is_serviced_until_its_adapter_goes() {
-    let mut r = Rig::new(vec![cec_display(TV)]);
+    let mut r = Rig::with_delay(vec![cec_display(TV)], Some(1_000));
     r.run();
     r.enable(TV);
-    r.take_reports();
+    r.got();
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug(0);
     r.run_at(10);
-    assert_eq!(r.take_reports(), [Report::ScanDone { now: 10, rescan_by: None }]);
-    // still serviced while the module keeps the adapter (its unregister delay), by the polls
+    assert_eq!(r.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    // still serviced while the table keeps the adapter (its unregister delay), by the polls
     // between the scans that find it missing
     let calls = r.dpcd(TV, |f| f.calls);
     let at = r.sig.dp_irq(0, 100);
     r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
-    // the module unregistered it: no more polls
-    let id = r.id(TV);
-    r.port.remove(id);
-    r.run_at(10 + C);
+    // the scan at the deadline unregisters it: no more polls
     let calls = r.dpcd(TV, |f| f.calls);
-    let at = r.sig.dp_irq(0, 10 + C + 100);
+    r.run_at(1_010);
+    assert_eq!(r.got(), [sent(1, Msg::Close)]);
+    let at = r.sig.dp_irq(0, 1_100);
     r.run_at(at);
-    r.run_at(10 + 2 * C);
+    r.run_at(1_010 + C);
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
-    // plugged in again: probed and reported again
-    r.take_reports();
+    // plugged in again: probed and registered again
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug(0);
-    r.run_at(10 + 3 * C);
+    r.run_at(1_010 + 2 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
-    assert!(matches!(r.take_reports()[0], Report::DisplaySeen { id: Some(_), .. }));
+    assert_eq!(r.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: PA })]);
 }

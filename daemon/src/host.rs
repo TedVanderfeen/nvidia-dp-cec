@@ -10,8 +10,8 @@
 //!   holder).
 //! - [`PciAddr`] (`0000:01:00.0`) and [`PhysAddr`] (`2.0.0.0`), with their `Display` forms.
 //!
-//! The DRM connector lookup is not a platform service: it is the display registry's
-//! (`daemon/src/registry.rs`, `Registrar::find_connector`).
+//! The DRM connector lookup is not a platform service: it is the adapter table's
+//! (`daemon/src/registry.rs`, through `daemon/src/drm.rs`).
 
 use std::fmt;
 use std::io::Write;

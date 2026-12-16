@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The daemon's end of the holder protocol (design `docs/reports/serio-cec-design.md` §2.4,
-//! §3.3, §4): [`HolderLink`], the connection, and [`HolderRegistrar`], the display registry's
-//! `Registrar` over it, whose adapters are the holder's ports.
+//! §3.3, §4): [`HolderLink`], the connection, which the adapter table (`crate::registry`) uses
+//! for the holder's ports.
 //!
 //! It owns:
 //! - **The hello** as role `D` ([`HolderLink::connect`]): a socket that is missing or refuses the
@@ -26,7 +26,6 @@
 //!
 //! Host-tested in `tests/host/test_holder_link.rs` over a socket pair.
 
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
@@ -35,23 +34,15 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::discover::{self, Connector, Lookup, NAME_LEN};
-use crate::drm;
 use crate::exit;
 use crate::holder_proto::{
-    decode, read_frame_until, Dir, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, TxStatus, SOCKET_CAP,
-    VERSION_MAJOR, VERSION_MINOR,
+    decode, read_frame_until, Dir, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, SOCKET_CAP, VERSION_MAJOR,
+    VERSION_MINOR,
 };
-use crate::engine::{AdapterId, AdapterIo, DisplayFacts, MAX_ADAPTERS};
-use crate::host::{log, Level, PciAddr};
-use crate::registry::Registrar;
-use crate::tunnel::{TX_NACK, TX_OK};
+use crate::registry::MAX_ADAPTERS;
 
 /// How long the holder has to answer the hello.
 pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// `EMFILE`: every handle is in use (R5).
-const EMFILE: i32 = 24;
 
 /// Why [`HolderLink::connect`] failed.
 #[derive(Debug)]
@@ -380,99 +371,3 @@ impl HolderLink {
     }
 }
 
-/// One registered adapter: the registry's [`AdapterId`] (the engine's), the holder's handle of its
-/// port, the display and its tunnelling state.
-pub(crate) struct HAdapter {
-    pub(crate) aid: AdapterId,
-    pub(crate) handle: u8,
-    /// Engine GPU index (`Session::gpus()`).
-    pub(crate) gpu: usize,
-    pub(crate) display_id: u32,
-    /// Its name in the logs.
-    pub(crate) name: [u8; NAME_LEN],
-    pub(crate) io: RefCell<AdapterIo>,
-    /// The holder's sequence number of the transmit on the bus, whose result goes back as `T`;
-    /// None when no result is owed (none sent, or the holder cancelled it).
-    pub(crate) tx_seq: Cell<Option<u8>>,
-}
-
-/// An adapter the registry unregistered, whose tunnelling still has to end
-/// (`engine::adapter_release`, which needs the RM session: `DaemonPort` drains them).
-pub(crate) struct Released {
-    pub(crate) gpu: usize,
-    pub(crate) display_id: u32,
-    pub(crate) io: AdapterIo,
-    /// The display is still there: leave the hardware idle.
-    pub(crate) idle: bool,
-}
-
-/// The display registry's [`Registrar`] over the holder's ports.
-pub(crate) struct HolderRegistrar {
-    /// In a cell, so that a transmit can look for a `K` while its adapter is borrowed.
-    pub(crate) link: RefCell<HolderLink>,
-    /// Adapters unregistered since the last drain.
-    pub(crate) released: Vec<Released>,
-}
-
-impl HolderRegistrar {
-    pub(crate) fn new(link: HolderLink) -> Self {
-        HolderRegistrar { link: RefCell::new(link), released: Vec::with_capacity(MAX_ADAPTERS) }
-    }
-}
-
-impl Registrar for HolderRegistrar {
-    type Adapter = HAdapter;
-
-    fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup> {
-        drm::find_connector(Path::new(drm::SYSFS_DRM), pci, edid)
-    }
-
-    /// Opens the holder's port for the display's key ([`discover::adapter_key`]); its `A` or `F`
-    /// comes later.
-    fn register(&mut self, aid: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN]) -> Result<HAdapter, i32> {
-        let handle = self.link.get_mut().open(&discover::adapter_key(d)).ok_or(-EMFILE)?;
-        Ok(HAdapter {
-            aid,
-            handle,
-            gpu,
-            display_id: d.display_id,
-            name: *name,
-            io: RefCell::default(),
-            tx_seq: Cell::new(None),
-        })
-    }
-
-    fn unregister(&mut self, a: HAdapter, idle: bool) {
-        self.link.get_mut().close(a.handle);
-        self.released.push(Released { gpu: a.gpu, display_id: a.display_id, io: a.io.into_inner(), idle });
-    }
-
-    fn open_failed(&mut self, a: HAdapter) {
-        self.link.get_mut().forget(a.handle);
-    }
-
-    fn set_phys_addr(&mut self, a: &HAdapter, pa: u16) {
-        self.link.get_mut().send(a.handle, &Msg::PhysAddr { pa });
-    }
-
-    fn received(&mut self, a: &HAdapter, msg: &[u8]) {
-        self.link.get_mut().send(a.handle, &Msg::Rx { frame: msg });
-    }
-
-    /// `T seq status` for the transmit the holder still waits for; nothing when it cancelled it.
-    fn tx_done(&mut self, a: &HAdapter, status: u32) {
-        let Some(seq) = a.tx_seq.take() else {
-            return;
-        };
-        let status = match status {
-            TX_OK => TxStatus::Ok,
-            TX_NACK => TxStatus::Nack,
-            _ => TxStatus::Error,
-        };
-        self.link.get_mut().send(a.handle, &Msg::TxResult { seq, status });
-    }
-
-    fn log(&self, level: Level, msg: fmt::Arguments<'_>) {
-        log(level, msg);
-    }
-}

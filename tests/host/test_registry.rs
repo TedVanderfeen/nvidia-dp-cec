@@ -1,27 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The daemon's display registry against the fake registrar: registration in the scan that finds
+//! The daemon's adapter table (`daemon/src/registry.rs`) over a real `HolderLink` whose other
+//! end is a `FakeHolder`, with the DRM connector lookup in a temporary sysfs tree and a
+//! display-less RM session (every AUX request fails there): registration in the scan that finds
 //! a display, with or without its DRM connector and never again for one (R1), naming, physical
-//! address, fresh ids per registration, the GPU index each registration carries, a failed
-//! registration and the holder's `F` retried with one log line (R4), and the unregister delay.
+//! address, fresh handles per registration, the GPU index each entry carries, a registration
+//! without a free handle and the holder's `F` retried with one log line (R4), the holder's `A`,
+//! the unregister delay, a full table, and the failure level of a request.
 
-use crate::fake_registrar::{connector, registry, registry_with_delay, Effect, FakeRegistrar};
-use crate::discover::{Lookup, UNREGISTER_DELAY_MS};
-use crate::registry::DisplayRegistry;
-use crate::edid::EDID_BLOCK;
-use crate::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
+use std::fs;
+
+use crate::discover::UNREGISTER_DELAY_MS;
+use crate::dpcd::{DP_DS_PORT_TYPE_HDMI, DP_RECEIVER_CAP_SIZE};
+use crate::engine::{DisplayFacts, Signals};
+use crate::fake::{hdmi_edid as edid, FakeHost};
+use crate::fake_drm::DrmTree;
+use crate::fake_holder::{link, sent, FakeHolder};
+use crate::fake_rm::FakeRm;
+use crate::holder_proto::{Msg, TxStatus};
 use crate::host::{Level, PciAddr};
-
-type Registry = DisplayRegistry<FakeRegistrar>;
+use crate::registry::{Registry, MAX_ADAPTERS};
+use crate::rm::session::Session;
+use crate::sys;
+use crate::tunnel::Probe;
 
 const PCI: PciAddr = PciAddr { domain: 0, bus: 1, devfn: 0 };
 const PCI2: PciAddr = PciAddr { domain: 0, bus: 2, devfn: 0 };
+const KEY: &str = "0000:01:00.0/0x00000100";
 const INVALID: u16 = 0xffff;
 /// `EACCES`.
 const EACCES: i32 = 13;
-
-fn id(n: u32) -> AdapterId {
-    AdapterId::new(n).unwrap()
-}
 
 /// A CEC-capable DP-HDMI branch (tunneling and snooping capable).
 fn facts(pci: PciAddr, display_id: u32) -> DisplayFacts {
@@ -35,351 +42,459 @@ fn facts(pci: PciAddr, display_id: u32) -> DisplayFacts {
     }
 }
 
-/// An EDID of manufacturer "DEL" with physical address `pa` in its HDMI VSDB.
-fn edid(pa: u16) -> Vec<u8> {
-    let mut e = vec![0u8; 2 * EDID_BLOCK];
-    e[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-    e[8] = 0x10;
-    e[9] = 0xac;
-    e[126] = 1;
-    let c = &mut e[EDID_BLOCK..];
-    c[0] = 0x02;
-    c[1] = 0x03;
-    c[2] = 10;
-    c[4..10].copy_from_slice(&[0x65, 0x03, 0x0c, 0x00, (pa >> 8) as u8, pa as u8]);
-    e
+/// The probe behind `d` (the table keeps it for the engine's scan only).
+fn probe(d: &DisplayFacts) -> Probe {
+    let mut caps = [0; DP_RECEIVER_CAP_SIZE];
+    caps[0] = d.dpcd_rev;
+    Probe { caps, is_branch: d.hdmi_branch, ds_port0: DP_DS_PORT_TYPE_HDMI, ident: d.ident, cec_cap: d.cec_cap }
 }
 
-/// The effects since the last call.
-fn effects(r: &mut Registry) -> Vec<Effect> {
-    std::mem::take(&mut r.registrar_mut().effects)
+/// The table, the holder at the other end of its link, and what the engine's scan would pass it.
+struct Table {
+    reg: Registry,
+    holder: FakeHolder,
+    host: FakeHost,
+    drm: DrmTree,
+    s: Session<FakeRm>,
+    sig: Signals,
+    /// The (GPU index, display id) of every entry that left the table.
+    forgotten: Vec<(usize, u32)>,
 }
 
-/// How many log messages at `level` contain `text`.
-fn count(r: &Registry, level: Level, text: &str) -> usize {
-    r.registrar().logs.borrow().iter().filter(|(l, m)| *l == level && m.contains(text)).count()
+impl Table {
+    /// An empty table with the default unregister delay and an empty DRM tree.
+    fn new() -> Self {
+        Self::with_delay(Some(UNREGISTER_DELAY_MS))
+    }
+
+    /// As [`Table::new`], with an unregister delay of `delay` ms (None: never).
+    fn with_delay(delay: Option<u64>) -> Self {
+        let (l, holder) = link();
+        let drm = DrmTree::new();
+        let host = FakeHost::new();
+        let s = FakeRm::new(620, Vec::new()).session(&host);
+        let reg = Registry::new(l, delay, drm.root().to_path_buf());
+        Table { reg, holder, host, drm, s, sig: Signals::new(), forgotten: Vec::new() }
+    }
+
+    /// As the scan does for a CEC-capable display on GPU index `gpu`: its entry, new if needed,
+    /// is seen with `edid`. Returns its handle; None while it is not registered or without room.
+    fn seen(&mut self, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<u8> {
+        let i = match self.reg.position(gpu, d.display_id) {
+            Some(i) => i,
+            None => self.reg.insert(gpu, *d, probe(d))?,
+        };
+        self.reg.seen(i, *d, edid, &self.host);
+        self.reg.adapters[i].handle
+    }
+
+    fn scan_done(&mut self, now: u64) -> Option<u64> {
+        let forgotten = &mut self.forgotten;
+        self.reg.scan_done(now, |gpu, id| forgotten.push((gpu, id)), &self.host)
+    }
+
+    /// What the daemon sent the holder since the last call.
+    fn got(&mut self) -> Vec<(u8, String)> {
+        self.holder.flushed(&mut self.reg.link)
+    }
+
+    /// The holder sends `msg` for `port`; the daemon reads and handles it.
+    fn from_holder(&mut self, port: u8, msg: Msg<'_>) {
+        self.holder.send(port, msg);
+        assert!(self.reg.link.read().unwrap());
+        self.reg.holder_events(&self.s, &mut self.sig, false, sys::boot_offset_ms(), &self.host);
+    }
+
+    /// The handle of display `display_id` on GPU index `gpu`.
+    fn handle(&self, gpu: usize, display_id: u32) -> Option<u8> {
+        self.reg.adapters[self.reg.position(gpu, display_id)?].handle
+    }
+
+    /// How many log messages at `level` contain `text`.
+    fn count(&self, level: Level, text: &str) -> usize {
+        self.host.logs.borrow().iter().filter(|(l, m)| *l == level && m.contains(text)).count()
+    }
+
+    /// `card0` on [`PCI`] with `card0-DP-1` showing `edid`.
+    fn dp1(&self, edid: &[u8]) {
+        self.drm.card(0, "0000:01:00.0");
+        self.drm.connector("card0-DP-1", edid, Some("95\n"));
+    }
 }
 
-fn register_effect(n: u32, serial: u32, gpu: usize, facts: DisplayFacts, name: &str) -> Effect {
-    Effect::Register { id: id(n), serial, gpu, facts, name: name.into() }
-}
-
-/// A registry with display 0x100 registered as id 1 with connector DP-1.
-fn registered() -> (Box<Registry>, DisplayFacts, Vec<u8>) {
-    let mut r = registry();
+/// A table with display 0x100 registered on handle 1 with connector DP-1.
+fn registered() -> (Table, DisplayFacts, Vec<u8>) {
+    let mut t = Table::new();
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.scan_done(0), None);
-    effects(&mut r);
-    (r, d, e)
+    t.dp1(&e);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.scan_done(0), None);
+    t.got();
+    (t, d, e)
 }
 
 #[test]
 fn registers_at_once_with_the_connector() {
-    let mut r = registry();
+    let mut t = Table::new();
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(effects(&mut r), [register_effect(1, 1, 0, d, "NVIDIA DP-1"), Effect::PhysAddr { id: id(1), pa: 0x1000 }]);
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"));
-    assert!(r.registrar().logged(
+    t.dp1(&e);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: 0x1000 })]);
+    let line = "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1";
+    assert!(t.host.logged(Level::Info, line));
+    assert!(t.host.logged(
         Level::Info,
         "NVIDIA DP-1: DP-HDMI branch OUI 001cf8 id \"175\" hw 0x10 fw 0x1.0x2, DPCD rev 0x12, CEC caps 0x3"
     ));
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: physical address 1.0.0.0 (DEL)"));
-    assert_eq!(r.scan_done(0), None);
-    assert_eq!(r.adapter(id(1)).map(|a| a.serial), Some(1));
+    assert!(t.host.logged(Level::Info, "NVIDIA DP-1: physical address 1.0.0.0 (DEL)"));
+    assert_eq!(t.scan_done(0), None);
 
-    // Later scans: no lookup for a registered adapter, nothing changes.
-    let lookups = r.registrar().lookups.get();
-    for t in [500, 1000, 60_000] {
-        assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-        assert_eq!(r.scan_done(t), None);
+    // Later scans: no registration again, nothing changes.
+    for now in [500, 1000, 60_000] {
+        assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+        assert_eq!(t.scan_done(now), None);
     }
-    assert_eq!(r.registrar().lookups.get(), lookups);
-    assert_eq!(effects(&mut r), []);
+    assert_eq!(t.got(), []);
+    assert_eq!(t.count(Level::Info, line), 1);
 
     // A new EDID with another physical address.
-    assert_eq!(r.display_seen(0, &d, Some(&edid(0x2000))), Some(id(1)));
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: 0x2000 }]);
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: physical address 2.0.0.0 (DEL)"));
+    assert_eq!(t.seen(0, &d, Some(&edid(0x2000))), Some(1));
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: 0x2000 })]);
+    assert!(t.host.logged(Level::Info, "NVIDIA DP-1: physical address 2.0.0.0 (DEL)"));
 
     // A scan that didn't read the unchanged EDID keeps the physical address.
-    assert_eq!(r.display_seen(0, &d, None), Some(id(1)));
-    assert_eq!(r.scan_done(60_500), None);
-    assert_eq!(effects(&mut r), []);
-    assert_eq!(r.phys_addr(id(1)), Some(0x2000));
+    assert_eq!(t.seen(0, &d, None), Some(1));
+    assert_eq!(t.scan_done(60_500), None);
+    assert_eq!(t.got(), []);
+    assert_eq!(t.seen(0, &d, Some(&edid(0x2000))), Some(1));
+    assert_eq!(t.got(), []);
 }
 
 #[test]
-fn registers_at_once_without_a_connector_and_keeps_the_adapter_when_one_shows_up() {
+fn registers_at_once_without_a_connector_and_keeps_the_port_when_one_shows_up() {
     // R1: no wait for the DRM connector, no registration again for it.
-    for (lookup, why) in [
-        (None, "no DRM connector has its EDID"),
-        (Some(Err(Lookup::NoDevice)), "no DRM device"),
-        (Some(Err(Lookup::Ambiguous)), "several DRM connectors have its EDID"),
-    ] {
-        let mut r = registry();
-        let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-        if let Some(Err(Lookup::NoDevice)) = lookup {
-            r.registrar_mut().no_device.push(PCI);
-        } else if let Some(l) = lookup {
-            r.registrar_mut().set_connector(PCI, &e, l);
-        }
-        assert_eq!(r.display_seen(1, &d, Some(&e)), Some(id(1)), "{why}");
-        assert_eq!(r.scan_done(0), None, "{why}: nothing to rescan for");
-        assert_eq!(
-            effects(&mut r),
-            [register_effect(1, 1, 1, d, "NVIDIA DP 0x100"), Effect::PhysAddr { id: id(1), pa: 0x1000 }],
-            "{why}"
-        );
-        assert!(r.registrar().logged(Level::Info, &format!("NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, {why}")));
+    let e = edid(0x1000);
+    let cases: [(&str, fn(&DrmTree, &[u8]), fn(&DrmTree, &[u8])); 3] = [
+        (
+            "no DRM connector has its EDID",
+            |t, _| t.card(0, "0000:01:00.0"),
+            |t, e| t.connector("card0-DP-1", e, None),
+        ),
+        ("no DRM device", |_, _| {}, |t, e| {
+            t.card(0, "0000:01:00.0");
+            t.connector("card0-DP-1", e, None);
+        }),
+        (
+            "several DRM connectors have its EDID",
+            |t, e| {
+                t.card(0, "0000:01:00.0");
+                t.connector("card0-DP-1", e, None);
+                t.connector("card0-DP-2", e, None);
+            },
+            |t, _| fs::remove_dir_all(t.root().join("card0-DP-2")).unwrap(),
+        ),
+    ];
+    for (why, before, after) in cases {
+        let mut t = Table::new();
+        let d = facts(PCI, 0x100);
+        before(&t.drm, &e);
+        assert_eq!(t.seen(1, &d, Some(&e)), Some(1), "{why}");
+        assert_eq!(t.scan_done(0), None, "{why}: nothing to rescan for");
+        assert_eq!(t.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: 0x1000 })], "{why}");
+        assert_eq!(t.reg.adapters[0].gpu, 1, "{why}: the GPU index the scan passed");
+        assert!(t.host.logged(Level::Info, &format!("NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, {why}")));
 
-        r.registrar_mut().no_device.clear();
-        r.registrar_mut().set_connector(PCI, &e, Ok(connector(0, "DP-1")));
-        for t in [500, 10_000, 60_000] {
-            assert_eq!(r.display_seen(1, &d, Some(&e)), Some(id(1)));
-            assert_eq!(r.scan_done(t), None);
+        after(&t.drm, &e);
+        for now in [500, 10_000, 60_000] {
+            assert_eq!(t.seen(1, &d, Some(&e)), Some(1), "{why}");
+            assert_eq!(t.scan_done(now), None, "{why}");
         }
-        assert_eq!(effects(&mut r), [], "{why}");
+        assert_eq!(t.got(), [], "{why}");
+        assert!(!t.host.logged(Level::Info, "connector DP-1"), "{why}");
     }
 }
 
 #[test]
-fn caps_change_keeps_the_adapter() {
-    let (mut r, d, e) = registered();
+fn caps_change_keeps_the_port() {
+    let (mut t, d, e) = registered();
     // Multiple-LA capability appears: pulse8-cec has one LA either way.
     let d2 = DisplayFacts { cec_cap: 0x07, ..d };
-    assert_eq!(r.display_seen(0, &d2, Some(&e)), Some(id(1)));
-    assert_eq!(effects(&mut r), []);
+    assert_eq!(t.seen(0, &d2, Some(&e)), Some(1));
+    assert_eq!(t.got(), []);
 }
 
 #[test]
 fn missing_display_loses_its_phys_addr_and_is_unregistered_after_the_delay() {
-    let (mut r, d, e) = registered();
+    let (mut t, d, e) = registered();
     assert_eq!(UNREGISTER_DELAY_MS, 60_000, "Decision 6");
     // Each scan asks for the next one by the unregister deadline.
     let deadline = 500 + UNREGISTER_DELAY_MS;
-    assert_eq!(r.scan_done(500), Some(deadline));
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }]);
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: display disconnected or no physical address"));
-    assert_eq!(r.scan_done(1_000), Some(deadline));
-    assert_eq!(r.scan_done(deadline - 1), Some(deadline));
-    assert_eq!(effects(&mut r), []);
-    assert_eq!(r.scan_done(deadline), None, "nothing waits once it is unregistered");
-    assert_eq!(effects(&mut r), [Effect::Unregister { id: id(1), serial: 1, idle: false }]);
-    assert!(r.registrar().logged(Level::Info, "NVIDIA DP-1: display gone, unregistering the adapter"));
-    assert!(r.registrar().live.is_empty());
+    assert_eq!(t.scan_done(500), Some(deadline));
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    assert!(t.host.logged(Level::Info, "NVIDIA DP-1: display disconnected or no physical address"));
+    assert_eq!(t.scan_done(1_000), Some(deadline));
+    assert_eq!(t.scan_done(deadline - 1), Some(deadline));
+    assert_eq!(t.got(), []);
+    assert_eq!(t.forgotten, []);
+    assert_eq!(t.scan_done(deadline), None, "nothing waits once it is unregistered");
+    assert_eq!(t.got(), [sent(1, Msg::Close)]);
+    assert!(t.host.logged(Level::Info, "NVIDIA DP-1: display gone, unregistering the adapter"));
+    assert!(t.reg.adapters.is_empty());
+    assert_eq!(t.forgotten, [(0, 0x100)]);
 
-    // Plugged in again: a new registration under a fresh id.
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(2)));
+    // Plugged in again: a new registration on a fresh handle.
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(2));
+    assert_eq!(t.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: 0x1000 })]);
 }
 
 #[test]
-fn phys_addr_tells_whether_the_display_is_gone() {
-    let (mut r, d, e) = registered();
-    assert_eq!(r.phys_addr(id(1)), Some(0x1000));
+fn a_failing_disable_is_debug_while_the_display_is_missing_and_a_warning_otherwise() {
+    // The display-less session fails every request: its level tells whether the table counts
+    // the display as gone (its physical address invalid).
+    let (mut t, d, e) = registered();
+    t.host.debug = true;
+    let off = "NVIDIA DP-1: request Enable(false) failed";
+    t.from_holder(1, Msg::Enable { on: false });
+    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 0), "connected");
     // The scan misses the display: invalid at once (the framework disables the adapter).
-    r.scan_done(500);
-    assert_eq!(r.phys_addr(id(1)), Some(INVALID));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.phys_addr(id(1)), Some(0x1000));
-    assert_eq!(r.phys_addr(id(2)), None);
+    t.scan_done(500);
+    t.from_holder(1, Msg::Enable { on: false });
+    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 1), "missing");
+    // Anything but a disable is a warning all the same.
+    t.from_holder(1, Msg::Enable { on: true });
+    assert!(t.host.logged(Level::Warn, "NVIDIA DP-1: request Enable(true) failed"));
+    // Back.
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    t.from_holder(1, Msg::Enable { on: false });
+    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (2, 1), "back");
 }
 
 #[test]
 fn scan_done_asks_for_the_earliest_of_several_unregister_deadlines() {
-    let (mut r, d, e) = registered();
+    let (mut t, d, e) = registered();
     let (d2, e2) = (facts(PCI2, 0x100), edid(0x2000));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.display_seen(1, &d2, Some(&e2)), Some(id(2)));
-    assert_eq!(r.scan_done(1_000), None);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.seen(1, &d2, Some(&e2)), Some(2));
+    assert_eq!(t.scan_done(1_000), None);
     // Display 0x100 goes at 2 s, the other one at 3 s: the earlier deadline wins.
-    assert_eq!(r.display_seen(1, &d2, Some(&e2)), Some(id(2)));
-    assert_eq!(r.scan_done(2_000), Some(2_000 + UNREGISTER_DELAY_MS));
-    assert_eq!(r.scan_done(3_000), Some(2_000 + UNREGISTER_DELAY_MS));
+    assert_eq!(t.seen(1, &d2, Some(&e2)), Some(2));
+    assert_eq!(t.scan_done(2_000), Some(2_000 + UNREGISTER_DELAY_MS));
+    assert_eq!(t.scan_done(3_000), Some(2_000 + UNREGISTER_DELAY_MS));
     // Display 0x100 comes back: only the other deadline is left.
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.scan_done(4_000), Some(3_000 + UNREGISTER_DELAY_MS));
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.scan_done(4_000), Some(3_000 + UNREGISTER_DELAY_MS));
 }
 
 #[test]
 fn unregister_delay_zero_unregisters_at_the_first_missing_scan() {
-    let mut r = registry_with_delay(Some(0));
+    let mut t = Table::with_delay(Some(0));
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.scan_done(0), None);
-    effects(&mut r);
-    assert_eq!(r.scan_done(500), None);
-    assert_eq!(
-        effects(&mut r),
-        [Effect::PhysAddr { id: id(1), pa: INVALID }, Effect::Unregister { id: id(1), serial: 1, idle: false }]
-    );
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.scan_done(0), None);
+    t.got();
+    assert_eq!(t.scan_done(500), None);
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: INVALID }), sent(1, Msg::Close)]);
+    assert!(t.reg.adapters.is_empty());
 }
 
 #[test]
-fn unregister_delay_never_keeps_the_adapter_of_a_missing_display() {
-    let mut r = registry_with_delay(None);
+fn unregister_delay_never_keeps_the_port_of_a_missing_display() {
+    let mut t = Table::with_delay(None);
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(r.scan_done(0), None);
-    effects(&mut r);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.scan_done(0), None);
+    t.got();
     // Gone for a day: no rescan request, no unregister; only the physical address goes.
-    for t in [500, 60_000, 86_400_000] {
-        assert_eq!(r.scan_done(t), None);
+    for now in [500, 60_000, 86_400_000] {
+        assert_eq!(t.scan_done(now), None);
     }
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }]);
-    // Back: the same adapter gets its physical address again.
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: 0x1000 }]);
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    // Back: the same port gets its physical address again.
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: 0x1000 })]);
 }
 
 #[test]
-fn short_hpd_cycle_keeps_the_adapter() {
-    let (mut r, d, e) = registered();
-    r.scan_done(500);
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(1)));
-    r.scan_done(1_200);
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }, Effect::PhysAddr { id: id(1), pa: 0x1000 }]);
+fn short_hpd_cycle_keeps_the_port() {
+    let (mut t, d, e) = registered();
+    t.scan_done(500);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
+    t.scan_done(1_200);
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: INVALID }), sent(1, Msg::PhysAddr { pa: 0x1000 })]);
     // The debounce restarts with the next absence.
-    r.scan_done(2_000);
-    r.scan_done(2_000 + UNREGISTER_DELAY_MS - 1);
-    assert_eq!(effects(&mut r), [Effect::PhysAddr { id: id(1), pa: INVALID }]);
-    r.scan_done(2_000 + UNREGISTER_DELAY_MS);
-    assert_eq!(effects(&mut r), [Effect::Unregister { id: id(1), serial: 1, idle: false }]);
+    t.scan_done(2_000);
+    t.scan_done(2_000 + UNREGISTER_DELAY_MS - 1);
+    assert_eq!(t.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
+    t.scan_done(2_000 + UNREGISTER_DELAY_MS);
+    assert_eq!(t.got(), [sent(1, Msg::Close)]);
 }
 
 #[test]
-fn failed_registration_is_retried_and_logged_once() {
-    let mut r = registry();
+fn registration_without_a_free_handle_is_retried_and_logged_once() {
+    // 32 entries never use up 255 handles: take them here.
+    let mut t = Table::new();
+    let busy: Vec<u8> = (0..255).map(|_| t.reg.link.open("busy").unwrap()).collect();
+    t.got();
     let (d, e) = (facts(PCI, 0x100), edid(0x1000));
-    r.registrar_mut().register_err = Some(-24);
-    for t in [0, 2_000, 4_000] {
-        assert_eq!(r.display_seen(0, &d, Some(&e)), None);
-        assert_eq!(r.scan_done(t), None);
+    for now in [0, 2_000, 4_000] {
+        assert_eq!(t.seen(0, &d, Some(&e)), None);
+        assert_eq!(t.scan_done(now), None);
     }
-    assert!(effects(&mut r).iter().all(|e| matches!(e, Effect::RegisterFailed { err: -24, .. })));
-    assert_eq!(count(&r, Level::Warn, "GPU 0000:01:00.0 display 0x100: registering the CEC adapter failed"), 1);
+    assert_eq!(t.got(), []);
+    assert_eq!(
+        t.count(
+            Level::Warn,
+            "GPU 0000:01:00.0 display 0x100: registering the CEC adapter failed (Too many open files"
+        ),
+        1
+    );
 
-    r.registrar_mut().register_err = None;
-    let got = r.display_seen(0, &d, Some(&e)).expect("registered");
-    assert_eq!(effects(&mut r).len(), 2);
-    assert_eq!(r.adapter(got).map(|a| a.id), Some(got));
+    // A handle is free again: registered, its lines at Debug after the failure.
+    t.reg.link.forget(busy[0]);
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(busy[0]));
+    assert_eq!(t.got(), [sent(busy[0], Msg::Open { key: KEY }), sent(busy[0], Msg::PhysAddr { pa: 0x1000 })]);
+    assert!(t.host.logged(Level::Debug, "NVIDIA DP 0x100: GPU 0000:01:00.0 display 0x100, no DRM device"));
+    assert!(!t.host.logged(Level::Info, "display 0x100, no DRM device"));
 }
 
 #[test]
 fn holder_open_failure_is_retried_at_the_next_scan_with_one_log_line() {
-    // R4: the holder's F comes after register returned.
-    let (mut r, d, e) = registered();
-    r.open_failed(id(1), EACCES);
-    assert_eq!(effects(&mut r), [Effect::OpenFailed { id: id(1), serial: 1 }]);
-    assert!(r.adapter(id(1)).is_none());
-    assert!(r.registrar().live.is_empty());
-    assert_eq!(count(&r, Level::Warn, "NVIDIA DP-1: the holder could not open its port"), 1);
+    // R4: the holder's F comes after the O.
+    let (mut t, d, e) = registered();
+    t.from_holder(1, Msg::OpenFailed { errno: EACCES });
+    assert_eq!(t.got(), [], "no close: the holder has no port there");
+    assert_eq!(t.handle(0, 0x100), None);
+    assert_eq!(t.count(Level::Warn, "NVIDIA DP-1: the holder could not open its port (Permission denied"), 1);
 
-    // The next scan registers it again, under a fresh id, without the registration lines at Info.
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(2)));
-    assert_eq!(effects(&mut r), [register_effect(2, 2, 0, d, "NVIDIA DP-1"), Effect::PhysAddr { id: id(2), pa: 0x1000 }]);
+    // The next scan registers it again, on a fresh handle, without the registration lines at
+    // Info.
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(2));
+    assert_eq!(t.got(), [sent(2, Msg::Open { key: KEY }), sent(2, Msg::PhysAddr { pa: 0x1000 })]);
     // Failing again with the same errno logs nothing more.
-    r.open_failed(id(2), EACCES);
-    assert_eq!(r.display_seen(0, &d, Some(&e)), Some(id(3)));
-    assert_eq!(count(&r, Level::Warn, "the holder could not open its port"), 1);
-    assert_eq!(count(&r, Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"), 1);
+    t.from_holder(2, Msg::OpenFailed { errno: EACCES });
+    assert_eq!(t.seen(0, &d, Some(&e)), Some(3));
+    assert_eq!(t.count(Level::Warn, "the holder could not open its port"), 1);
+    assert_eq!(t.count(Level::Info, "NVIDIA DP-1: GPU 0000:01:00.0 display 0x100, DRM card0 connector DP-1"), 1);
 
     // Attached at last: logged once.
-    r.attached(id(3));
-    r.attached(id(3));
-    assert_eq!(count(&r, Level::Info, "NVIDIA DP-1: the holder opened its port"), 1);
+    t.from_holder(3, Msg::Attached { existing: false });
+    t.from_holder(3, Msg::Attached { existing: false });
+    assert_eq!(t.count(Level::Info, "NVIDIA DP-1: holder port new"), 2);
+    assert_eq!(t.count(Level::Info, "NVIDIA DP-1: the holder opened its port"), 1);
     // A failure after that is new again.
-    r.open_failed(id(3), EACCES);
-    assert_eq!(count(&r, Level::Warn, "the holder could not open its port"), 2);
+    t.from_holder(3, Msg::OpenFailed { errno: EACCES });
+    assert_eq!(t.count(Level::Warn, "the holder could not open its port"), 2);
 }
 
 #[test]
 fn a_display_whose_open_failed_is_forgotten_when_it_goes() {
-    let (mut r, _, _) = registered();
-    r.open_failed(id(1), EACCES);
-    effects(&mut r);
-    assert_eq!(r.scan_done(500), None, "no adapter: nothing to wait for");
-    assert_eq!(effects(&mut r), []);
+    let (mut t, _, _) = registered();
+    t.from_holder(1, Msg::OpenFailed { errno: EACCES });
+    assert_eq!(t.scan_done(500), None, "no port: nothing to wait for");
+    assert_eq!(t.got(), []);
+    assert!(t.reg.adapters.is_empty());
+    assert_eq!(t.forgotten, [(0, 0x100)]);
 }
 
 #[test]
-fn open_failure_or_attach_of_an_unknown_id_is_ignored() {
-    let (mut r, _, _) = registered();
-    r.open_failed(id(7), EACCES);
-    r.attached(id(7));
-    assert_eq!(effects(&mut r), []);
-    assert!(r.adapter(id(1)).is_some());
+fn messages_for_an_unknown_handle_are_ignored() {
+    let (mut t, _, _) = registered();
+    t.host.debug = true;
+    t.from_holder(7, Msg::OpenFailed { errno: EACCES });
+    t.from_holder(7, Msg::Attached { existing: true });
+    assert_eq!(t.got(), []);
+    assert_eq!(t.handle(0, 0x100), Some(1));
+    assert_eq!(t.count(Level::Debug, "for unknown handle 7"), 2);
+    assert!(!t.host.logged(Level::Warn, "could not open"));
 }
 
 #[test]
-fn ids_are_fresh_per_registration_and_keyed_by_gpu_and_display() {
-    let mut r = registry();
+fn handles_are_fresh_per_registration_and_entries_keyed_by_gpu_and_display() {
+    let mut t = Table::new();
     let e = edid(0x1000);
     let (a, b) = (facts(PCI, 0x100), facts(PCI2, 0x100));
-    assert_eq!(r.display_seen(0, &a, Some(&e)), Some(id(1)));
-    assert_eq!(r.display_seen(1, &b, Some(&e)), Some(id(2)));
-    assert!(matches!(&effects(&mut r)[..], [Effect::Register { gpu: 0, .. }, _, Effect::Register { gpu: 1, .. }, _]));
+    assert_eq!(t.seen(0, &a, Some(&e)), Some(1));
+    assert_eq!(t.seen(1, &b, Some(&e)), Some(2));
+    assert_eq!(
+        t.got(),
+        [
+            sent(1, Msg::Open { key: KEY }),
+            sent(1, Msg::PhysAddr { pa: 0x1000 }),
+            sent(2, Msg::Open { key: "0000:02:00.0/0x00000100" }),
+            sent(2, Msg::PhysAddr { pa: 0x1000 }),
+        ]
+    );
+    assert_eq!((t.reg.adapters[0].gpu, t.reg.adapters[1].gpu), (0, 1));
 
-    // Registering either adapter again never hands out an id seen before.
+    // Registering either display again never hands out a handle seen before.
     let mut seen = vec![1, 2];
     let mut last = 1;
     for _ in 1..10 {
-        r.open_failed(id(last), EACCES);
-        last = r.display_seen(0, &a, Some(&e)).unwrap().0.get();
-        assert!(!seen.contains(&last), "id {last} reused");
+        t.from_holder(last, Msg::OpenFailed { errno: EACCES });
+        last = t.seen(0, &a, Some(&e)).unwrap();
+        assert!(!seen.contains(&last), "handle {last} reused");
         seen.push(last);
-        assert_eq!(r.display_seen(1, &b, Some(&e)), Some(id(2)));
+        assert_eq!(t.seen(1, &b, Some(&e)), Some(2));
     }
 }
 
 #[test]
-fn a_full_registry_takes_no_more_displays() {
-    let mut r = registry();
+fn a_full_table_takes_no_more_displays() {
+    let mut t = Table::with_delay(Some(0));
     let e = edid(0x1000);
-    r.registrar_mut().register_err = Some(-24);
     for bit in 0..MAX_ADAPTERS as u32 {
-        assert_eq!(r.display_seen(0, &facts(PCI, 1 << bit), Some(&e)), None);
+        assert_eq!(t.seen(0, &facts(PCI, 1 << bit), Some(&e)), Some(bit as u8 + 1));
     }
-    r.registrar_mut().register_err = None;
     let extra = facts(PCI2, 0x100);
-    let lookups = r.registrar().lookups.get();
-    assert_eq!(r.display_seen(1, &extra, Some(&e)), None);
-    assert_eq!(r.registrar().lookups.get(), lookups);
-    r.scan_done(0);
+    assert_eq!(t.seen(1, &extra, Some(&e)), None);
+    assert_eq!(t.reg.adapters.len(), MAX_ADAPTERS);
+    assert_eq!(t.got().len(), 2 * MAX_ADAPTERS, "an O and a P each, nothing for the extra display");
+    t.scan_done(0);
 
-    // The unregistered displays go away: room again (the failed attempts used ids 1 to 32).
-    r.scan_done(500);
-    assert_eq!(r.display_seen(1, &extra, Some(&e)), Some(id(MAX_ADAPTERS as u32 + 1)));
+    // The displays go away: room again.
+    t.scan_done(500);
+    assert_eq!(t.forgotten.len(), MAX_ADAPTERS);
+    assert_eq!(t.seen(1, &extra, Some(&e)), Some(MAX_ADAPTERS as u8 + 1));
 }
 
 #[test]
-fn adapters_lists_the_registered_adapters_only() {
-    // The daemon idles every adapter through it when it stops.
-    let mut r = registry_with_delay(Some(0));
+fn only_entries_with_a_port_are_registered() {
+    // The engine services and the daemon's stop idles those only.
+    let mut t = Table::with_delay(Some(0));
     let e = edid(0x1000);
-    assert_eq!(r.display_seen(0, &facts(PCI, 0x100), Some(&e)), Some(id(1)));
-    assert_eq!(r.display_seen(0, &facts(PCI, 0x200), Some(&e)), Some(id(2)));
-    r.registrar_mut().register_err = Some(-24);
-    assert_eq!(r.display_seen(0, &facts(PCI2, 0x100), Some(&e)), None);
-    let ids: Vec<u32> = r.adapters().map(|a| a.id.0.get()).collect();
-    assert_eq!(ids, [1, 2]);
-    // The next scan finds display 0x200 gone; with no unregister delay its adapter goes.
-    r.scan_done(0);
-    assert_eq!(r.display_seen(0, &facts(PCI, 0x100), Some(&e)), Some(id(1)));
-    r.scan_done(500);
-    let ids: Vec<u32> = r.adapters().map(|a| a.id.0.get()).collect();
-    assert_eq!(ids, [1]);
+    assert_eq!(t.seen(0, &facts(PCI, 0x100), Some(&e)), Some(1));
+    assert_eq!(t.seen(0, &facts(PCI, 0x200), Some(&e)), Some(2));
+    assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(3));
+    t.from_holder(3, Msg::OpenFailed { errno: EACCES });
+    let handles: Vec<Option<u8>> = t.reg.adapters.iter().map(|a| a.handle).collect();
+    assert_eq!(handles, [Some(1), Some(2), None]);
+    t.scan_done(0);
+    t.got();
+    // The next scan finds display 0x200 gone; with no unregister delay its port goes, and the
+    // unregistered entry leaves without a close.
+    assert_eq!(t.seen(0, &facts(PCI, 0x100), Some(&e)), Some(1));
+    t.scan_done(500);
+    assert_eq!(t.got(), [sent(2, Msg::PhysAddr { pa: INVALID }), sent(2, Msg::Close)]);
+    let handles: Vec<Option<u8>> = t.reg.adapters.iter().map(|a| a.handle).collect();
+    assert_eq!(handles, [Some(1)]);
+    assert_eq!(t.forgotten, [(0, 0x200), (1, 0x100)]);
 }
 
 #[test]
-fn traffic_reaches_the_registered_adapter_only() {
-    let (mut r, _, _) = registered();
-    r.received(id(1), &[0x04, 0x36]);
-    r.tx_done(id(1), 2);
-    r.received(id(7), &[0x0f]);
-    r.tx_done(id(7), 0);
-    assert_eq!(effects(&mut r), [Effect::Received { id: id(1), msg: vec![0x04, 0x36] }, Effect::TxDone { id: id(1), status: 2 }]);
+fn traffic_reaches_the_registered_ports_only() {
+    let (mut t, _, _) = registered();
+    let e = edid(0x2000);
+    assert_eq!(t.seen(1, &facts(PCI2, 0x100), Some(&e)), Some(2));
+    t.from_holder(2, Msg::OpenFailed { errno: EACCES });
+    t.got();
+    let Table { reg, .. } = &mut t;
+    reg.adapters[0].received(&mut reg.link, &[0x04, 0x36]);
+    reg.adapters[1].received(&mut reg.link, &[0x0f]);
+    assert_eq!(t.got(), [sent(1, Msg::Rx { frame: &[0x04, 0x36] })]);
+    // A transmit whose AUX fails (no GPU here) is answered with an error at once; none for a
+    // handle the table doesn't have.
+    t.from_holder(1, Msg::Transmit { seq: 5, bcast: false, frame: &[0x40, 0x04] });
+    t.from_holder(2, Msg::Transmit { seq: 6, bcast: false, frame: &[0x40, 0x04] });
+    assert_eq!(t.got(), [sent(1, Msg::TxResult { seq: 5, status: TxStatus::Error })]);
+    assert!(t.host.logged(Level::Warn, "NVIDIA DP-1: transmit 5 failed"));
 }

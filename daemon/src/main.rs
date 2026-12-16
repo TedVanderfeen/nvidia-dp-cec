@@ -50,7 +50,6 @@ mod holder_link;
 mod holder_proto;
 mod host;
 mod nvctl;
-mod port;
 mod pulse8;
 mod pump;
 mod registry;

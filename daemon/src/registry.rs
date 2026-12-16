@@ -1,106 +1,130 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The daemon's display registration (serio design `docs/reports/serio-cec-design.md` §2.6, R1,
-//! R4): [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the daemon's
-//! `HolderRegistrar` over the holder's ports, `daemon/src/holder_link.rs`; the tests'
-//! `FakeRegistrar`).
+//! The daemon's adapter table (serio design `docs/reports/serio-cec-design.md` §2.3, §2.4,
+//! §2.6, §3.3, R1, R4, R7): one [`Adapter`] per CEC-capable display the scans found, keyed by
+//! (GPU index, RM display id), with what the engine's scan keeps (the probe, whether the last
+//! scans reported it), the display's registration as a holder port (the holder's handle, its
+//! name, physical address and unregister delay) and its tunnelling state. [`Registry`] keeps the
+//! table and the [`HolderLink`] side by side, so that a transmit's look-ahead for `K` borrows
+//! both.
 //!
-//! The engine reports displays through its `CecPort` (the daemon's `DaemonPort`), which ends in
-//! this registry. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable display,
-//! then [`DisplayRegistry::scan_done`] once:
+//! The engine's scan (`crate::engine`) calls [`Registry::seen`] for every CEC-capable display it
+//! finds, then [`Registry::scan_done`] once:
 //!
-//! - **Registration at once (R1):** a new CEC-capable display's adapter is registered in the scan
-//!   that finds it. `pulse8-cec` has no connector info, so nothing waits for the DRM connector and
+//! - **Registration at once (R1):** a new CEC-capable display's port is opened in the scan that
+//!   finds it. `pulse8-cec` has no connector info, so nothing waits for the DRM connector and
 //!   nothing is registered again when it shows up or when the CEC capabilities change; the
-//!   connector, looked up once per registration, only names the adapter in the logs
-//!   ([`discover::adapter_name`], Decision 9).
-//! - **A failed open (R4):** the holder's `F errno` arrives after [`Registrar::register`]
-//!   returned; [`DisplayRegistry::open_failed`] forgets the adapter, and the next scan registers
-//!   it again. A failure is logged once per errno, the registration lines once until a port is
-//!   attached ([`DisplayRegistry::attached`]).
+//!   connector, looked up once per registration (`crate::drm`), only names the adapter in the
+//!   logs ([`discover::adapter_name`], Decision 9).
+//! - **Handles:** the holder's, chosen by [`HolderLink::open`] (fresh per registration, R5). A
+//!   registration fails at once only with every handle in use.
+//! - **A failed open (R4):** the holder's `F errno` arrives after the `O`; the adapter is
+//!   unregistered and the next scan registers it again. A failure is logged once per errno, the
+//!   registration lines once until a port is attached (the holder's `A`).
 //! - **Physical address** from the EDID ([`discover::phys_addr`]); invalid while the display is
 //!   missing.
-//! - **Ids:** every [`Registrar::register`] gets a fresh [`AdapterId`] (wrapping, skipping 0 and
-//!   ids in use). These are the engine's ids; the holder's handles are the registrar's business.
 //! - **Unregister delay:** a display missing from the scans for the delay given to
-//!   [`DisplayRegistry::new`] (`run --unregister-delay`, default
-//!   [`discover::UNREGISTER_DELAY_MS`]) is unregistered, without `idle` ([`Slot::missing`]).
-//!   While one is missing, `scan_done` asks for a scan at its deadline, so the delay holds to the
-//!   scan rather than to the next regular rescan.
+//!   [`Registry::new`] (`run --unregister-delay`, default [`discover::UNREGISTER_DELAY_MS`]) loses
+//!   its port, without leaving the hardware idle ([`Slot::missing`]). While one is missing,
+//!   `scan_done` asks for a scan at its deadline, so the delay holds to the scan rather than to
+//!   the next regular rescan.
+//!
+//! What the holder sends for the ports ([`Registry::holder_events`], §2.3, §2.4, §3.3, R7):
+//!
+//! - `E` and `M` become the framework's `adap_enable` and `adap_log_addr` requests (the mask with
+//!   the broadcast bit, F11); with `run --snoop`, `E` also switches monitor-all (§9.1).
+//! - `X` is put on the bus with one attempt (`drivers/media/cec` retries itself), unless a `K`
+//!   for it is already there when the daemon has read everything the holder sent, or arrives (or
+//!   the system resumed) by the time the TX buffer is written: then it never goes out late.
+//! - `D gen`: tunnelling off until the new adapter enables it, a rescan, and `U gen` once an RM
+//!   call that started after the `D` was handled has returned (`run.rs` sends it).
 //!
 //! A stopped daemon's ports stay with the holder, which hands each to a restarted daemon that
-//! opens the same key (design §4). The registry of a restarted daemon starts empty.
-//!
-//! Log messages go through [`Registrar::log`] without a trailing newline.
+//! opens the same key (design §4). The table of a restarted daemon starts empty.
 
 use std::io;
+use std::path::PathBuf;
 
-use super::discover::{self, name_str, Connector, Lookup, Slot, NAME_LEN, PHYS_ADDR_INVALID};
+use crate::cmd::strerror;
+use crate::discover::{self, name_str, Slot, NAME_LEN, PHYS_ADDR_INVALID};
+use crate::drm;
 use crate::edid;
-use crate::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
-use crate::host::{Level, PciAddr, PhysAddr};
+use crate::engine::{adapter_release, adapter_request, adapter_transmit, AdapterIo, DisplayFacts, Request, Signals};
+use crate::holder_link::{Event, HolderLink};
+use crate::holder_proto::{Msg, TxStatus};
+use crate::host::{Host, Level, PhysAddr};
+use crate::nvctl;
+use crate::rm::session::Session;
+use crate::rm::RmClient;
+use crate::sys;
+use crate::tunnel::{Probe, CEC_LOG_ADDR_BROADCAST, TX_ERROR, TX_NACK, TX_OK};
 
-/// The effects of registration. Daemon: `HolderRegistrar` (daemon/src/holder_link.rs). Tests:
-/// FakeRegistrar.
-pub(crate) trait Registrar {
-    /// A registered `/dev/cecN` with its tunnelling state.
-    type Adapter;
-    /// The DRM connector showing `edid` on GPU `pci`, for the adapter's name in the logs (daemon:
-    /// `crate::drm::find_connector`, F23).
-    fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup>;
-    /// Registers the adapter (the daemon: opens the holder's port for the display). `id` is fresh
-    /// for every call; `gpu` is the engine's GPU index; `name` names it in the logs. Err: a
-    /// negative errno.
-    fn register(&mut self, id: AdapterId, gpu: usize, d: &DisplayFacts, name: &[u8; NAME_LEN]) -> Result<Self::Adapter, i32>;
-    /// Unregisters the adapter (no request for it after this returns) and ends its tunnelling:
-    /// `idle` = the display is still there, leave the hardware idle.
-    fn unregister(&mut self, a: Self::Adapter, idle: bool);
-    /// The registration failed after `register` returned (the holder's `F`): forgets the adapter
-    /// without telling anyone.
-    fn open_failed(&mut self, a: Self::Adapter);
-    /// The physical address for `/dev/cecN`; `pa` may be `CEC_PHYS_ADDR_INVALID`.
-    fn set_phys_addr(&mut self, a: &Self::Adapter, pa: u16);
-    /// A received CEC message for the framework.
-    fn received(&mut self, a: &Self::Adapter, msg: &[u8]);
-    /// The result of the adapter's pending transmit, `tunnel::TX_*`.
-    fn tx_done(&mut self, a: &Self::Adapter, status: u32);
-    /// One log message, without a trailing newline.
-    fn log(&self, level: Level, msg: core::fmt::Arguments<'_>);
-}
+/// Most CEC-capable displays the table follows at once.
+pub(crate) const MAX_ADAPTERS: usize = 32;
 
-/// A registered adapter.
-struct Registered<A> {
-    id: AdapterId,
-    adapter: A,
-    /// Its name, for the log.
-    name: [u8; NAME_LEN],
-}
+/// `EMFILE`: every handle is in use (R5).
+const EMFILE: i32 = 24;
 
-/// A CEC-capable display, registered or not (its last registration failed), keyed by (PCI,
-/// display id).
-struct RegSlot<A> {
+/// A CEC-capable display the scans found, registered (a holder port) or not (its registration
+/// failed).
+pub(crate) struct Adapter {
+    /// Engine GPU index (`Session::gpus()`).
+    pub(crate) gpu: usize,
+    pub(crate) display_id: u32,
+    /// The display's last probe.
+    pub(crate) probe: Probe,
+    /// Reported in the current scan.
+    seen: bool,
+    /// Reported in the last scan done ([`Registry::scan_done`]).
+    pub(crate) reported: bool,
+    /// The holder's handle of the display's port; None while it is not registered.
+    pub(crate) handle: Option<u8>,
+    /// Tunnelling state the framework asked for; fresh per registration.
+    pub(crate) io: AdapterIo,
     /// The display's last report.
     facts: DisplayFacts,
-    reg: Option<Registered<A>>,
+    /// Its name in the logs.
+    name: [u8; NAME_LEN],
     /// Physical address last given to the framework.
     pa: u16,
     slot: Slot,
-    /// Reported since the last `scan_done`.
-    seen: bool,
     /// The last registration failed with this negative errno, logged; cleared once a port is
     /// attached.
     failed: Option<i32>,
+    /// The holder's sequence number of the transmit on the bus, whose result goes back as `T`;
+    /// None when no result is owed (none sent, or the holder cancelled it).
+    tx_seq: Option<u8>,
 }
 
-impl<A> RegSlot<A> {
-    fn is(&self, pci: PciAddr, display_id: u32) -> bool {
-        self.facts.pci == pci && self.facts.display_id == display_id
+impl Adapter {
+    /// A received CEC message (1..=16 bytes) for the framework: `R`.
+    pub(crate) fn received(&self, link: &mut HolderLink, msg: &[u8]) {
+        if let Some(h) = self.handle {
+            link.send(h, &Msg::Rx { frame: msg });
+        }
     }
-}
 
-/// The registered adapter with id `id`.
-fn registered<A>(slots: &[Option<RegSlot<A>>], id: AdapterId) -> Option<&Registered<A>> {
-    slots.iter().flatten().filter_map(|s| s.reg.as_ref()).find(|r| r.id == id)
+    /// The result of the pending transmit, `tunnel::TX_*`: `T seq status` for the transmit the
+    /// holder still waits for; nothing when it cancelled it.
+    pub(crate) fn tx_done(&mut self, link: &mut HolderLink, status: u32) {
+        let Some(h) = self.handle else {
+            return;
+        };
+        let Some(seq) = self.tx_seq.take() else {
+            return;
+        };
+        let status = match status {
+            TX_OK => TxStatus::Ok,
+            TX_NACK => TxStatus::Nack,
+            _ => TxStatus::Error,
+        };
+        link.send(h, &Msg::TxResult { seq, status });
+    }
+
+    /// Its name, as text.
+    fn name(&self) -> &str {
+        name_str(&self.name)
+    }
 }
 
 /// A negative errno as text.
@@ -108,136 +132,137 @@ fn errno_str(err: i32) -> io::Error {
     io::Error::from_raw_os_error(err.saturating_neg())
 }
 
-fn log_phys_addr<R: Registrar>(reg: &R, name: &[u8], pa: u16, edid: &[u8]) {
+fn log_phys_addr<H: Host>(host: &H, name: &str, pa: u16, edid: &[u8]) {
     if pa == PHYS_ADDR_INVALID {
-        reg.log(
-            Level::Info,
-            format_args!("{}: display disconnected or no physical address", name_str(name)),
-        );
+        host.log(Level::Info, format_args!("{name}: display disconnected or no physical address"));
         return;
     }
     let mfr = edid::manufacturer(edid).unwrap_or(*b"???");
-    reg.log(
+    host.log(
         Level::Info,
-        format_args!(
-            "{}: physical address {} ({})",
-            name_str(name),
-            PhysAddr(pa),
-            core::str::from_utf8(&mfr).unwrap_or("???")
-        ),
+        format_args!("{name}: physical address {} ({})", PhysAddr(pa), core::str::from_utf8(&mfr).unwrap_or("???")),
     );
 }
 
-/// The daemon's displays and their adapters (module documentation).
-pub(crate) struct DisplayRegistry<R: Registrar> {
-    reg: R,
-    slots: [Option<RegSlot<R::Adapter>>; MAX_ADAPTERS],
-    /// The last id handed out.
-    next_id: u32,
-    /// How long a missing display keeps its adapter, in ms; None: for good.
-    unregister_delay: Option<u64>,
+/// Why a transmit was not sent after its TX buffer was written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// The holder's `K` for it arrived.
+    Cancelled,
+    /// The system slept since the daemon took it.
+    Resumed,
 }
 
-impl<R: Registrar> DisplayRegistry<R> {
-    /// An empty registry over `reg`. A display missing for `unregister_delay` ms loses its adapter
-    /// ([`discover::unregister_delay_ms`]; None: never).
-    pub(crate) fn new(reg: R, unregister_delay: Option<u64>) -> Self {
-        DisplayRegistry { reg, slots: core::array::from_fn(|_| None), next_id: 0, unregister_delay }
+/// The adapter table and the link to the holder (module documentation).
+pub(crate) struct Registry {
+    /// At most [`MAX_ADAPTERS`].
+    pub(crate) adapters: Vec<Adapter>,
+    pub(crate) link: HolderLink,
+    /// How long a missing display keeps its port, in ms; None: for good.
+    unregister_delay: Option<u64>,
+    /// Where the DRM connector lookup reads sysfs (`drm::SYSFS_DRM`).
+    drm: PathBuf,
+}
+
+impl Registry {
+    /// An empty table over `link`. A display missing for `unregister_delay` ms loses its port
+    /// ([`discover::unregister_delay_ms`]; None: never); `drm` is where the DRM connectors that
+    /// name the adapters are looked up.
+    pub(crate) fn new(link: HolderLink, unregister_delay: Option<u64>, drm: PathBuf) -> Self {
+        Registry { adapters: Vec::with_capacity(MAX_ADAPTERS), link, unregister_delay, drm }
     }
 
-    /// The registrar.
-    pub(crate) fn registrar(&self) -> &R {
-        &self.reg
+    /// The entry of display `display_id` on GPU index `gpu`.
+    pub(crate) fn position(&self, gpu: usize, display_id: u32) -> Option<usize> {
+        self.adapters.iter().position(|a| a.gpu == gpu && a.display_id == display_id)
     }
 
-    /// The registrar, to change (the daemon: its released adapters).
-    pub(crate) fn registrar_mut(&mut self) -> &mut R {
-        &mut self.reg
-    }
-
-    /// The scan found this CEC-capable display with this EDID (empty if none): register it if it
-    /// has no adapter, and give the framework its physical address (module documentation). `gpu`
-    /// reaches [`Registrar::register`]. `edid` None: unchanged since the previous scan, which
-    /// reported the display and got the adapter it still has (the engine's `CecPort`), so its
-    /// physical address stays. Returns the registered adapter, None after a failed registration
-    /// or with every slot taken.
-    pub(crate) fn display_seen(&mut self, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId> {
-        let i = match self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.is(d.pci, d.display_id))) {
-            Some(i) => i,
-            None => {
-                let i = self.slots.iter().position(Option::is_none)?;
-                self.slots[i] = Some(RegSlot {
-                    facts: *d,
-                    reg: None,
-                    pa: PHYS_ADDR_INVALID,
-                    slot: Slot::default(),
-                    seen: false,
-                    failed: None,
-                });
-                i
-            }
-        };
-        let s = self.slots.get_mut(i)?.as_mut()?;
-        s.seen = true;
-        s.facts = *d;
-        s.slot.seen();
-        if s.reg.is_none() {
-            // The engine passes the EDID for a display without an adapter.
-            self.register(i, gpu, edid.unwrap_or_default());
+    /// A new, unregistered entry for a CEC-capable display on GPU index `gpu`, probed as `probe`;
+    /// None with every entry taken.
+    pub(crate) fn insert(&mut self, gpu: usize, facts: DisplayFacts, probe: Probe) -> Option<usize> {
+        if self.adapters.len() >= MAX_ADAPTERS {
+            return None;
         }
-
-        let Self { reg, slots, .. } = self;
-        let s = slots.get_mut(i)?.as_mut()?;
-        let r = s.reg.as_ref()?;
-        if let Some(edid) = edid {
-            let pa = discover::phys_addr(edid);
-            if s.pa != pa {
-                reg.set_phys_addr(&r.adapter, pa);
-                s.pa = pa;
-                log_phys_addr(reg, &r.name, pa, edid);
-            }
-        }
-        Some(r.id)
+        self.adapters.push(Adapter {
+            gpu,
+            display_id: facts.display_id,
+            probe,
+            seen: false,
+            reported: false,
+            handle: None,
+            io: AdapterIo::default(),
+            facts,
+            name: [0; NAME_LEN],
+            pa: PHYS_ADDR_INVALID,
+            slot: Slot::default(),
+            failed: None,
+            tx_seq: None,
+        });
+        Some(self.adapters.len() - 1)
     }
 
-    /// Registers slot `i`'s display under a fresh id, named after the DRM connector showing
-    /// `edid` if there is one, and logs it (at Info for the first attempt, Debug for the retries
-    /// after a failure); leaves it unregistered on failure, logged once per errno.
-    fn register(&mut self, i: usize, gpu: usize, edid: &[u8]) {
-        let id = self.fresh_id();
-        let Self { reg, slots, .. } = self;
-        let Some(Some(s)) = slots.get_mut(i) else {
+    /// The scan found entry `i`'s display, CEC-capable, with this RM-cached EDID (empty if none):
+    /// register it if it has no port, and give the framework its physical address (module
+    /// documentation). `edid` None: unchanged since the previous scan, which reported the display
+    /// while it was registered as it still is, so its physical address stays.
+    pub(crate) fn seen<H: Host>(&mut self, i: usize, facts: DisplayFacts, edid: Option<&[u8]>, host: &H) {
+        let Some(a) = self.adapters.get_mut(i) else {
             return;
         };
-        let d = s.facts;
-        let found = reg.find_connector(d.pci, edid);
-        let name = discover::adapter_name(found.as_ref().ok().map(|c| &c.name[..]), d.display_id);
-        let adapter = match reg.register(id, gpu, &d, &name) {
-            Ok(a) => a,
-            Err(err) => {
-                if s.failed != Some(err) {
-                    reg.log(
-                        Level::Warn,
-                        format_args!(
-                            "GPU {} display {:#x}: registering the CEC adapter failed ({}); trying again at a later scan",
-                            d.pci,
-                            d.display_id,
-                            errno_str(err)
-                        ),
-                    );
-                    s.failed = Some(err);
-                }
-                return;
-            }
+        a.seen = true;
+        a.facts = facts;
+        a.slot.seen();
+        if a.handle.is_none() {
+            // The engine reads the EDID of a display without a port.
+            self.register(i, edid.unwrap_or_default(), host);
+        }
+        let Self { adapters, link, .. } = self;
+        let a = &mut adapters[i];
+        let (Some(h), Some(edid)) = (a.handle, edid) else {
+            return;
         };
-        let level = if s.failed.is_some() { Level::Debug } else { Level::Info };
+        let pa = discover::phys_addr(edid);
+        if a.pa != pa {
+            link.send(h, &Msg::PhysAddr { pa });
+            a.pa = pa;
+            log_phys_addr(host, a.name(), pa, edid);
+        }
+    }
+
+    /// Opens entry `i`'s port, named after the DRM connector showing `edid` if there is one, and
+    /// logs it (at Info for the first attempt, Debug for the retries after a failure); leaves it
+    /// unregistered when every handle is in use, logged once per errno.
+    fn register<H: Host>(&mut self, i: usize, edid: &[u8], host: &H) {
+        let Self { adapters, link, drm, .. } = self;
+        let a = &mut adapters[i];
+        let d = a.facts;
+        let found = drm::find_connector(drm, d.pci, edid);
+        let name = discover::adapter_name(found.as_ref().ok().map(|c| &c.name[..]), d.display_id);
+        let Some(handle) = link.open(&discover::adapter_key(&d)) else {
+            let err = -EMFILE;
+            if a.failed != Some(err) {
+                host.log(
+                    Level::Warn,
+                    format_args!(
+                        "GPU {} display {:#x}: registering the CEC adapter failed ({}); trying again at a later scan",
+                        d.pci,
+                        d.display_id,
+                        errno_str(err)
+                    ),
+                );
+                a.failed = Some(err);
+            }
+            return;
+        };
+        let level = if a.failed.is_some() { Level::Debug } else { Level::Info };
+        let name_s = name_str(&name);
         let why = match &found {
             Ok(c) => {
-                reg.log(
+                host.log(
                     level,
                     format_args!(
                         "{}: GPU {} display {:#x}, DRM card{} connector {}",
-                        name_str(&name),
+                        name_s,
                         d.pci,
                         d.display_id,
                         c.card_no,
@@ -246,19 +271,19 @@ impl<R: Registrar> DisplayRegistry<R> {
                 );
                 None
             }
-            Err(Lookup::NoDevice) => Some("no DRM device"),
-            Err(Lookup::NotFound) => Some("no DRM connector has its EDID"),
-            Err(Lookup::Ambiguous) => Some("several DRM connectors have its EDID"),
+            Err(discover::Lookup::NoDevice) => Some("no DRM device"),
+            Err(discover::Lookup::NotFound) => Some("no DRM connector has its EDID"),
+            Err(discover::Lookup::Ambiguous) => Some("several DRM connectors have its EDID"),
         };
         if let Some(why) = why {
-            reg.log(level, format_args!("{}: GPU {} display {:#x}, {}", name_str(&name), d.pci, d.display_id, why));
+            host.log(level, format_args!("{}: GPU {} display {:#x}, {}", name_s, d.pci, d.display_id, why));
         }
         let ident = &d.ident;
-        reg.log(
+        host.log(
             level,
             format_args!(
                 "{}: {} OUI {:02x}{:02x}{:02x} id \"{}\" hw {:#x} fw {:#x}.{:#x}, DPCD rev {:#x}, CEC caps {:#x}",
-                name_str(&name),
+                name_s,
                 if d.hdmi_branch { "DP-HDMI branch" } else { "sink" },
                 ident[0],
                 ident[1],
@@ -271,131 +296,224 @@ impl<R: Registrar> DisplayRegistry<R> {
                 d.cec_cap
             ),
         );
-        s.pa = PHYS_ADDR_INVALID;
-        s.reg = Some(Registered { id, adapter, name });
+        a.handle = Some(handle);
+        a.name = name;
+        a.pa = PHYS_ADDR_INVALID;
+        a.io = AdapterIo::default();
+        a.tx_seq = None;
     }
 
-    /// The next id after the last one handed out that is not 0 and not in use.
-    fn fresh_id(&mut self) -> AdapterId {
-        loop {
-            self.next_id = self.next_id.wrapping_add(1);
-            if let Some(id) = AdapterId::new(self.next_id) {
-                if registered(&self.slots, id).is_none() {
-                    return id;
-                }
-            }
-        }
-    }
-
-    /// Adapter `id`'s registration failed after the fact with `errno` (the holder's `F`, R4): the
-    /// adapter is forgotten ([`Registrar::open_failed`]) and the next scan registers the display
-    /// again. Logged once per errno; ignored for an unknown id.
-    pub(crate) fn open_failed(&mut self, id: AdapterId, errno: i32) {
-        let Self { reg, slots, .. } = self;
-        let Some(s) = slots.iter_mut().flatten().find(|s| s.reg.as_ref().is_some_and(|r| r.id == id)) else {
-            return;
-        };
-        let Some(r) = s.reg.take() else {
-            return;
-        };
-        let err = -errno.saturating_abs();
-        if s.failed != Some(err) {
-            reg.log(
-                Level::Warn,
-                format_args!(
-                    "{}: the holder could not open its port ({}); trying again at a later scan",
-                    name_str(&r.name),
-                    errno_str(err)
-                ),
-            );
-            s.failed = Some(err);
-        }
-        s.pa = PHYS_ADDR_INVALID;
-        reg.open_failed(r.adapter);
-    }
-
-    /// Adapter `id`'s port is attached (the holder's `A`): a registration that failed before has
-    /// worked now, which is logged. Ignored for an unknown id.
-    pub(crate) fn attached(&mut self, id: AdapterId) {
-        let Self { reg, slots, .. } = self;
-        let Some(s) = slots.iter_mut().flatten().find(|s| s.reg.as_ref().is_some_and(|r| r.id == id)) else {
-            return;
-        };
-        if s.failed.take().is_some() {
-            if let Some(r) = &s.reg {
-                reg.log(Level::Info, format_args!("{}: the holder opened its port", name_str(&r.name)));
-            }
-        }
-    }
-
-    /// End of a scan at `now`: the physical address of displays not reported since the last call
-    /// becomes invalid, and those [`Slot::missing`] says are gone are forgotten, their adapters
-    /// unregistered without `idle`. Returns when to scan next at the latest: the unregister
-    /// deadline of every display still missing ([`Slot::unregister_at`]), the earliest; None
-    /// when nothing waits.
-    pub(crate) fn scan_done(&mut self, now: u64) -> Option<u64> {
-        let Self { reg, slots, unregister_delay, .. } = self;
+    /// End of a scan at `now`: the physical address of displays the scan did not report becomes
+    /// invalid, and those [`Slot::missing`] says are gone leave the table, their ports closed
+    /// (no idle: the display is gone), each passed to `forget` (GPU index, display id); the
+    /// others' `reported` says whether this scan reported them. Returns when to scan next at the
+    /// latest: the earliest unregister deadline of the displays still missing
+    /// ([`Slot::unregister_at`]); None when nothing waits.
+    pub(crate) fn scan_done<H: Host>(&mut self, now: u64, mut forget: impl FnMut(usize, u32), host: &H) -> Option<u64> {
+        let Self { adapters, link, unregister_delay, .. } = self;
         let delay = *unregister_delay;
         let mut by: Option<u64> = None;
-        for entry in slots.iter_mut() {
-            let Some(s) = entry else {
-                continue;
-            };
-            if s.seen {
-                s.seen = false;
-                continue;
+        adapters.retain_mut(|a| {
+            a.reported = core::mem::take(&mut a.seen);
+            if a.reported {
+                return true;
             }
-            if let Some(r) = &s.reg {
-                if s.pa != PHYS_ADDR_INVALID {
-                    reg.set_phys_addr(&r.adapter, PHYS_ADDR_INVALID);
-                    s.pa = PHYS_ADDR_INVALID;
-                    log_phys_addr(reg, &r.name, PHYS_ADDR_INVALID, &[]);
+            if let Some(h) = a.handle {
+                if a.pa != PHYS_ADDR_INVALID {
+                    link.send(h, &Msg::PhysAddr { pa: PHYS_ADDR_INVALID });
+                    a.pa = PHYS_ADDR_INVALID;
+                    log_phys_addr(host, a.name(), PHYS_ADDR_INVALID, &[]);
                 }
             }
-            if !s.slot.missing(now, s.reg.is_some(), delay) {
-                if let Some(t) = s.slot.unregister_at(delay) {
+            if !a.slot.missing(now, a.handle.is_some(), delay) {
+                if let Some(t) = a.slot.unregister_at(delay) {
                     by = Some(by.map_or(t, |b| b.min(t)));
                 }
-                continue;
+                return true;
             }
-            if let Some(r) = entry.take().and_then(|s| s.reg) {
-                reg.log(
-                    Level::Info,
-                    format_args!("{}: display gone, unregistering the adapter", name_str(&r.name)),
-                );
-                reg.unregister(r.adapter, false);
+            if let Some(h) = a.handle {
+                host.log(Level::Info, format_args!("{}: display gone, unregistering the adapter", a.name()));
+                link.close(h);
             }
-        }
+            forget(a.gpu, a.display_id);
+            false
+        });
         by
     }
 
-    /// The registered adapter with id `id`.
-    pub(crate) fn adapter(&self, id: AdapterId) -> Option<&R::Adapter> {
-        registered(&self.slots, id).map(|r| &r.adapter)
-    }
-
-    /// The physical address last given to adapter `id`'s framework ([`PHYS_ADDR_INVALID`] while
-    /// its display is missing or has none); None for an unknown id.
-    pub(crate) fn phys_addr(&self, id: AdapterId) -> Option<u16> {
-        self.slots.iter().flatten().find(|s| s.reg.as_ref().is_some_and(|r| r.id == id)).map(|s| s.pa)
-    }
-
-    /// Every registered adapter.
-    pub(crate) fn adapters(&self) -> impl Iterator<Item = &R::Adapter> + '_ {
-        self.slots.iter().flatten().filter_map(|s| s.reg.as_ref()).map(|r| &r.adapter)
-    }
-
-    /// A received CEC message for adapter `id`'s framework side; ignored for an unknown id.
-    pub(crate) fn received(&mut self, id: AdapterId, msg: &[u8]) {
-        if let Some(r) = registered(&self.slots, id) {
-            self.reg.received(&r.adapter, msg);
+    /// Every message the holder sent, in order (module documentation), with the RM session `s`.
+    /// `snoop`: `run --snoop`. `taken` is the boot offset ([`sys::boot_offset_ms`]) from before
+    /// they were read: a transmit is dropped when the system slept since. A port death asks `sig`
+    /// for a rescan.
+    pub(crate) fn holder_events<R: RmClient, H: Host>(
+        &mut self,
+        s: &Session<R>,
+        sig: &mut Signals,
+        snoop: bool,
+        taken: u64,
+        host: &H,
+    ) {
+        while let Some((handle, ev)) = self.link.next_event() {
+            let Some(i) = self.adapters.iter().position(|a| a.handle == Some(handle)) else {
+                // A port the daemon closed meanwhile.
+                if host.log_enabled(Level::Debug) {
+                    host.log(Level::Debug, format_args!("holder: {ev:?} for unknown handle {handle}"));
+                }
+                continue;
+            };
+            match ev {
+                Event::Attached { existing } => {
+                    let a = &mut self.adapters[i];
+                    host.log(
+                        Level::Info,
+                        format_args!(
+                            "{}: holder port {}",
+                            a.name(),
+                            if existing { "kept; its adapter's state follows" } else { "new" }
+                        ),
+                    );
+                    if a.failed.take().is_some() {
+                        host.log(Level::Info, format_args!("{}: the holder opened its port", a.name()));
+                    }
+                }
+                Event::OpenFailed { errno } => self.open_failed(i, errno, host),
+                Event::Enable { on } => {
+                    self.request(s, i, Request::Enable(on), host);
+                    if snoop {
+                        self.request(s, i, Request::MonitorAll(on), host);
+                    }
+                }
+                Event::AckMask { mask } => self.request(s, i, Request::LogAddrMask(mask | 1 << CEC_LOG_ADDR_BROADCAST), host),
+                Event::Transmit { seq, frame } => self.transmit(s, i, handle, seq, frame.bytes(), taken, host),
+                Event::Cancel { seq } => {
+                    // Already on the bus: its result is late for the holder.
+                    let a = &mut self.adapters[i];
+                    if a.tx_seq == Some(seq) {
+                        a.tx_seq = None;
+                    }
+                }
+                Event::Died { gen } => {
+                    let a = &mut self.adapters[i];
+                    host.log(
+                        Level::Info,
+                        format_args!("{}: the holder's port died; it registers again (generation {gen})", a.name()),
+                    );
+                    // Counted before the disable below, which then is the RM call that the
+                    // holder's gate waits for (§3.3).
+                    self.link.await_rm(handle, gen, nvctl::rm_calls().total());
+                    // The old adapter's framework is gone: tunnelling off until the new one
+                    // enables it. AUX may fail while the display resumes too.
+                    if let Err(e) = adapter_request(s, a.gpu, a.display_id, &mut a.io, Request::Enable(false), host) {
+                        if host.log_enabled(Level::Debug) {
+                            host.log(Level::Debug, format_args!("{}: tunnelling off failed: {}", a.name(), strerror(e)));
+                        }
+                    }
+                    sig.rescan();
+                }
+                Event::Node { path } => host.log(Level::Info, format_args!("{}: {path}", self.adapters[i].name())),
+            }
         }
     }
 
-    /// The result of adapter `id`'s pending transmit, `tunnel::TX_*`; ignored for an unknown id.
-    pub(crate) fn tx_done(&mut self, id: AdapterId, status: u32) {
-        if let Some(r) = registered(&self.slots, id) {
-            self.reg.tx_done(&r.adapter, status);
+    /// Entry `i`'s port could not be opened, with `errno` (the holder's `F`, R4): it is
+    /// unregistered without a close (the holder has no port there), and the next scan registers
+    /// it again. Logged once per errno.
+    fn open_failed<H: Host>(&mut self, i: usize, errno: i32, host: &H) {
+        let a = &mut self.adapters[i];
+        let Some(h) = a.handle.take() else {
+            return;
+        };
+        let err = -errno.saturating_abs();
+        if a.failed != Some(err) {
+            host.log(
+                Level::Warn,
+                format_args!(
+                    "{}: the holder could not open its port ({}); trying again at a later scan",
+                    a.name(),
+                    errno_str(err)
+                ),
+            );
+            a.failed = Some(err);
+        }
+        a.pa = PHYS_ADDR_INVALID;
+        self.link.forget(h);
+    }
+
+    /// A framework request on entry `i`'s adapter ([`adapter_request`]). A failure is a warning,
+    /// except a disable on a display that is gone ([`Request::failure_level`]).
+    fn request<R: RmClient, H: Host>(&mut self, s: &Session<R>, i: usize, req: Request, host: &H) {
+        let a = &mut self.adapters[i];
+        if let Err(e) = adapter_request(s, a.gpu, a.display_id, &mut a.io, req, host) {
+            let level = req.failure_level(a.pa == PHYS_ADDR_INVALID);
+            if host.log_enabled(level) {
+                host.log(level, format_args!("{}: request {req:?} failed: {}", a.name(), strerror(e)));
+            }
+        }
+    }
+
+    /// Transmit `seq` of the holder's port `handle` (entry `i`), one attempt, unless the holder
+    /// cancelled it or the system slept since `taken` (R7). A failure, or a drop for a resume, is
+    /// answered with `TX_ERROR` at once; a cancelled one isn't answered.
+    #[allow(clippy::too_many_arguments)]
+    fn transmit<R: RmClient, H: Host>(
+        &mut self,
+        s: &Session<R>,
+        i: usize,
+        handle: u8,
+        seq: u8,
+        frame: &[u8],
+        taken: u64,
+        host: &H,
+    ) {
+        let Self { adapters, link, .. } = self;
+        let a = &mut adapters[i];
+        if link.cancelled(handle, seq) {
+            host.log(Level::Info, format_args!("{}: skipping transmit {seq}: the holder failed it", a.name()));
+            return;
+        }
+        a.tx_seq = Some(seq);
+        let mut dropped = None;
+        let cancelled = || {
+            let why = if link.cancelled(handle, seq) {
+                Some(Dropped::Cancelled)
+            } else if sys::slept_ms(taken, sys::boot_offset_ms()).is_some() {
+                Some(Dropped::Resumed)
+            } else {
+                None
+            };
+            dropped = why;
+            why.is_some()
+        };
+        let res = adapter_transmit(s, a.gpu, a.display_id, &mut a.io, frame, 1, cancelled, host);
+        let failed = match res {
+            Ok(true) => false,
+            Ok(false) if dropped == Some(Dropped::Cancelled) => {
+                a.tx_seq = None;
+                host.log(Level::Info, format_args!("{}: dropping transmit {seq}: the holder failed it", a.name()));
+                false
+            }
+            Ok(false) => {
+                host.log(
+                    Level::Info,
+                    format_args!("{}: dropping transmit {seq}: taken before the system slept", a.name()),
+                );
+                true
+            }
+            Err(e) => {
+                host.log(Level::Warn, format_args!("{}: transmit {seq} failed: {}", a.name(), strerror(e)));
+                true
+            }
+        };
+        if failed {
+            a.tx_done(link, TX_ERROR);
+        }
+    }
+
+    /// At exit: idles every registered adapter whose tunnelling is enabled ([`adapter_release`]),
+    /// closing no port: the holder keeps them for a restarted daemon.
+    pub(crate) fn idle_all<R: RmClient, H: Host>(&mut self, s: &Session<R>, host: &H) {
+        for a in self.adapters.iter_mut().filter(|a| a.handle.is_some()) {
+            adapter_release(s, a.gpu, a.display_id, &mut a.io, host);
         }
     }
 }

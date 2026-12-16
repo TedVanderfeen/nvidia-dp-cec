@@ -2,9 +2,9 @@
 
 //! `run`: the daemon's service (design `docs/reports/serio-cec-design.md` §2, §3.3, §4, §7.3).
 //! One thread polls the holder's socket and the RM event fd, hands what the holder sends to the
-//! engine ([`DaemonPort::holder_events`]) and runs the engine when its delay is up. The
-//! engine scans, probes and polls the adapters; it reports the displays to the daemon's display
-//! registry, which opens a holder port for each ([`HolderRegistrar`]).
+//! adapter table ([`Registry::holder_events`]) and runs the engine when its delay is up. The
+//! engine scans, probes and polls the adapters; it reports the displays to the table, which
+//! opens a holder port for each.
 //!
 //! - **DP IRQ events** name their GPU by the event object's handle; one whose handle names no
 //!   GPU polls every adapter of every GPU.
@@ -30,18 +30,18 @@
 //! socket missing or not answering).
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::discover;
-use crate::exit;
-use crate::holder_link::{HolderLink, HolderRegistrar, HELLO_TIMEOUT};
-use crate::holder_proto::{SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
+use crate::drm;
 use crate::engine::{Engine, Signals};
+use crate::exit;
+use crate::holder_link::{HolderLink, HELLO_TIMEOUT};
+use crate::holder_proto::{SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
 use crate::host::{Clock, Host, Level, UserHost};
 use crate::nvctl::{self, IoctlRm, NodeWait, OpenError, RmCalls, NODE_WAIT_MS};
-use crate::port::DaemonPort;
-use crate::registry::DisplayRegistry;
+use crate::registry::Registry;
 use crate::rm::session::Session;
 use crate::sys::{self, PollFd};
 
@@ -101,7 +101,7 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
         }
     };
     let delay = discover::unregister_delay_ms(unregister_delay_s);
-    let mut registry = Box::new(DisplayRegistry::new(HolderRegistrar::new(link), delay));
+    let mut registry = Registry::new(link, delay, PathBuf::from(drm::SYSFS_DRM));
     let delay = match delay {
         Some(ms) => format!("{} s", ms / 1000),
         None => "never".to_owned(),
@@ -123,9 +123,9 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
     } else {
         host.log(Level::Info, format_args!("stopping"));
     }
-    DaemonPort { registry: &mut registry, session: &session, host }.idle_all();
+    registry.idle_all(&session, host);
     // Best effort: transmit results and the like still queued.
-    let _ = registry.registrar().link.borrow_mut().flush();
+    let _ = registry.link.flush();
     rc
 }
 
@@ -168,7 +168,7 @@ impl CallLog {
 fn serve(
     session: &Session<IoctlRm>,
     engine: &mut Engine<IoctlRm>,
-    registry: &mut DisplayRegistry<HolderRegistrar>,
+    registry: &mut Registry,
     host: &UserHost,
     snoop: bool,
 ) -> u8 {
@@ -179,15 +179,12 @@ fn serve(
     let mut boot_offset = sys::boot_offset_ms();
     let mut calls = CallLog::new(host.now_ms());
     while !sys::terminated() {
-        let (link_fd, wants_write) = {
-            let mut link = registry.registrar().link.borrow_mut();
-            let failed = link.failure().or_else(|| link.flush().err());
-            if let Some(e) = failed {
-                host.log(Level::Err, format_args!("holder {SOCKET_PATH}: {e}"));
-                return exit::FAILURE;
-            }
-            (link.fd(), link.wants_write())
-        };
+        let link = &mut registry.link;
+        if let Some(e) = link.failure().or_else(|| link.flush().err()) {
+            host.log(Level::Err, format_args!("holder {SOCKET_PATH}: {e}"));
+            return exit::FAILURE;
+        }
+        let (link_fd, wants_write) = (link.fd(), link.wants_write());
         let now = host.now_ms();
         let mut fds = [PollFd::new(link_fd, wants_write), PollFd::new(rm_fd.unwrap_or(-1), false)];
         match sys::poll_fds(&mut fds, Some(Duration::from_millis(run_at.saturating_sub(now)))) {
@@ -235,8 +232,7 @@ fn serve(
             }
         }
         if holder.readable() || holder.hangup() {
-            let read = registry.registrar().link.borrow_mut().read();
-            match read {
+            match registry.link.read() {
                 Ok(true) => {}
                 Ok(false) => {
                     host.log(Level::Err, format_args!("holder {SOCKET_PATH}: hung up (nvidia-dp-cec-holder.service)"));
@@ -247,16 +243,16 @@ fn serve(
                     return exit::FAILURE;
                 }
             }
-            DaemonPort { registry: &mut *registry, session, host }.holder_events(snoop, &mut sig, boot_offset);
+            registry.holder_events(session, &mut sig, snoop, boot_offset, host);
             // A kick, as the CEC callbacks of a kernel driver would.
             run_at = now;
         }
         if host.now_ms() >= run_at {
-            let d = engine.run(session, &mut sig, &mut DaemonPort { registry: &mut *registry, session, host }, host);
+            let d = engine.run(session, registry, &mut sig, host);
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }
-        registry.registrar().link.borrow_mut().answer_rm(nvctl::rm_calls().total());
+        registry.link.answer_rm(nvctl::rm_calls().total());
         calls.tick(host.now_ms(), host);
     }
     exit::STOPPED

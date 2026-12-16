@@ -10,8 +10,8 @@
 //! `holder_link.rs` (over a socket pair; its connect is compiled but not run).
 //! `build.rs` sets the build id that `holder.rs` reads.
 //! The fakes of the daemon's interfaces (design §3.1): `fake` (DPCD, `Host`),
-//! `fake_rm` (`RmClient`), `fake_port` (`CecPort`), `fake_registrar`
-//! (`Registrar`).
+//! `fake_rm` (`RmClient`), `fake_holder` (the holder's end of a real `HolderLink`) and
+//! `fake_drm` (a temporary sysfs DRM tree).
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -77,9 +77,9 @@ mod pulse8;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
-mod fake_port;
+mod fake_drm;
 #[cfg(test)]
-mod fake_registrar;
+mod fake_holder;
 #[cfg(test)]
 mod fake_rm;
 #[cfg(test)]

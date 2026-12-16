@@ -38,8 +38,8 @@
 use crate::aux::{self, AuxBackend, AuxError};
 use crate::dpcd::*;
 
-/// The engine's transmit results, as [`TxResult::status`] gives them to `CecPort::tx_done`: the
-/// frame was acknowledged.
+/// The engine's transmit results, as [`TxResult::status`] gives them to the adapter table
+/// (`crate::registry::Adapter::tx_done`): the frame was acknowledged.
 pub(crate) const TX_OK: u32 = 0;
 /// Line error or no result, retries exhausted.
 pub(crate) const TX_ERROR: u32 = 1;

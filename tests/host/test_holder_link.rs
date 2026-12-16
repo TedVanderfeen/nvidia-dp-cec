@@ -2,7 +2,7 @@
 //! The daemon's end of the holder protocol (`daemon/src/holder_link.rs`, design §10.1 "Daemon
 //! side") over a socket pair whose other end plays the holder: the hello and its exit codes
 //! (§7.3), handles (R5), a `K` before or while a transmit is taken (R7), `U gen` only after an RM
-//! call returned after the `D` (§3.3), the output cap (R2), and the registrar's transmit results.
+//! call returned after the `D` (§3.3), and the output cap (R2).
 
 use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixStream;
@@ -11,69 +11,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::exit;
-use crate::holder_link::{ConnectError, Event, HolderLink, HolderRegistrar};
-use crate::holder_proto::{
-    decode, Dir, InBuf, Msg, OutBuf, Role, TxStatus, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR,
-};
-use crate::registry::Registrar;
-use crate::engine::{AdapterId, DisplayFacts};
-use crate::host::PciAddr;
-use crate::tunnel::{TX_ERROR, TX_NACK, TX_OK};
+use crate::fake_holder::{handshake, link, FakeHolder};
+use crate::holder_link::{ConnectError, Event, HolderLink};
+use crate::holder_proto::{Msg, Role, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR};
 
 const T: Duration = Duration::from_secs(5);
 
-/// The holder's end: what it sends, and what it got.
-struct Holder {
-    sock: UnixStream,
-    inbuf: InBuf,
-}
-
-impl Holder {
-    fn new(sock: UnixStream) -> Self {
-        sock.set_nonblocking(true).unwrap();
-        Holder { sock, inbuf: InBuf::new() }
-    }
-
-    /// Sends `msg` for port `port`.
-    fn send(&mut self, port: u8, msg: Msg<'_>) {
-        let mut out = OutBuf::new(SOCKET_CAP);
-        msg.encode(port, &mut out).unwrap();
-        out.flush(&mut self.sock).unwrap();
-        assert!(out.is_empty());
-    }
-
-    /// Every message the daemon sent so far, as (port, message).
-    fn got(&mut self) -> Vec<(u8, String)> {
-        self.inbuf.fill(&mut self.sock).unwrap();
-        let mut msgs = Vec::new();
-        while let Some(f) = self.inbuf.next_frame().unwrap() {
-            let port = f.port;
-            msgs.push((port, format!("{:?}", decode(f, Dir::ToHolder).unwrap())));
-        }
-        msgs
-    }
-}
-
-/// A link whose hello the holder answered with `major`.
-fn handshake(major: u8) -> (Result<HolderLink, ConnectError>, Holder) {
-    let (d, h) = UnixStream::pair().unwrap();
-    let mut holder = Holder::new(h);
-    holder.send(0, Msg::HelloReply { major, minor: 7, build_id: [0xab; 8] });
-    (HolderLink::handshake(d, T), holder)
-}
-
-/// A connected link and its holder, the hello taken.
-fn link() -> (HolderLink, Holder) {
-    let (l, mut h) = handshake(VERSION_MAJOR);
-    let l = l.unwrap();
-    h.got();
-    (l, h)
-}
-
 /// The holder's messages after flushing the link.
-fn flushed(l: &mut HolderLink, h: &mut Holder) -> Vec<(u8, String)> {
-    l.flush().unwrap();
-    h.got()
+fn flushed(l: &mut HolderLink, h: &mut FakeHolder) -> Vec<(u8, String)> {
+    h.flushed(l)
 }
 
 #[test]
@@ -268,36 +214,4 @@ fn output_over_the_cap_fails_the_link_without_half_a_message() {
         got += n;
     }
     assert_eq!(got, SOCKET_CAP / 20);
-}
-
-#[test]
-fn the_registrar_answers_a_transmit_once_and_not_after_a_k() {
-    let (l, mut h) = link();
-    let mut reg = HolderRegistrar::new(l);
-    let d = DisplayFacts {
-        pci: PciAddr { domain: 0, bus: 1, devfn: 0 },
-        display_id: 0x100,
-        cec_cap: 0x01,
-        dpcd_rev: 0x14,
-        hdmi_branch: true,
-        ident: [0; 12],
-    };
-    let a = reg.register(AdapterId::new(1).unwrap(), 0, &d, &[0; 32]).unwrap();
-    let mut flush = |reg: &mut HolderRegistrar| flushed(reg.link.get_mut(), &mut h);
-    assert_eq!(flush(&mut reg), [(1, format!("{:?}", Msg::Open { key: "0000:01:00.0/0x00000100" }))]);
-
-    for (status, wire) in [(TX_OK, TxStatus::Ok), (TX_NACK, TxStatus::Nack), (TX_ERROR, TxStatus::Error)] {
-        a.tx_seq.set(Some(7));
-        reg.tx_done(&a, status);
-        reg.tx_done(&a, status);
-        assert_eq!(flush(&mut reg), [(1, format!("{:?}", Msg::TxResult { seq: 7, status: wire }))]);
-    }
-    // Cancelled by the holder: no result owed.
-    a.tx_seq.set(None);
-    reg.tx_done(&a, TX_OK);
-    assert_eq!(flush(&mut reg), []);
-
-    reg.unregister(a, true);
-    assert_eq!(flush(&mut reg), [(1, format!("{:?}", Msg::Close))]);
-    assert_eq!(reg.released.len(), 1);
 }

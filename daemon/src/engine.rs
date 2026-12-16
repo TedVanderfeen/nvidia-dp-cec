@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
-//! DisplayPort displays, probes them for CEC tunnelling, reports what it found and polls the
-//! adapters the display registry registered for them, plus the inbound requests of the CEC
-//! framework. The daemon runs it.
+//! DisplayPort displays, probes them for CEC tunnelling, hands what it found to the adapter
+//! table ([`Registry`]) and polls the adapters registered there, plus the inbound requests of
+//! the CEC framework. The daemon runs it.
 //!
 //! - [`Engine::new`]: the engine for a session's GPUs, logging their events and the pump's mode.
 //! - [`Engine::run`]: one pump run (scan, poll, transmit timeout, scheduling).
 //! - [`adapter_request`], [`adapter_transmit`], [`adapter_release`]: an inbound CEC request, a
-//!   transmit, and the end of an adapter's registration, done synchronously on the caller's
+//!   transmit, and the end of an adapter's tunnelling, done synchronously on the caller's
 //!   thread.
 //! - [`Signals`]: the inputs from the daemon's loop (DP IRQ, hotplug, rescan, system resume).
-//! - [`CecPort`]: where the engine reports, with [`DisplayFacts`] and [`AdapterId`].
-//! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
+//! - [`DisplayFacts`]: what the scan knows about a CEC-capable display.
+//! - [`AdapterIo`]: one adapter's tunnelling state, in its table entry.
 //!
-//! The engine reports raw facts; everything about registering a CEC adapter is the display
-//! registry's (`daemon/src/registry.rs`).
+//! The engine reports raw facts; everything about registering a CEC adapter is the table's
+//! (`daemon/src/registry.rs`).
 //!
 //! # Scan (review E2b, E2d)
 //!
@@ -26,31 +26,24 @@
 //! or the previous scan reported it and the port still services the adapter it got then (the
 //! port has its physical address). A display the previous scan missed (its GPU's scan failed) or
 //! reported without an adapter (registration pending or failed) has its EDID read. Every
-//! CEC-capable display goes to [`CecPort::display_seen`] in every scan, then
-//! [`CecPort::scan_done`] ends the scan and may ask for an earlier rescan (connector wait). A
-//! display the scan no longer reports keeps being serviced while [`CecPort::io`] still has its
-//! adapter (the registry keeps it through its unregister delay); its entry goes when `io` returns
-//! None or when it never had an adapter. It is not polled in a run whose scan found it missing:
-//! its AUX fails there, and the framework's disable (after the registry took the physical
+//! CEC-capable display goes to [`Registry::seen`] in every scan, then [`Registry::scan_done`]
+//! ends the scan and may ask for an earlier rescan (an unregister deadline). A display the scan
+//! no longer reports keeps being serviced while the table keeps its adapter (its unregister
+//! delay); its entry goes with that, or at once when it never had an adapter, and its display is
+//! probed again should a later scan list it. It is not polled in a run whose scan found it missing:
+//! its AUX fails there, and the framework's disable (after the table took the physical
 //! address) arrives only after the run. That run, like a disable, ends its run of poll errors
 //! without a recovery. With DP IRQ events the timed checks come with the rescans (both every
 //! 5 s, from the same start, a hotplug event or a resume), so a missing display is polled by
 //! IRQs and by checks a daemon-requested rescan moved apart from the scans.
-//!
-//! # Borrow order
-//!
-//! The port's [`CecPort::Io`] guard (the daemon: a `RefMut` of the adapter's state) is held only
-//! while the engine works on that adapter's DPCD, and dropped before [`CecPort::received`] or
-//! [`CecPort::tx_done`].
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::num::NonZeroU32;
-use core::ops::DerefMut;
 
 use crate::aux::AuxError;
 use crate::host::{Clock, Host, Level, PciAddr};
 use crate::pump::{self, Activity, AdapterClock, Pump, Verdict};
+use crate::registry::{Adapter, Registry};
 use crate::rm::abi::{Nv0073CtrlSpecificGetEdidV2Params, RmParams};
 use crate::rm::gpu::Gpu;
 use crate::rm::session::Session;
@@ -58,25 +51,7 @@ use crate::rm::RmClient;
 use crate::scan::{self, GpuDisplays};
 use crate::tunnel::{self, BlockOff, BlockReads, Control, Probe, TX_ERROR};
 
-/// Most CEC-capable displays the engine follows at once, and the display registry tracks
-/// (`daemon/src/registry.rs`).
-pub(crate) const MAX_ADAPTERS: usize = 32;
-
-/// The display registry's handle of a registered adapter, never 0 (not the holder's handle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AdapterId(pub(crate) NonZeroU32);
-
-impl AdapterId {
-    /// The handle `id` names; None for 0 ("no adapter").
-    pub(crate) const fn new(id: u32) -> Option<Self> {
-        match NonZeroU32::new(id) {
-            Some(n) => Some(Self(n)),
-            None => None,
-        }
-    }
-}
-
-/// What the scan knows about a CEC-capable display: the facts the display registry names and
+/// What the scan knows about a CEC-capable display: the facts the adapter table names and
 /// registers its adapter from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayFacts {
@@ -95,7 +70,7 @@ pub(crate) struct DisplayFacts {
 }
 
 impl DisplayFacts {
-    fn new(pci: PciAddr, display_id: u32, p: &Probe) -> Self {
+    pub(crate) fn new(pci: PciAddr, display_id: u32, p: &Probe) -> Self {
         DisplayFacts {
             pci,
             display_id,
@@ -156,35 +131,6 @@ impl Request {
     }
 }
 
-/// Where the engine reports displays and CEC traffic: the display registry. Daemon: `DaemonPort`
-/// (daemon/src/port.rs, over the registry and the holder's ports). Tests: FakePort,
-/// RegistryPort.
-pub(crate) trait CecPort {
-    /// The adapter's tunnelling state while the engine works on it (the daemon: a borrow).
-    type Io<'a>: DerefMut<Target = AdapterIo>
-    where
-        Self: 'a;
-    /// The scan at `now` found this CEC-capable display with this RM-cached EDID (empty if none).
-    /// Called for every such display in every scan. `edid` None: unchanged since the previous
-    /// scan, which reported this display and got the adapter `io` still has (the scan skips the
-    /// read then, module documentation). Returns the adapter to service, or None while the registry
-    /// waits (DRM connector or card, F33) or registration failed.
-    /// `gpu` is the engine's GPU index (`Session::gpus()`), so no side looks a GPU up by
-    /// `PciAddr`.
-    fn display_seen(&mut self, now: u64, gpu: usize, d: &DisplayFacts, edid: Option<&[u8]>) -> Option<AdapterId>;
-    /// End of a scan. Displays not reported since the previous `scan_done` are missing; the
-    /// registry debounces and unregisters them (`UNREGISTER_DELAY_MS`). This is how "display gone"
-    /// is expressed. Returns the time the registry wants the next scan by (connector wait,
-    /// `CONNECTOR_RESCAN_MS`, or an unregister deadline), if any, on the caller's clock.
-    fn scan_done(&mut self, now: u64) -> Option<u64>;
-    /// The adapter's tunnelling state. None: no such adapter any more.
-    fn io(&self, id: AdapterId) -> Option<Self::Io<'_>>;
-    /// A received CEC message (1..=16 bytes) for the framework.
-    fn received(&mut self, id: AdapterId, msg: &[u8]);
-    /// The result of the adapter's pending transmit, `tunnel::TX_*`.
-    fn tx_done(&mut self, id: AdapterId, status: u32);
-}
-
 /// What happened since the last run, as the daemon's one loop records it between runs: RM
 /// events, holder port deaths and the resume detection.
 #[derive(Debug, Default)]
@@ -242,35 +188,18 @@ impl Signals {
     }
 }
 
-/// A CEC-capable display the scan reports; no registration state (that is the registry's).
-#[derive(Clone, Copy, Debug)]
-struct Entry {
-    /// GPU index into `Session::gpus()`.
-    gpu: usize,
-    display_id: u32,
-    /// The display's last probe.
-    probe: Probe,
-    /// What the last `display_seen` returned.
-    id: Option<AdapterId>,
-    /// Reported in the current scan.
-    seen: bool,
-    /// Reported in the previous scan.
-    reported: bool,
-}
-
-/// The engine: pump, scan cache and the displays it follows. Generic over the RM client only;
-/// the port is a method parameter, so the shell lends a borrow of its registry per run.
+/// The engine: pump and scan cache. Generic over the RM client only; the adapter table is a
+/// method parameter ([`Engine::run`]).
 pub(crate) struct Engine<R: RmClient> {
     pump: Pump,
     /// What the scan knows per GPU index ([`crate::scan`]).
     gpus: Vec<GpuDisplays>,
-    slots: [Option<Entry>; MAX_ADAPTERS],
     /// The scan's EDID buffer (review E2e), about 2 KiB.
     edid: Box<Nv0073CtrlSpecificGetEdidV2Params>,
     _rm: PhantomData<fn() -> R>,
 }
 
-/// What one adapter's turn in the run produced, delivered after its `io` guard is dropped.
+/// What one adapter's turn in the run produced.
 struct Serviced {
     rx: Option<tunnel::Event>,
     tx: Option<u32>,
@@ -342,18 +271,13 @@ impl<R: RmClient> Engine<R> {
             "polling every 20 ms while tunneling is enabled"
         };
         host.log(Level::Info, format_args!("{} GPU(s) with a display; {}", gpus.len(), mode));
-        Engine {
-            pump,
-            gpus: known,
-            slots: [None; MAX_ADAPTERS],
-            edid: Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed()),
-            _rm: PhantomData,
-        }
+        Engine { pump, gpus: known, edid: Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed()), _rm: PhantomData }
     }
 
-    /// One pump run (design §5.1). Returns the delay in ms to the next run, counted from the
-    /// run's start (review M2): the shell adds it to its clock after the run.
-    pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &mut Signals, cec: &mut C, host: &H) -> u64 {
+    /// One pump run (design §5.1) over the adapter table `reg`. Returns the delay in ms to the
+    /// next run, counted from the run's start (review M2): the shell adds it to its clock after
+    /// the run.
+    pub(crate) fn run<H: Host>(&mut self, s: &Session<R>, reg: &mut Registry, sig: &mut Signals, host: &H) -> u64 {
         let now = host.now_ms();
         let resumed = core::mem::take(&mut sig.resumed);
         let hotplug = core::mem::take(&mut sig.hotplug_gpus);
@@ -375,74 +299,59 @@ impl<R: RmClient> Engine<R> {
                 }
             }
         }
-        let act = activity(&self.slots, cec);
+        let act = activity(&reg.adapters);
         let due = self.pump.begin(now, act, sig.irq_gpus != 0);
         // GPUs (one bit per index) whose display list this run's scan read.
-        let scanned = if due.scan { self.scan(s, cec, host, now) } else { 0 };
+        let scanned = if due.scan { self.scan(s, reg, host, now) } else { 0 };
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
         let irqs = if due.poll { core::mem::take(&mut sig.irq_gpus) } else { 0 };
         let mut found = false;
-        let Self { pump, gpus: known, slots, .. } = self;
-        for slot in slots.iter_mut() {
-            let Some(e) = slot else {
+        let Registry { adapters, link, .. } = reg;
+        for a in adapters.iter_mut() {
+            // Not registered: nothing to service.
+            if a.handle.is_none() {
+                continue;
+            }
+            let Some(gpu) = s.gpus().get(a.gpu) else {
                 continue;
             };
-            let Some(id) = e.id else {
-                continue;
-            };
-            let Some(gpu) = s.gpus().get(e.gpu) else {
-                continue;
-            };
-            let who = Who { pci: gpu.pci(), display_id: e.display_id };
-            let signalled = irqs & (1 << e.gpu) != 0;
+            let who = Who { pci: gpu.pci(), display_id: a.display_id };
+            let signalled = irqs & (1 << a.gpu) != 0;
             // This run's scan found the display disconnected: its AUX fails, and the framework
-            // has yet to disable the adapter (the registry just took its physical address), so
-            // no poll in this run.
-            let just_gone = !e.seen && scanned & (1 << e.gpu) != 0;
-            let out = {
-                let Some(mut io) = cec.io(id) else {
-                    // The registry unregistered the adapter.
-                    if !e.seen {
-                        forget_entry(known, slot);
-                    }
-                    continue;
-                };
-                if just_gone {
-                    io.forget_poll_errors();
-                }
-                let poll = due.poll && (signalled || !due.irq_only) && !just_gone;
-                service(gpu, &mut io, who, now, poll, due.check, host)
-            };
+            // has yet to disable the adapter (the table just took its physical address), so no
+            // poll in this run.
+            let just_gone = !a.reported && scanned & (1 << a.gpu) != 0;
+            if just_gone {
+                a.io.forget_poll_errors();
+            }
+            let poll = due.poll && (signalled || !due.irq_only) && !just_gone;
+            let out = service(gpu, &mut a.io, who, now, poll, due.check, host);
             found |= out.found;
-            // `io` is released: the framework's adapter lock may be taken now.
             if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
                 debug(host, format_args!("{}: rx {}", who, Hex(msg)));
-                cec.received(id, msg);
+                a.received(link, msg);
             }
             if let Some(status) = out.tx {
                 debug(host, format_args!("{}: tx result {}", who, status));
-                cec.tx_done(id, status);
+                a.tx_done(link, status);
             }
         }
+        let Self { pump, .. } = self;
         if due.poll && pump.polled(found) == Verdict::Polling {
             host.log(
                 Level::Warn,
                 format_args!("DisplayPort IRQ events are not arriving; polling every {} ms", pump::POLL_MS),
             );
         }
-        pump.next_wake(now, activity(slots, cec)) - now
+        pump.next_wake(now, activity(adapters)) - now
     }
 
     /// The scan (module documentation, "Scan"). Returns the GPUs (one bit per index) whose
     /// connected displays it read.
-    fn scan<C: CecPort, H: Host>(&mut self, s: &Session<R>, cec: &mut C, host: &H, now: u64) -> u32 {
+    fn scan<H: Host>(&mut self, s: &Session<R>, reg: &mut Registry, host: &H, now: u64) -> u32 {
         let mut scanned = 0u32;
-        for e in self.slots.iter_mut().flatten() {
-            e.reported = e.seen;
-            e.seen = false;
-        }
-        let Self { pump, gpus: known_all, slots, edid: edid_buf, .. } = self;
+        let Self { pump, gpus: known_all, edid: edid_buf, .. } = self;
         for (gi, gpu) in s.gpus().iter().enumerate() {
             if !gpu.owns_display() {
                 continue;
@@ -472,15 +381,12 @@ impl<R: RmClient> Engine<R> {
                 if dp & display_id == 0 {
                     continue;
                 }
-                let pos = slots
-                    .iter()
-                    .position(|e| matches!(e, Some(e) if e.gpu == gi && e.display_id == display_id));
-                let entry = pos.and_then(|i| slots[i].as_ref());
-                // Its EDID is the one of the probe and, when the previous scan reported it to the
-                // port that still services its adapter, of that report (module documentation). A
-                // known display without an entry has no CEC tunnelling.
-                let reported = entry.filter(|e| e.reported).and_then(|e| e.id).is_some_and(|id| cec.io(id).is_some());
-                let skip = known.edid_unchanged(display_id) && (entry.is_none() || reported);
+                let pos = reg.position(gi, display_id);
+                // Its EDID is the one of the probe and, when the previous scan reported it and its
+                // adapter is still registered, of that report (module documentation). A known
+                // display without an entry has no CEC tunnelling.
+                let reported = pos.is_some_and(|i| reg.adapters[i].reported && reg.adapters[i].handle.is_some());
+                let skip = known.edid_unchanged(display_id) && (pos.is_none() || reported);
                 // RM's cache: no AUX, no DDC traffic.
                 let edid = (!skip).then(|| gpu.edid(display_id, edid_buf));
                 let hash = edid.map(scan::edid_hash).filter(|&h| known.needs_probe(display_id, h));
@@ -490,12 +396,12 @@ impl<R: RmClient> Engine<R> {
                         continue;
                     };
                     known.probed(display_id, hash);
-                    if let Some(e) = pos.and_then(|i| slots[i].as_mut()) {
-                        e.probe = p;
+                    if let Some(i) = pos {
+                        reg.adapters[i].probe = p;
                     }
                     p
-                } else if let Some(e) = entry {
-                    e.probe
+                } else if let Some(i) = pos {
+                    reg.adapters[i].probe
                 } else {
                     // A known display without CEC tunnelling.
                     continue;
@@ -503,56 +409,33 @@ impl<R: RmClient> Engine<R> {
                 if !probe.cec_capable() {
                     continue;
                 }
-                let Some(slot) = pos.or_else(|| slots.iter().position(Option::is_none)).map(|i| &mut slots[i]) else {
+                let facts = DisplayFacts::new(pci, display_id, &probe);
+                let Some(i) = pos.or_else(|| reg.insert(gi, facts, probe)) else {
                     // No room: probe it again, so that a later scan retries.
                     known.unprobed(display_id);
                     continue;
                 };
-                let e = slot.get_or_insert(Entry {
-                    gpu: gi,
-                    display_id,
-                    probe,
-                    id: None,
-                    seen: false,
-                    reported: false,
-                });
-                e.seen = true;
-                e.id = cec.display_seen(now, gi, &DisplayFacts::new(pci, display_id, &probe), edid);
+                reg.seen(i, facts, edid, host);
             }
         }
-        if let Some(t) = cec.scan_done(now) {
+        // An entry that goes has its display probed again should a later scan list it, so
+        // that it is reported again.
+        let forget = |gpu: usize, display_id: u32| {
+            if let Some(g) = known_all.get_mut(gpu) {
+                g.unprobed(display_id);
+            }
+        };
+        if let Some(t) = reg.scan_done(now, forget, host) {
             pump.scan_by(t);
-        }
-        for slot in slots.iter_mut() {
-            let gone = match slot {
-                Some(e) if !e.seen => e.id.map_or(true, |id| cec.io(id).is_none()),
-                _ => false,
-            };
-            if gone {
-                forget_entry(known_all, slot);
-            }
         }
         scanned
     }
 }
 
-/// Drops an entry the port no longer services, and has its display probed again should a
-/// later scan list it, so that it is reported again.
-fn forget_entry(known: &mut [GpuDisplays], slot: &mut Option<Entry>) {
-    if let Some(e) = slot.take() {
-        if let Some(g) = known.get_mut(e.gpu) {
-            g.unprobed(e.display_id);
-        }
-    }
-}
-
-/// [`Activity`] over the adapters the port services.
-fn activity<C: CecPort>(slots: &[Option<Entry>; MAX_ADAPTERS], cec: &C) -> Activity {
+/// [`Activity`] over the registered adapters.
+fn activity(adapters: &[Adapter]) -> Activity {
     let mut act = Activity::default();
-    for id in slots.iter().flatten().filter_map(|e| e.id) {
-        let Some(io) = cec.io(id) else {
-            continue;
-        };
+    for io in adapters.iter().filter(|a| a.handle.is_some()).map(|a| &a.io) {
         if io.ctl.enabled {
             act.any_enabled = true;
             if let Some(t) = io.clock.tx_since() {
@@ -751,20 +634,12 @@ pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
     Ok(sent)
 }
 
-/// The adapter's registration is gone (the registry unregistered it, or the daemon stops). With
-/// `idle` (its display is still there) and tunnelling enabled, leave
-/// the hardware idle as `drm_dp_cec.c` does ([`tunnel::idle`]: control 0, mask broadcast-only,
-/// F11); the framework does not disable an unregistered adapter. A pending transmit ends
-/// silently: nobody waits for it any more.
-pub(crate) fn adapter_release<R: RmClient, K: Clock>(
-    s: &Session<R>,
-    gpu: usize,
-    display_id: u32,
-    io: &mut AdapterIo,
-    idle: bool,
-    clock: &K,
-) {
-    if idle && io.ctl.enabled {
+/// The daemon stops while the adapter is registered: with tunnelling enabled, leave the hardware
+/// idle as `drm_dp_cec.c` does when it unregisters an adapter whose display is still there
+/// ([`tunnel::idle`]: control 0, mask broadcast-only, F11); nothing disables it for us. A pending
+/// transmit ends silently: nobody waits for it any more.
+pub(crate) fn adapter_release<R: RmClient, K: Clock>(s: &Session<R>, gpu: usize, display_id: u32, io: &mut AdapterIo, clock: &K) {
+    if io.ctl.enabled {
         if let Some(g) = s.gpus().get(gpu) {
             // Best effort: the display may be going away.
             let _ = tunnel::idle(&mut g.aux(display_id, clock));
