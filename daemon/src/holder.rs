@@ -34,6 +34,16 @@
 //!   as an open node at the next death and as the new node's first open for the barrier. Sticky
 //!   until the death: the dying adapter unconfigures and disables itself through the pty
 //!   (`cec_devnode_unregister`) before its reader returns.
+//! - **A truthful physical address**: while the daemon's last PA for a port is f.f.f.f (its
+//!   display is gone), a valid PA another process sets on the node (cecd writes one from DRM's
+//!   cached EDID for an adapter without connector info) is set back to f.f.f.f, so that the
+//!   daemon's next valid PA is a change and starts a claim on a live link. A valid PA from
+//!   elsewhere while the daemon's is valid is left alone. A watcher thread per kept fd (all
+//!   signals blocked) polls it for `POLLPRI` alone (the adapter's state events, not its
+//!   messages), drains them to `EAGAIN` (the open's initial state first) and passes each state
+//!   change to the main thread over the wake socket; it ends when the adapter goes
+//!   (`POLLERR`/`POLLHUP`, `ENODEV`). Not the main thread: `cec_poll()` takes the adapter's lock,
+//!   which the CEC core holds while `pulse8-cec` waits for answers only the main thread gives.
 //! - **Suspends** (§3.5): the shell compares `CLOCK_BOOTTIME − CLOCK_MONOTONIC` after every
 //!   `poll()` ([`sys::slept_ms`]); after a suspend the barrier also waits, within its cap, for the
 //!   death of every port that was live at it, since a reader's wake datagram can come after the
@@ -858,6 +868,27 @@ impl Core {
         self.settle(now, io);
     }
 
+    /// Port `id`'s kept fd reported the adapter's state (`CEC_EVENT_STATE_CHANGE`) with physical
+    /// address `pa`: a valid one set by another process while the daemon's is f.f.f.f is set back
+    /// (module documentation).
+    pub(crate) fn node_state(&mut self, id: u32, pa: u16, io: &mut impl PortIo) {
+        let Some(i) = self.port_index(id) else {
+            return;
+        };
+        let p = &self.ports[i];
+        if p.pa == PA_INVALID && pa != PA_INVALID {
+            log(
+                Level::Info,
+                format_args!(
+                    "{}: physical address {} set from elsewhere while the display is gone; back to f.f.f.f",
+                    p.key,
+                    PhysAddr(pa)
+                ),
+            );
+            io.set_pa(id, PA_INVALID);
+        }
+    }
+
     /// inotify `mask` on port `id`'s node: another process opened or closed it, or its
     /// attributes (the ACL) changed.
     pub(crate) fn node_event(&mut self, id: u32, mask: u32, now: Ms, io: &mut impl PortIo) {
@@ -1119,13 +1150,20 @@ fn lock(ctl: &ReaderCtl) -> MutexGuard<'_, ReaderGate> {
     ctl.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A port's kept `/dev/cecN`.
+struct KeptNode {
+    file: Arc<File>,
+    watch: Watch,
+    /// Tags its watcher's datagrams: one from an earlier node of the port is dropped.
+    serial: u32,
+}
+
 /// One port's threads and fds.
 struct PortRes {
     master: File,
     ctl: Arc<ReaderCtl>,
     pa: PaWorker,
-    /// The kept `/dev/cecN` and its watch.
-    node: Option<(Arc<File>, Watch)>,
+    node: Option<KeptNode>,
 }
 
 impl Drop for PortRes {
@@ -1170,12 +1208,55 @@ fn reader(slave: File, ctl: Arc<ReaderCtl>, wake: UnixDatagram, id: u32) {
     }
 }
 
+/// The watcher of port `id`'s kept fd (module documentation): each state change as a datagram
+/// ([`state_datagram`]) until the adapter goes. Holds `node` until then: a few µs after the death
+/// closed the port's reference, as its poll returns `POLLHUP` at the unregistration.
+fn node_watcher(node: Arc<File>, wake: UnixDatagram, id: u32, serial: u32) {
+    let mut fds = [PollFd::new_pri(node.as_raw_fd())];
+    loop {
+        loop {
+            match sys::cec_dqevent(&node) {
+                Ok(Some(ev)) if ev.event == sys::CEC_EVENT_STATE_CHANGE => {
+                    if wake.send(&state_datagram(id, serial, ev.phys_addr)).is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                // ENODEV: the adapter has gone.
+                Err(_) => return,
+            }
+        }
+        match sys::poll_fds(&mut fds, None) {
+            Ok(_) if fds[0].hangup() => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                log(Level::Warn, format_args!("port {id}: poll of its node: {e}: not watched any more"));
+                return;
+            }
+        }
+    }
+}
+
+/// A node watcher's datagram on the wake socket: the port id, the node's serial and the physical
+/// address of a state change; a reader's is the port id alone.
+fn state_datagram(id: u32, serial: u32, pa: u16) -> [u8; 10] {
+    let mut d = [0; 10];
+    d[..4].copy_from_slice(&id.to_ne_bytes());
+    d[4..8].copy_from_slice(&serial.to_ne_bytes());
+    d[8..].copy_from_slice(&pa.to_ne_bytes());
+    d
+}
+
 struct Shell {
     ports: HashMap<u32, PortRes>,
     inotify: Inotify,
     node_watches: HashMap<Watch, u32>,
-    /// The readers' end of the wake socket.
+    /// The readers' and node watchers' end of the wake socket.
     wake: UnixDatagram,
+    /// The last [`KeptNode::serial`].
+    serial: u32,
 }
 
 impl PortIo for Shell {
@@ -1209,7 +1290,16 @@ impl PortIo for Shell {
         let mask = sys::IN_OPEN | sys::IN_CLOSE_WRITE | sys::IN_CLOSE_NOWRITE | sys::IN_ATTRIB;
         let w = self.inotify.add_watch(Path::new(path), mask)?;
         self.node_watches.insert(w, id);
-        res.node = Some((Arc::new(node), w));
+        self.serial = self.serial.wrapping_add(1);
+        let (file, serial) = (Arc::new(node), self.serial);
+        let watched = self.wake.try_clone().and_then(|wake| {
+            let f = Arc::clone(&file);
+            sys::spawn_signals_blocked(format!("node {id}"), move || node_watcher(f, wake, id, serial))
+        });
+        if let Err(e) = watched {
+            log(Level::Warn, format_args!("port {id}: watching {path}: {e}: its PA is not kept truthful"));
+        }
+        res.node = Some(KeptNode { file, watch: w, serial });
         Ok(())
     }
 
@@ -1217,20 +1307,20 @@ impl PortIo for Shell {
         let Some(res) = self.ports.get_mut(&id) else {
             return;
         };
-        if let Some((node, w)) = res.node.take() {
+        if let Some(KeptNode { file, watch, .. }) = res.node.take() {
             // Before the close, so that the holder's own close isn't an event.
-            if let Err(e) = self.inotify.rm_watch(w) {
+            if let Err(e) = self.inotify.rm_watch(watch) {
                 log(Level::Debug, format_args!("port {id}: inotify_rm_watch: {e}"));
             }
-            self.node_watches.remove(&w);
+            self.node_watches.remove(&watch);
             res.pa.forget();
-            drop(node);
+            drop(file);
         }
     }
 
     fn set_pa(&mut self, id: u32, pa: u16) {
-        if let Some(PortRes { pa: worker, node: Some((node, _)), .. }) = self.ports.get(&id) {
-            worker.set(Arc::clone(node), pa);
+        if let Some(PortRes { pa: worker, node: Some(node), .. }) = self.ports.get(&id) {
+            worker.set(Arc::clone(&node.file), pa);
         }
     }
 }
@@ -1290,7 +1380,8 @@ pub(crate) fn main(path: &Path) -> u8 {
         let dev = inotify.add_watch(Path::new(DEV), sys::IN_CREATE | sys::IN_ONLYDIR)?;
         let (wake_main, wake) = UnixDatagram::pair()?;
         wake_main.set_nonblocking(true)?;
-        Ok((listener, Shell { ports: HashMap::new(), inotify, node_watches: HashMap::new(), wake }, wake_main, dev))
+        let shell = Shell { ports: HashMap::new(), inotify, node_watches: HashMap::new(), wake, serial: 0 };
+        Ok((listener, shell, wake_main, dev))
     };
     let (listener, mut shell, wake, dev) = match setup() {
         Ok(s) => s,
@@ -1369,11 +1460,23 @@ fn serve(
             core.resumed(slept, now, shell);
         }
         boot_offset = offset;
-        // Deaths next: a port's new set-up commands come after its death.
+        // Deaths and node states next, in their order: a port's new set-up commands come after
+        // its death.
         if fds[1].readable() {
-            let mut b = [0; 4];
-            while let Ok(4) = wake.recv(&mut b) {
-                core.port_died(u32::from_ne_bytes(b), now, shell);
+            let mut b = [0; 16];
+            while let Ok(n) = wake.recv(&mut b) {
+                let id = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+                match n {
+                    4 => core.port_died(id, now, shell),
+                    10 => {
+                        let serial = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
+                        let current = shell.ports.get(&id).and_then(|r| r.node.as_ref()).map(|n| n.serial);
+                        if current == Some(serial) {
+                            core.node_state(id, u16::from_ne_bytes([b[8], b[9]]), shell);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if fds[2].readable() {

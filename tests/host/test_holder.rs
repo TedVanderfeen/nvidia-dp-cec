@@ -978,6 +978,31 @@ fn barrier_without_a_suspend_answers_at_once_or_after_the_grace() {
 }
 
 #[test]
+fn a_valid_pa_from_elsewhere_goes_back_to_invalid_only_while_the_daemon_s_is_invalid() {
+    let (mut h, d) = H::with_daemon(true);
+    h.send(d, 1, Msg::PhysAddr { pa: 0x2000 });
+    h.node(1, "cec0");
+    assert_eq!(h.calls(), [OpenNode(1, "/dev/cec0".to_owned()), SetPa(1, 0x2000)]);
+    // The daemon's PA is valid: another process's PA (or the holder's own) is left alone.
+    h.core.node_state(1, 0x2000, &mut h.io);
+    h.core.node_state(1, 0x1000, &mut h.io);
+    assert_eq!(h.calls(), []);
+    // The display goes; cecd writes the PA from DRM's cached EDID 7 ms later.
+    h.send(d, 1, Msg::PhysAddr { pa: 0xffff });
+    h.core.node_state(1, 0xffff, &mut h.io);
+    assert_eq!(h.calls(), [SetPa(1, 0xffff)]);
+    h.core.node_state(1, 0x2000, &mut h.io);
+    assert_eq!(h.calls(), [SetPa(1, 0xffff)]);
+    // The holder's own f.f.f.f comes back as an event: nothing.
+    h.core.node_state(1, 0xffff, &mut h.io);
+    assert_eq!(h.calls(), []);
+    // The display is back: the daemon's PA is applied, and stays.
+    h.send(d, 1, Msg::PhysAddr { pa: 0x2000 });
+    h.core.node_state(1, 0x2000, &mut h.io);
+    assert_eq!(h.calls(), [SetPa(1, 0x2000)]);
+}
+
+#[test]
 fn idle_holder_has_no_deadline() {
     let (mut h, _d) = H::with_daemon(true);
     h.node(1, "cec0");

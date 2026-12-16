@@ -117,9 +117,11 @@ directly.
   slave, which keeps the serio port registered; a **PA worker** thread for
   `CEC_ADAP_S_PHYS_ADDR`, which blocks until the driver's commands are
   answered and so must never run on the thread that answers them (serialized,
-  latest value wins); and the emulated firmware state (`pulse8::Firmware`).
+  latest value wins); a **node watcher** thread while a node is kept (below);
+  and the emulated firmware state (`pulse8::Firmware`).
 - **The main thread:** one `poll()` over the listening socket, the
-  connections, every pty master, the readers' wake socket and one inotify fd.
+  connections, every pty master, the readers' and node watchers' wake socket
+  and one inotify fd.
   It answers every `pulse8-cec` command from cached state (firmware version
   12, autonomous mode off, the cached controlled mode and ack mask) and never
   blocks: no RM call, no `/dev/cecN` ioctl, no blocking write. Every writer
@@ -144,6 +146,21 @@ directly.
   having a consumer at the next death, and that configuration counts as the
   new node's first open for the barrier. The mark stays until the death:
   the dying adapter unconfigures itself through the pty first.
+- **A truthful physical address** (F103): while the daemon's last PA for a
+  port is f.f.f.f (its display is gone), a valid PA that another process
+  sets on the node is set back to f.f.f.f through the PA worker, with one
+  info line. cecd writes the PA itself for an adapter without connector
+  info, from DRM's EDID, which is still cached right after an unplug; the
+  claim then fails on the dead link, and the daemon's PA on replug, the same
+  value, would be no change and start no claim. A valid PA from elsewhere
+  while the daemon's is valid is left alone; cecd retries only while the PA
+  is valid, so there is no fight. The node watcher polls the kept fd for
+  `POLLPRI` alone (state events, not messages), drains `CEC_DQEVENT` to
+  `EAGAIN` (the open's initial state first), passes each state change to
+  the main thread over the wake socket, and ends when the adapter goes
+  (`POLLERR`/`POLLHUP`, `ENODEV`). It can't be the main thread: `cec_poll()`
+  takes the adapter's lock, which the CEC core holds while `pulse8-cec`
+  waits for the main thread's answers.
 - **Transmits:** `pulse8-cec`'s per-byte commands become one frame at
   `TRANSMIT_EOM`, sent to the daemon as `X seq bcast frame`. The daemon's
   result becomes `TRANSMIT_SUCCEEDED`, `TRANSMIT_FAILED_ACK` or
@@ -285,7 +302,8 @@ with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
 after the resume, so the barrier then answers at once in the normal case; it
 ships until SteamOS's cecd has that replay and takes nodes whose ACL arrives
-late (D45).
+late (D45). Every cecd workaround and what removes it:
+[the tracker's table](planning/implementation-tracker.md#cecd-workarounds).
 
 **The daemon at a suspend.** nvidia.ko takes `nv_system_pm_lock` for read
 around every RM ioctl, `/dev/nvidiactl` included, and for write around
@@ -599,7 +617,8 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   their generations and races, a close during a gate, orphans, every barrier
   row, the barrier after a suspend (a `W` before the death, deaths split
   around the `W`) and its grace without one, a consumer known by its
-  configuration, the status lines, no deadline at idle;
+  configuration, a valid PA from elsewhere set back only while the daemon's
+  is f.f.f.f, the status lines, no deadline at idle;
 - the protocol (`test_holder_proto.rs`): every kind both ways, partial reads
   at every byte boundary, bad `len`, unknown kinds, malformed payloads, the
   hello's major across versions, the bounded buffer against writers that
@@ -622,8 +641,9 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   `poll`, signal masks, inotify, `sd_notify`; `test_sys.rs`), `probe` and
   `test-tx` against `FakeRm` (`test_cmd.rs`), and driver version parsing.
 
-The root-only calls (`TIOCSETD`, `SPIOCSTYPE`, `CEC_ADAP_S_PHYS_ADDR`) and
-the kernel's side have no host test; the VM test covers them.
+The root-only calls (`TIOCSETD`, `SPIOCSTYPE`, `CEC_ADAP_S_PHYS_ADDR`),
+`CEC_DQEVENT` and the kernel's side have no host test; the VM test covers
+them.
 
 ```bash
 make vmtest
@@ -643,8 +663,9 @@ host kernel, a debug kernel (mainline with KASAN, lockdep,
   `DEBUG_KOBJECT_RELEASE` frees minors late), the daemon gate and its
   races, the transmit bound, the hold and a taken transmit at disconnect,
   the 64 KiB client cap, `status`, every `resume-barrier` row and the seat
-  gate, the inotify events the holder relies on, and libcec's `cec-client`
-  across a daemon restart and a freeze;
+  gate, the inotify events the holder relies on, a PA set from elsewhere
+  while the display is gone, no `poll()` spin at a freeze, and libcec's
+  `cec-client` across a daemon restart and a freeze;
 - the systemd suite (`vng --systemd`), with the units from `packaging/` as
   written: the modules loaded by the holder unit, start order, a real
   `systemctl suspend` with the barrier drop-in, holder crash recovery

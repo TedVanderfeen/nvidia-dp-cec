@@ -54,6 +54,8 @@ Main suite:
 | `death_without_suspend` | a ptrace attach to the reader thread ends its `read()`: `D`, `U`, the node back at once |
 | `daemon_gate_disconnect` | the daemon disconnects while the gate waits for it: the gate opens |
 | `daemon_gate_cap` | no `U`: the node after 10 s, with a warning |
+| `pa_from_elsewhere_while_gone` | F103, the HDMI replug: the daemon's PA is f.f.f.f and every transmit fails; another process sets 2.0.0.0 with `CEC_ADAP_S_PHYS_ADDR`; the holder sets f.f.f.f back (its log line); the daemon's 2.0.0.0 then claims LA 4 again for the earlier `cec-ctl --playback` configuration, no restart, and a round trip works |
+| `freeze_kept_fd_no_spin` | 5 freezes: the kept fd's adapter goes before the reader's wake; the holder's CPU time over them stays flat (no `poll()` spin) |
 | `r2_peer_not_reading` | a client that sends 8000 `Q` and reads nothing is dropped at the 64 KiB cap; `pulse8-cec` and the daemon are served meanwhile |
 | `libcec` | libcec 8.1.7's `cec-client`: registers and keeps PA 2.0.0.0, `tx 40:8f` answered; a daemon restart goes unnoticed; a freeze ends its connection and it registers again on the re-created node |
 | `status_live` | `nvidia-dp-cecd status`: both version lines with the same build id, the port line |

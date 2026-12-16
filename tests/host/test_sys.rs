@@ -124,6 +124,21 @@ fn poll_reports_each_fd_and_skips_negative_ones() {
 }
 
 #[test]
+fn a_pri_only_entry_ignores_readable_data_but_reports_a_hang_up() {
+    let (a, b) = UnixStream::pair().expect("socketpair");
+    // Data waits (a CEC node's messages): no wake-up for an entry asking for POLLPRI alone.
+    (&b).write_all(b"z").expect("write");
+    let mut fds = [PollFd::new_pri(a.as_raw_fd())];
+    assert_eq!(poll_fds(&mut fds, Some(Duration::ZERO)).expect("poll"), 0);
+    assert!(!fds[0].readable());
+    // A hang-up is reported whatever was asked (a CEC adapter that has gone).
+    drop(b);
+    let mut fds = [PollFd::new_pri(a.as_raw_fd())];
+    assert_eq!(poll_fds(&mut fds, Some(Duration::ZERO)).expect("poll"), 1);
+    assert!(fds[0].hangup());
+}
+
+#[test]
 fn a_poll_timeout_never_ends_early() {
     let (a, _b) = UnixStream::pair().expect("socketpair");
     let mut fds = [PollFd::new(a.as_raw_fd(), false)];

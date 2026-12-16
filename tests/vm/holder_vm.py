@@ -40,6 +40,7 @@ PA = 0x2000
 PA_INVALID = 0xFFFF
 LA4_MASK = 1 << 4
 CEC_ADAP_G_PHYS_ADDR = 0x80026101  # _IOR('a', 1, __u16)
+CEC_ADAP_S_PHYS_ADDR = 0x40026102  # _IOW('a', 2, __u16)
 CEC_ADAP_S_LOG_ADDRS = 0xC05C6104  # _IOWR('a', 4, struct cec_log_addrs), 92 bytes
 
 # inotify
@@ -270,7 +271,8 @@ class FakeDaemon:
     <Give Device Power Status> 30 ms after the result; broadcasts are ACKed; every other
     destination NACKs; a result comes `bus_s` after the transmit. `D gen` is answered with
     `U gen` after `up` seconds (None: never; `stale_up`: first a `U` for the generation before).
-    `delays`: per coming transmit, (seconds or None for never, answer even after its `K`)."""
+    `delays`: per coming transmit, (seconds or None for never, answer even after its `K`).
+    `dead`: the cable is out: every transmit fails (line error) after `bus_s`."""
 
     def __init__(self, keys=(KEY,), pa=PA, up=0.0, verbose=False):
         self.cv = threading.Condition()
@@ -278,6 +280,7 @@ class FakeDaemon:
         self.pa, self.up, self.stale_up, self.verbose = pa, up, False, verbose
         self.bus_s = 0.05
         self.delays = []
+        self.dead = False
         self.on_x = None  # called with (handle, frame) for every transmit
         self.cancelled = set()
         self.closed = False
@@ -348,6 +351,9 @@ class FakeDaemon:
             self.cancelled.discard((h, seq))
             if self.on_x:
                 self.on_x(h, bytes(p[2:]))
+            if self.dead:
+                self.later(self.bus_s, self.send, b"T", h, bytes([seq, 1]))
+                return
             delay, late = self.delays.pop(0) if self.delays else (self.bus_s, False)
             if delay is not None:
                 self.later(delay, self._bus, h, seq, bytes(p[2:]), late)
@@ -680,7 +686,7 @@ def live(seats=None, la4=False):
     if not (G.daemon and not G.daemon.closed):
         G.daemon = FakeDaemon()
     d = G.daemon
-    d.up, d.stale_up, d.delays, d.bus_s = 0.0, False, [], 0.05
+    d.up, d.stale_up, d.delays, d.bus_s, d.dead = 0.0, False, [], 0.05, False
     node = d.wait_node(1, 10 * SLOW)
     check(node, f"no node with PA 2.0.0.0; holder log tail: {G.holder.text()[-500:]}")
     if la4 and status_mask(node) != LA4_MASK:
@@ -1123,6 +1129,69 @@ def sc_daemon_gate_cap():
     check(9.9 <= dt <= 10.0 + 2 * SLOW, f"D -> N {dt:.3f} s")
     check(G.holder.has(r"registering again after 10000 ms without the daemon's answer", h0),
           "holder log")
+
+
+def cpu_s(pid):
+    """The CPU time of process pid so far, every thread's (utime + stime), in seconds."""
+    f = read(f"/proc/{pid}/stat", "").rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+
+
+@scenario("pa_from_elsewhere_while_gone")
+def sc_pa_from_elsewhere_while_gone():
+    """F103, the HDMI replug: while the daemon's PA is f.f.f.f (the cable is out, every transmit
+    fails), another process writes 2.0.0.0 (cecd, from DRM's cached EDID) and the core's claim
+    fails on the dead link; the holder sets f.f.f.f back, so the daemon's 2.0.0.0 on replug is
+    a change and claims LA 4 again for the playback client, with no restart."""
+    node = live(la4=True)
+    d = G.daemon
+    m, h0 = d.mark(), len(G.holder.text())
+    d.dead = True
+    d.send(b"P", 1, struct.pack("<H", PA_INVALID))
+    check(wait_for(lambda: status_pa(node) == "f.f.f.f" and status_mask(node) == 0, 3 * SLOW),
+          f"not f.f.f.f without LA: {cec_status(node)!r}")
+    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, CEC_ADAP_S_PHYS_ADDR, struct.pack("<H", PA))
+    finally:
+        os.close(fd)
+    t = time.monotonic()
+    logged = G.holder.wait_log(r"physical address 2\.0\.0\.0 set from elsewhere while the display is "
+                               r"gone; back to f\.f\.f\.f", h0)
+    back = wait_for(lambda: status_pa(node) == "f.f.f.f", 3 * SLOW)
+    took = time.monotonic() - t
+    em = [f"{e[1]} {e[3].hex()}" for e in d.events[m:] if e[1] in ("E", "M")]
+    info(f"PA from elsewhere -> f.f.f.f again {took * 1000:.0f} ms; E/M to the daemon since its "
+         f"f.f.f.f: {em}; adapter: {cec_status(node)!r}")
+    check(logged and back, f"the holder left PA {status_pa(node)}")
+    # The replug comes seconds later, after the failed claim's thread has ended (a valid PA
+    # while it runs is a WARN_ON in 5.15's cec_claim_log_addrs()).
+    check(wait_for(lambda: "configuring: 0" in cec_status(node), 5 * SLOW),
+          f"the claim on the dead link did not end: {cec_status(node)!r}")
+    d.dead = False
+    d.send(b"P", 1, struct.pack("<H", PA))
+    check(wait_for(lambda: node_ok(node, LA4_MASK), 5 * SLOW),
+          f"LA 4 not claimed again after the daemon's PA: {cec_status(node)!r}")
+    check(power_query(node)[0], "no reply after the replug")
+
+
+@scenario("freeze_kept_fd_no_spin")
+def sc_freeze_kept_fd_no_spin():
+    """At a freeze the kept fd's adapter goes (POLLERR/POLLHUP, then ENODEV) before the reader's
+    wake datagram: the holder stops polling it, so poll() doesn't spin: its CPU time over 5
+    freezes stays flat."""
+    live()
+    d = G.daemon
+    pid = G.holder.p.pid
+    c0, t0 = cpu_s(pid), time.monotonic()
+    for _ in range(5):
+        m = d.mark()
+        freeze()
+        died_and_back(d, m)
+    time.sleep(0.5)
+    used, wall = cpu_s(pid) - c0, time.monotonic() - t0
+    info(f"holder CPU {used:.2f} s over 5 freezes in {wall:.1f} s")
+    check(used < 0.1 * wall + 0.2 * SLOW, f"holder CPU {used:.2f} s in {wall:.1f} s")
 
 
 @scenario("r2_peer_not_reading")

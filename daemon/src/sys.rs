@@ -9,8 +9,9 @@
 //! - **The holder** (serio design §2.2, §2.5, §3.4, §7.1): the pty (`posix_openpt`, `unlockpt`,
 //!   `TIOCGPTN`) and its `serport` attach (`TIOCSETD` `N_MOUSE`, `SPIOCSTYPE`
 //!   `SERIO_PULSE8_CEC`), `poll` over N fds, threads with every signal blocked
-//!   (`pthread_sigmask`), inotify, `CEC_ADAP_S_PHYS_ADDR` on a kept `/dev/cecN` fd, and
-//!   `sd_notify` (one datagram to `$NOTIFY_SOCKET`, written with `std` alone: no libsystemd).
+//!   (`pthread_sigmask`), inotify, `CEC_ADAP_S_PHYS_ADDR` and `CEC_DQEVENT` on a kept
+//!   `/dev/cecN` fd, and `sd_notify` (one datagram to `$NOTIFY_SOCKET`, written with `std` alone:
+//!   no libsystemd).
 //!
 //! Layouts and constants are those of x86_64 and aarch64 Linux, identical under glibc and musl
 //! (the `offset_of!` assertions below; the C `offsetof` print of every field from `cc` and from
@@ -50,6 +51,7 @@ const O_CLOEXEC: c_int = 0o2000000;
 
 /// `poll` events (`uapi/asm-generic/poll.h`; glibc `bits/poll.h`, musl `poll.h`).
 const POLLIN: c_short = 0x001;
+const POLLPRI: c_short = 0x002;
 const POLLOUT: c_short = 0x004;
 const POLLERR: c_short = 0x008;
 const POLLHUP: c_short = 0x010;
@@ -82,6 +84,11 @@ const SPIOCSTYPE: u32 = 0x4008_7101;
 const SERIO_PULSE8_CEC: c_ulong = 0x40;
 /// `CEC_ADAP_S_PHYS_ADDR` = `_IOW('a', 2, __u16)` (`uapi/linux/cec.h`).
 const CEC_ADAP_S_PHYS_ADDR: u32 = 0x4002_6102;
+/// `CEC_DQEVENT` = `_IOWR('a', 7, struct cec_event)` (`uapi/linux/cec.h`).
+const CEC_DQEVENT: u32 = 0xc050_6107;
+/// `CEC_EVENT_STATE_CHANGE` (`uapi/linux/cec.h`): the adapter's PA or logical addresses changed,
+/// or the initial state that every open queues.
+pub(crate) const CEC_EVENT_STATE_CHANGE: u32 = 1;
 
 /// The size field of an `_IOC` request (`uapi/asm-generic/ioctl.h`: 14 bits from bit 16).
 const fn ioc_size(req: u32) -> usize {
@@ -91,6 +98,7 @@ const _: () = {
     assert!(ioc_size(TIOCGPTN) == size_of::<u32>());
     assert!(ioc_size(SPIOCSTYPE) == size_of::<c_ulong>());
     assert!(ioc_size(CEC_ADAP_S_PHYS_ADDR) == size_of::<u16>());
+    assert!(ioc_size(CEC_DQEVENT) == size_of::<CecEventRaw>());
 };
 
 /// `ioctl`'s request: `unsigned long` in glibc, `int` in musl.
@@ -187,6 +195,24 @@ const _: () = {
     assert!(size_of::<Timespec>() == 16);
     assert!(offset_of!(Timespec, tv_sec) == 0);
     assert!(offset_of!(Timespec, tv_nsec) == 8);
+};
+
+/// `struct cec_event` (`uapi/linux/cec.h`): `payload` is the union of `struct
+/// cec_event_state_change` (`phys_addr`, `log_addr_mask`, `have_conn_info`), `struct
+/// cec_event_lost_msgs` and `__u32 raw[16]`.
+#[repr(C)]
+struct CecEventRaw {
+    ts: u64,
+    event: u32,
+    flags: u32,
+    payload: [u16; 32],
+}
+const _: () = {
+    assert!(size_of::<CecEventRaw>() == 80);
+    assert!(offset_of!(CecEventRaw, ts) == 0);
+    assert!(offset_of!(CecEventRaw, event) == 8);
+    assert!(offset_of!(CecEventRaw, flags) == 12);
+    assert!(offset_of!(CecEventRaw, payload) == 16);
 };
 
 /// `struct inotify_event` without the `name[]` that follows it, `len` bytes padded with NULs
@@ -313,6 +339,11 @@ impl PollFd {
     /// (`poll(2)`): its entry reports nothing.
     pub(crate) fn new(fd: RawFd, write: bool) -> Self {
         PollFd { fd, events: if write { POLLIN | POLLOUT } else { POLLIN }, revents: 0 }
+    }
+
+    /// Polls `fd` for `POLLPRI` alone: a CEC node's events, not its messages.
+    pub(crate) fn new_pri(fd: RawFd) -> Self {
+        PollFd { fd, events: POLLPRI, revents: 0 }
     }
 
     /// `POLLIN`.
@@ -495,6 +526,27 @@ pub(crate) fn cec_set_phys_addr(node: &File, pa: u16) -> io::Result<()> {
     let mut v = pa;
     // SAFETY: CEC_ADAP_S_PHYS_ADDR reads a __u16.
     unsafe { ioctl_ptr(node.as_raw_fd(), CEC_ADAP_S_PHYS_ADDR, &mut v) }.map(drop)
+}
+
+/// One event from [`cec_dqevent`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CecEvent {
+    /// `CEC_EVENT_*`.
+    pub(crate) event: u32,
+    /// The physical address of a [`CEC_EVENT_STATE_CHANGE`].
+    pub(crate) phys_addr: u16,
+}
+
+/// `CEC_DQEVENT` on the kept fd [`open_cec`] returned (non-blocking): the oldest queued event;
+/// None when none is queued (`EAGAIN`). `ENODEV` once the adapter has gone.
+pub(crate) fn cec_dqevent(node: &File) -> io::Result<Option<CecEvent>> {
+    let mut ev = CecEventRaw { ts: 0, event: 0, flags: 0, payload: [0; 32] };
+    // SAFETY: CEC_DQEVENT writes a `struct cec_event` (the size assertion above).
+    match unsafe { ioctl_ptr(node.as_raw_fd(), CEC_DQEVENT, &mut ev) } {
+        Ok(_) => Ok(Some(CecEvent { event: ev.event, phys_addr: ev.payload[0] })),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// inotify event bits (`uapi/linux/inotify.h`; glibc and musl `sys/inotify.h`).

@@ -690,6 +690,10 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     let mut aux = g.aux(display_id, host);
     match req {
         Request::Enable(on) => {
+            // `ctl` is the state the framework asked for, recorded before the write and kept when
+            // the write fails (an unplugged cable: EIO): the state check ([`tunnel::service`])
+            // rewrites it once the adapter can be reached and doesn't match (the re-arm, F61).
+            // Polling meanwhile fails, which the run of poll errors reports once.
             io.ctl.enabled = on;
             io.clock.state_written(host.now_ms());
             if !on {
