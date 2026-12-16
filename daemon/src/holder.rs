@@ -17,8 +17,9 @@
 //!   port through the serio tag in sysfs), `/run/systemd/seats` (seat0's `ACTIVE=`) and each
 //!   port's node (other processes' opens and closes, ACL changes). No timer at idle.
 //! - **Transmits** (§2.3): the 1.5 s bound with `K seq`; the hold while a daemon is expected
-//!   (Decision 5: one was connected within the last 10 s); `K` for a transmit a new one
-//!   replaces; `K` before `D` at a death (R7).
+//!   (Decision 5: one was connected within the last 10 s) for transmits no daemon took yet; a
+//!   transmit a daemon took fails when it disconnects (never sent twice, AGENTS.md rule 8); `K`
+//!   for a transmit a new one replaces; `K` before `D` at a death (R7).
 //! - **The gates after a port death** (§3.2, §3.3): the reader waits on a condition before its
 //!   next `read()` until the seat gate (only when seat0 was active before the freeze) and the
 //!   daemon gate (`D gen` answered by `U gen` with the port's current generation) are open;
@@ -993,8 +994,10 @@ impl Core {
         }
     }
 
-    /// The daemon hung up (or was dropped): its handles go, its transmits are held for the next
-    /// one (Decision 5), its gates open, ports stay.
+    /// The daemon hung up (or was dropped): its handles go, its gates open, ports stay. A
+    /// transmit it had taken fails at once: it may be on the bus already, and sending it again
+    /// would be a retry of ours (AGENTS.md rule 8); the CEC core decides. A transmit still held
+    /// (never sent) stays held for the next daemon (Decision 5).
     fn daemon_gone(&mut self, now: Ms, io: &mut impl PortIo) {
         self.daemon = None;
         self.daemon_left = Some(now);
@@ -1002,8 +1005,12 @@ impl Core {
             let p = &mut self.ports[i];
             p.handle = None;
             p.orphan_at = None;
-            if let Some(t) = &mut p.tx {
-                t.sent = false;
+            if let Some(t) = p.tx.filter(|t| t.sent) {
+                p.tx = None;
+                self.scratch.clear();
+                p.fw.tx_result(t.seq, TxStatus::Error, &mut self.scratch);
+                p.to_pty(&self.scratch);
+                log(Level::Debug, format_args!("{}: transmit {} failed: its daemon disconnected", p.key, t.seq));
             }
             if let Some(g) = &mut p.gate {
                 g.daemon = false;

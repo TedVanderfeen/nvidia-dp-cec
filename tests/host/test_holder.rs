@@ -403,19 +403,42 @@ fn transmit_fails_at_once_without_a_daemon_expected() {
 }
 
 #[test]
-fn disconnect_holds_the_transmit_in_flight_for_the_next_daemon() {
+fn disconnect_fails_the_transmit_its_daemon_had_taken() {
     let (mut h, d) = H::with_daemon(true);
     h.transmit();
     h.out(d);
     h.at(200);
     h.hangup(d);
+    // It may be on the bus already: failed, never sent again.
+    assert_eq!(results(&h.pty(1)), [TX_LINE]);
+    assert_eq!(h.core.next_deadline(h.now), None);
+    h.at(400);
+    let d = h.client(Role::Daemon);
+    h.send(d, 3, Msg::Open { key: KEY });
+    assert_eq!(
+        msgs(&h.out(d)),
+        [(3, Msg::Attached { existing: true }), (3, Msg::Enable { on: false }), (3, Msg::AckMask { mask: 0 })]
+    );
+    h.send(d, 3, Msg::TxResult { seq: 1, status: TxStatus::Ok });
     assert_eq!(results(&h.pty(1)), []);
+}
+
+#[test]
+fn transmit_after_the_disconnect_is_held_and_given_to_the_next_daemon() {
+    let (mut h, d) = H::with_daemon(true);
+    h.transmit();
+    h.out(d);
+    h.at(200);
+    h.hangup(d);
+    assert_eq!(results(&h.pty(1)), [TX_LINE]);
+    h.at(300);
+    h.transmit();
     h.at(400);
     let d = h.client(Role::Daemon);
     h.send(d, 3, Msg::Open { key: KEY });
     let b = h.out(d);
-    assert_eq!(msgs(&b).last(), Some(&(3, Msg::Transmit { seq: 1, bcast: false, frame: &FRAME })));
-    h.send(d, 3, Msg::TxResult { seq: 1, status: TxStatus::Ok });
+    assert_eq!(msgs(&b).last(), Some(&(3, Msg::Transmit { seq: 2, bcast: false, frame: &FRAME })));
+    h.send(d, 3, Msg::TxResult { seq: 2, status: TxStatus::Ok });
     assert_eq!(results(&h.pty(1)), [TX_OK]);
 }
 
