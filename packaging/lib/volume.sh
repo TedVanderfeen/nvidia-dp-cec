@@ -30,8 +30,8 @@ start() {
 	if ! systemctl is-enabled -q "$HOLDER_UNIT" 2>/dev/null; then
 		say "$HOLDER_UNIT is not enabled: no TV volume drop-in"
 		run rm -f "$(dropin)"
-	elif ! modinfo -n pulse8-cec >/dev/null 2>&1; then
-		say "kernel $(uname -r) has no pulse8-cec (CONFIG_USB_PULSE8_CEC): no TV volume drop-in"
+	elif ! kernel_has_modules; then
+		say "kernel $(uname -r) lacks serport or pulse8-cec (CONFIG_SERIO_SERPORT, CONFIG_USB_PULSE8_CEC): no TV volume drop-in"
 		run rm -f "$(dropin)"
 	else
 		uid=$(id -u "$user") || die "no such user: $user"

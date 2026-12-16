@@ -355,7 +355,7 @@ impl PollFd {
 
     /// `POLLOUT`. Only `tests/host/test_sys.rs` asks: both loops write what waits on every
     /// iteration anyway.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn writable(&self) -> bool {
         self.revents & POLLOUT != 0
     }

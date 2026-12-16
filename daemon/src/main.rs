@@ -86,7 +86,8 @@ Commands:
           dongle (a /dev/cecN) per display that run asks for
   resume-barrier
           After a system resume: wait (at most 2 s) until the re-created
-          /dev/cecN are open again; always exits 0
+          /dev/cecN are configured again by their consumer (cecd);
+          always exits 0
   status  Show the holder's protocol, build and ports
   bench [INTERVAL_MS [SECONDS]]
           Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per

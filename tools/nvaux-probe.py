@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Read-only feasibility probe for DP AUX access through the NVIDIA Resource
 Manager (RM) from userspace.
 
@@ -8,7 +9,9 @@ DPCD ranges (including the CEC-Tunneling-over-AUX block at 0x3000) with
 NV0073_CTRL_CMD_DP_AUXCH_CTRL. Nothing is written to the sink.
 
 Must run as root: the AUX control is RMCTRL_FLAGS_PRIVILEGED.
-Struct layouts: open-gpu-kernel-modules SDK headers (identical 525.60.11 -> 620.85.02).
+Struct layouts: open-gpu-kernel-modules SDK headers, as in daemon/src/nvctl.rs and
+daemon/src/rm/abi.rs (535 -> 620; NVOS64_PARAMETERS gained paramsSize in 535.43.02, and
+NV_ESC_RM_ALLOC takes it on every branch since).
 Limitation: probes RM device instance 0 only.
 
     sudo ./nvaux-probe.py            # list displays + DPCD reads
@@ -33,7 +36,7 @@ def system_ctrl_ids(major):
 
     ctrl0073system.h renumbered both in 555: 0x730120/0x730122 at 535.43.02 ...
     550.163.01 (0x730108 is GET_SCANLINE there), 0x730107/0x730108 at 555.42.02 ...
-    620.85.02 (SystemCtrl in shared/rm/abi.rs, F64)."""
+    620.85.02 (SystemCtrl in daemon/src/rm/abi.rs)."""
     return (0x730120, 0x730122) if major < 555 else (0x730107, 0x730108)
 
 class PciInfo(C.Structure):

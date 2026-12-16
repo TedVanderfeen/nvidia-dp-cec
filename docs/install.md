@@ -14,7 +14,7 @@ Every install has the same parts, all from the one binary `nvidia-dp-cecd`:
 - the resume barrier, a drop-in for `systemd-suspend.service`,
   `systemd-hibernate.service`, `systemd-hybrid-sleep.service` and
   `systemd-suspend-then-hibernate.service`: after a system sleep, logind
-  announces the resume only once cecd has opened the re-created `/dev/cecN`
+  announces the resume only once cecd has configured the re-created `/dev/cecN`
   (at most 1.5 s later), so cecd's wake request reaches the TV;
 - `nvidia-dp-cec-volume@.service`, for [TV volume](#tv-volume).
 

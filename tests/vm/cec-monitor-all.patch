@@ -1,5 +1,5 @@
 From 8601799e2a06a79d1ee25b52c9b500c61c22b848 Mon Sep 17 00:00:00 2001
-From: Ted Vanderfeen <EMAIL>
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 12:59:59 +1000
 Subject: [PATCH] media: cec: core: enable monitor modes on an already enabled
  adapter
