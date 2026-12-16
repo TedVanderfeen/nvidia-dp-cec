@@ -486,6 +486,12 @@ impl<R: Registrar> DisplayRegistry<R> {
         registered(&self.slots, id).map(|r| &r.adapter)
     }
 
+    /// The physical address last given to adapter `id`'s framework ([`PHYS_ADDR_INVALID`] while
+    /// its display is missing or has none); None for an unknown id.
+    pub(crate) fn phys_addr(&self, id: AdapterId) -> Option<u16> {
+        self.slots.iter().flatten().find(|s| s.reg.as_ref().is_some_and(|r| r.id == id)).map(|s| s.pa)
+    }
+
     /// Every registered adapter.
     pub(crate) fn adapters(&self) -> impl Iterator<Item = &R::Adapter> + '_ {
         self.slots.iter().flatten().filter_map(|s| s.reg.as_ref()).map(|r| &r.adapter)

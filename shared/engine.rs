@@ -24,7 +24,9 @@
 //! [`CecPort::scan_done`] ends the scan and may ask for an earlier rescan (connector wait). A
 //! display the scan no longer reports keeps being serviced while [`CecPort::io`] still has its
 //! adapter (the registry keeps it through its unregister delay); its entry goes when `io` returns
-//! None or when it never had an adapter.
+//! None or when it never had an adapter. It is not polled in the run whose scan found it missing:
+//! its AUX fails there, and the framework's disable (after the registry took the physical
+//! address) arrives only after the run.
 //!
 //! # Borrow order
 //!
@@ -129,6 +131,19 @@ pub(crate) enum Request<'a> {
         /// The message, 1..=16 bytes.
         msg: &'a [u8],
     },
+}
+
+impl Request<'_> {
+    /// The level a failure of this request is logged at. `display_gone`: the adapter has no
+    /// physical address (its display dropped HPD or was unplugged), so AUX to it fails, and the
+    /// framework's disable requests that follow are expected to fail: Debug for `Enable(false)`
+    /// and `MonitorAll(false)` then, as `drm_dp_cec.c` ignores errors on disable. Warn otherwise.
+    pub(crate) fn failure_level(self, display_gone: bool) -> Level {
+        match self {
+            Request::Enable(false) | Request::MonitorAll(false) if display_gone => Level::Debug,
+            _ => Level::Warn,
+        }
+    }
 }
 
 /// Where the engine reports displays and CEC traffic: the display registry. Helper: `HelperPort`
@@ -364,9 +379,8 @@ impl<R: RmClient> Engine<R> {
         }
         let act = activity(&self.slots, cec);
         let due = self.pump.begin(now, act, sig.irqs.pending());
-        if due.scan {
-            self.scan(s, cec, host, now);
-        }
+        // GPUs (one bit per index) whose display list this run's scan read.
+        let scanned = if due.scan { self.scan(s, cec, host, now) } else { 0 };
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
         let irqs = due.poll.then(|| sig.irqs.take());
@@ -384,6 +398,10 @@ impl<R: RmClient> Engine<R> {
             };
             let who = Who { pci: gpu.pci(), display_id: e.display_id };
             let signalled = irqs.is_some_and(|i| i.names(e.gpu, e.display_id));
+            // This run's scan found the display disconnected: its AUX fails, and the framework
+            // has yet to disable the adapter (the registry just took its physical address), so
+            // no poll in this run.
+            let just_gone = !e.seen && scanned & (1 << e.gpu) != 0;
             let out = {
                 let Some(mut io) = cec.io(id) else {
                     // The module unregistered the adapter.
@@ -392,7 +410,7 @@ impl<R: RmClient> Engine<R> {
                     }
                     continue;
                 };
-                let poll = pump.polls(due, signalled, &mut e.irq);
+                let poll = pump.polls(due, signalled, &mut e.irq) && !just_gone;
                 let out = service(gpu, &mut io, who, now, poll, due.check, host);
                 if poll {
                     misrouted |= pump.adapter_polled(signalled, out.found, &mut e.irq);
@@ -429,8 +447,10 @@ impl<R: RmClient> Engine<R> {
         pump.next_wake(now, activity(slots, cec)) - now
     }
 
-    /// The scan (module documentation, "Scan").
-    fn scan<C: CecPort, H: Host>(&mut self, s: &Session<R>, cec: &mut C, host: &H, now: u64) {
+    /// The scan (module documentation, "Scan"). Returns the GPUs (one bit per index) whose
+    /// connected displays it read.
+    fn scan<C: CecPort, H: Host>(&mut self, s: &Session<R>, cec: &mut C, host: &H, now: u64) -> u32 {
+        let mut scanned = 0u32;
         self.attach_gpus(s, host);
         for e in self.slots.iter_mut().flatten() {
             e.seen = false;
@@ -446,6 +466,7 @@ impl<R: RmClient> Engine<R> {
             let Ok(dp) = gpu.connected_dp_displays(known, host) else {
                 continue;
             };
+            scanned |= 1 << gi;
             let pci = gpu.pci();
             for bit in 0..scan::DISPLAY_BITS {
                 let display_id = 1u32 << bit;
@@ -506,6 +527,7 @@ impl<R: RmClient> Engine<R> {
                 forget_entry(known_all, slot);
             }
         }
+        scanned
     }
 }
 

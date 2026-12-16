@@ -11,7 +11,7 @@ use std::alloc::{alloc, handle_alloc_error, Layout};
 use crate::fake::{Fake, FakeHost, NACK};
 use crate::fake_port::{FakePort, RegistryPort, Report};
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
-use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
+use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
 use crate::discover::{CONNECTOR_RESCAN_MS, CONNECTOR_WAIT_MS, UNREGISTER_DELAY_MS};
 use crate::registry::DisplayRegistry;
 use crate::shared::aux::AuxError;
@@ -623,6 +623,51 @@ fn registry_late_connector_moves_the_engine_to_the_new_adapter() {
     let at = r.sig.dp_irq(0, TV, t + 100);
     r.run_registry(&mut reg, at);
     assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(2).unwrap(), msg: vec![0x04, 0x8f] }]);
+}
+
+#[test]
+fn a_display_the_scan_finds_missing_is_not_polled_in_that_run() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.run_at(10); // the first poll of an enabled adapter
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug();
+    // The run at 1010 scans (hotplug) and is due to poll and check: the scan's GPU listed its
+    // displays without TV, so TV's AUX, which fails while it is gone, is left alone.
+    let calls = r.dpcd(TV, |f| f.calls);
+    r.run_at(10 + STATE_CHECK_MS);
+    assert_eq!(r.dpcd(TV, |f| f.calls), calls);
+    // The next run services it again while the port keeps the adapter (the framework's disable
+    // comes from the registry's side meanwhile).
+    r.run_at(10 + 2 * STATE_CHECK_MS);
+    assert!(r.dpcd(TV, |f| f.calls) > calls);
+}
+
+#[test]
+fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.run_at(10);
+    // The display list can't be read: TV is not reported, but not known to be gone either.
+    r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
+    r.sig.hotplug();
+    let calls = r.dpcd(TV, |f| f.calls);
+    r.run_at(10 + STATE_CHECK_MS);
+    assert!(r.dpcd(TV, |f| f.calls) > calls);
+}
+
+#[test]
+fn disable_failures_on_a_gone_display_are_debug_and_the_rest_warnings() {
+    for req in [Request::Enable(false), Request::MonitorAll(false)] {
+        assert_eq!(req.failure_level(true), Level::Debug, "{req:?}");
+        assert_eq!(req.failure_level(false), Level::Warn, "{req:?} on a connected display");
+    }
+    for req in [Request::Enable(true), Request::MonitorAll(true), Request::LogAddrMask(0x8010), Request::Transmit { attempts: 1, msg: &[0x40, 0x04] }] {
+        assert_eq!(req.failure_level(true), Level::Warn, "{req:?}");
+        assert_eq!(req.failure_level(false), Level::Warn, "{req:?}");
+    }
 }
 
 #[test]

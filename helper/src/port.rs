@@ -7,6 +7,7 @@
 use std::cell::RefMut;
 
 use crate::ctl_dev::{CtlRegistrar, HAdapter};
+use crate::discover::PHYS_ADDR_INVALID;
 use crate::host::UserHost;
 use crate::nvctl::IoctlRm;
 use crate::registry::DisplayRegistry;
@@ -34,8 +35,10 @@ impl HelperPort<'_> {
     }
 
     /// A CEC framework request for the module's adapter `dev_id` ([`adapter_request`]). A failed
-    /// transmit is answered with `NVDPCEC_TX_ERROR` at once: the module waits for its result. An
-    /// adapter the helper no longer has (unregistered meanwhile) is skipped.
+    /// transmit is answered with `NVDPCEC_TX_ERROR` at once: the module waits for its result. A
+    /// failure is a warning, except a disable on a display that is gone
+    /// ([`Request::failure_level`]). An adapter the helper no longer has (unregistered meanwhile)
+    /// is skipped.
     pub(crate) fn request(&mut self, dev_id: u32, req: Request<'_>) {
         let Some(a) = self.registry.adapters().find(|a| a.dev_id == dev_id) else {
             if self.host.log_enabled(Level::Debug) {
@@ -49,10 +52,10 @@ impl HelperPort<'_> {
             if matches!(req, Request::Transmit { .. }) {
                 self.registry.tx_done(aid, NVDPCEC_TX_ERROR);
             }
-            self.host.log(
-                Level::Warn,
-                format_args!("adapter {dev_id}: request {req:?} failed: {}", crate::cmd::strerror(e)),
-            );
+            let level = req.failure_level(self.registry.phys_addr(aid) == Some(PHYS_ADDR_INVALID));
+            if self.host.log_enabled(level) {
+                self.host.log(level, format_args!("adapter {dev_id}: request {req:?} failed: {}", crate::cmd::strerror(e)));
+            }
         }
     }
 

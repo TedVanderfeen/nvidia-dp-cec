@@ -395,6 +395,18 @@ fn missing_display_loses_its_phys_addr_and_is_unregistered_after_the_delay() {
 }
 
 #[test]
+fn phys_addr_tells_whether_the_display_is_gone() {
+    let (mut r, d, e) = registered();
+    assert_eq!(r.phys_addr(id(1)), Some(0x1000));
+    // The scan misses the display: invalid at once (the framework disables the adapter).
+    r.scan_done(500);
+    assert_eq!(r.phys_addr(id(1)), Some(INVALID));
+    assert_eq!(r.display_seen(1_000, 0, &d, &e), Some(id(1)));
+    assert_eq!(r.phys_addr(id(1)), Some(0x1000));
+    assert_eq!(r.phys_addr(id(2)), None);
+}
+
+#[test]
 fn scan_done_asks_for_the_earliest_deadline() {
     let (mut r, _, _) = registered();
     let gone = 500 + UNREGISTER_DELAY_MS;
