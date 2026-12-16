@@ -243,14 +243,18 @@ volume_instances() {
 }
 
 # serio_nodes: "/dev/cecN serioM" for every CEC adapter on a serio port (the
-# holder's: pulse8-cec registers it with the port as parent)
+# holder's: pulse8-cec registers it with the port as parent). CEC is a bus,
+# not a class (cec-core.c: cec_bus_type), and the node has no device link:
+# /sys/bus/cec/devices/cecN links to the node's directory, inside its
+# parent's (/sys/devices/serioM/cecN).
 serio_nodes() {
-	local d dev
-	for d in /sys/class/cec/cec*; do
-		[ -e "$d/device" ] || continue
-		dev=$(readlink -f "$d/device")
-		case ${dev##*/} in
-		serio*) echo "/dev/${d##*/} ${dev##*/}" ;;
+	local d dev parent
+	for d in /sys/bus/cec/devices/cec*; do
+		[ -e "$d" ] || continue
+		dev=$(readlink -f "$d")
+		parent=${dev%/*}
+		case ${parent##*/} in
+		serio*) echo "/dev/${d##*/} ${parent##*/}" ;;
 		esac
 	done
 }
