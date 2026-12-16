@@ -2,7 +2,7 @@
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
 # Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
 #
-# The Arch Linux package of nvidia-dp-cec (tracker D22, D25), built from this
+# The Arch Linux package of nvidia-dp-cec (tracker D27, D34), built from this
 # checkout: run makepkg in packaging/. It packages the committed HEAD;
 # uncommitted changes are not included. One package, nvidia-dp-cec:
 # - the module's sources for DKMS (kmod/nvidia-dp-cec.c, kmod/Makefile,

@@ -32,8 +32,10 @@ ConditionPathExists=/dev/nvidia-dp-cec
 Type=exec
 ExecStart=@HELPER@ run
 Restart=on-failure
-# 5 s: five failed starts take 25 s, past systemd's 10 s start limit, while
-# /dev/nvidiactl is still missing at boot (review P3)
+# 5 s: a crashed helper is running again (5 s plus start-up) within the
+# module's 10 s orphan grace, so it re-attaches the same /dev/cecN (tracker
+# D32, F84); and restarts 5 s apart stay under systemd's default start limit
+# (5 starts in 10 s)
 RestartSec=5
 
 User=root

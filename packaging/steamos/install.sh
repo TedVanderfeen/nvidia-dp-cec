@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 #
-# Install, update, rebuild or remove nvidia-dp-cec on SteamOS (tracker D14,
-# D25). Run it as the desktop user (deck), not with sudo: it asks sudo for
+# Install, update, rebuild or remove nvidia-dp-cec on SteamOS (tracker D27,
+# D34). Run it as the desktop user (deck), not with sudo: it asks sudo for
 # the build and install steps. Run it again after every SteamOS update that
 # brings a new kernel: until then the module does not load
 # (nvidia-dp-cec-load.service fails its AssertPathExists).
