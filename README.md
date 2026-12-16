@@ -50,7 +50,7 @@ How the parts fit together: [`docs/development.md`](docs/development.md#architec
 |NVIDIA driver|535 or newer, open or closed kernel modules. The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
 |systemd|Both services are systemd units. systemd 254 or newer for the daemon's growing restart delay; older versions retry every 2 s|
-|Build|Rust 1.81 or newer and cargo, with no external crates. On SteamOS the installer builds it itself, with Valve's packages|
+|Build|None for a release: releases carry a static x86_64 binary. From source: Rust 1.81 or newer and cargo, with no external crates; on SteamOS the installer builds it itself, with Valve's packages|
 
 Both services run as root under hardened systemd units (`CAP_SYS_ADMIN`
 only): the NVIDIA driver allows DisplayPort AUX access only to root, and
@@ -108,27 +108,30 @@ kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 On the test rig (RTX 5060, open driver 620.85.02 with
 `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 with kernel 7.2.15,
 Chrontel CH7218 adapter, TCL TV) it passed: uninstall and re-install with
-`install.sh`, and an in-place upgrade; both units confined with no
-denials; starting at boot, with cecd claiming its logical address on the
-new `/dev/cec0`; daemon restarts and a daemon-only upgrade on the same
-`/dev/cec0`; holder restarts; suspends with the resume barrier and the TV
-wake sent after each, and the logical address back after a suspend with
-the TV in standby; Steam's "Sleep when turning off the TV" and the wake
-that follows; the TV remote's keys and TV volume; an HDMI replug at the
-adapter, with the logical address back without restarting cecd; an idle
-cost of 24 RM calls per minute with the TV in standby; no kernel warning.
+`install.sh` from a git checkout, and an in-place upgrade; both units
+confined with no denials; starting at boot, with cecd claiming its
+logical address on the new `/dev/cec0`; daemon restarts and a daemon-only
+upgrade on the same `/dev/cec0`; holder restarts; suspends with the resume
+barrier and the TV wake sent after each, and the logical address back
+after a suspend with the TV in standby; Steam's "Sleep when turning off
+the TV" and the wake that follows; the TV remote's keys and TV volume; an
+HDMI replug at the adapter, with the logical address back without
+restarting cecd; an idle cost of 24 RM calls per minute with the TV in
+standby; no kernel warning.
 
 Not tested on hardware: round-trip times; several HDMI displays; suspend
-through `nvidia-suspend.service`; the Arch package on a machine; other
-distributions; the closed driver; drivers 535–550; more than one GPU;
+through `nvidia-suspend.service`; a prebuilt release; the installer on
+Bazzite, Fedora, Debian, Ubuntu, Arch and CachyOS, and the Arch package on
+a machine; the closed driver; drivers 535–550; more than one GPU;
 `cec-compliance`; long-running use; adapters without DisplayPort IRQ
 events (polling).
 
 ## Installing
 
-SteamOS and Arch Linux (and derivatives such as CachyOS):
-[`docs/install.md`](docs/install.md). Other distributions have no install
-path yet.
+[`docs/install.md`](docs/install.md): one installer for SteamOS, Bazzite,
+Fedora, Debian, Ubuntu, Arch Linux and CachyOS, which installs a prebuilt
+release (x86_64) or builds from source, and on Arch and CachyOS also a
+package built with `makepkg`. Only SteamOS has been tested on hardware.
 
 ## Further reading
 

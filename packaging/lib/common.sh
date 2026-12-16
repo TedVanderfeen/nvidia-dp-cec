@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # shellcheck shell=bash disable=SC2034 # globals for the scripts that source this file
 #
-# Shared by the install logic of both systems (sourced; bash): lib/restart.sh,
-# lib/volume.sh and packaging/steamos/install.sh. The caller sets PROG and,
-# when it runs as a normal user, SUDO=sudo.
+# Shared by the install logic of every layout (sourced; bash): lib/restart.sh,
+# lib/volume.sh and packaging/install.sh. The caller sets PROG and, when it
+# runs as a normal user, SUDO=sudo.
 
 NAME=nvidia-dp-cec
 HOLDER_UNIT=nvidia-dp-cec-holder.service
@@ -19,18 +19,16 @@ WP_CONF=90-nvidia-dp-cec-volume.conf
 # SteamOS's cec-audio-control (Valve, holo repository): TV volume over CEC
 CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 
-# The installed layout, filled in by the PKGBUILD's package() and
-# packaging/steamos/install.sh: arch or steamos, this directory, the volume
-# drop-in template's, the daemon binary and the units' directory. A checkout
-# copy keeps the placeholders; only the layout-independent modes run from
-# there.
+# The installed layout, filled in by the PKGBUILD's package() (arch) and
+# packaging/install.sh's stage() (steamos, or local on every other
+# distribution): the layout, this directory, the volume drop-in template's,
+# the daemon binary and the units' directory. A checkout copy keeps the
+# placeholders; only the layout-independent modes run from there.
 LAYOUT='@LAYOUT@'
 LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
 DAEMON='@DAEMON@'
 UNITDIR='@UNITDIR@'
-# SteamOS: the persistent tree (daemon, this library, the volume template)
-STEAMOS_DIR=/home/.nvidia-dp-cec
 
 DRY_RUN=0
 SUDO=${SUDO-}
@@ -169,7 +167,7 @@ unit_files() {
 # need_layout: stop when run from a checkout instead of an installed copy
 need_layout() {
 	case $LAYOUT in
-	arch | steamos) ;;
+	arch | steamos | local) ;;
 	*) die "run the installed copy of this script (layout not filled in: $LAYOUT)" ;;
 	esac
 }

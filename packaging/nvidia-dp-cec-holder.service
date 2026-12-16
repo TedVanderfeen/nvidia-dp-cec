@@ -3,8 +3,8 @@
 # nvidia-dp-cecd asks for. Each is a pty with the serport line discipline, so the in-tree
 # pulse8-cec driver registers its /dev/cecN. It makes no GPU access: nvidia-dp-cecd carries the
 # CEC traffic. Restarting it re-creates every /dev/cecN; restarting nvidia-dp-cecd doesn't.
-# Arch: the nvidia-dp-cec package enables it. SteamOS: packaging/steamos/install.sh enables it
-# and fills in the daemon's path, making only /home/.nvidia-dp-cec visible (read-only) under
+# Arch: the nvidia-dp-cec package enables it. Elsewhere packaging/install.sh enables it and fills
+# in the daemon's path; on SteamOS it makes only /home/.nvidia-dp-cec visible (read-only) under
 # ProtectHome.
 
 [Unit]

@@ -5,9 +5,9 @@
 # pulse8-cec driver registers) and carries the CEC traffic over DisplayPort
 # AUX through the NVIDIA driver. The holder keeps every /dev/cecN while the
 # daemon stops, crashes or restarts, so a restart re-attaches the same nodes.
-# Arch: the nvidia-dp-cec package enables it. SteamOS:
-# packaging/steamos/install.sh enables it and fills in the daemon's path,
-# making only /home/.nvidia-dp-cec visible (read-only) under ProtectHome.
+# Arch: the nvidia-dp-cec package enables it. Elsewhere packaging/install.sh
+# enables it and fills in the daemon's path; on SteamOS it makes only
+# /home/.nvidia-dp-cec visible (read-only) under ProtectHome.
 # Options for "run" (--unregister-delay SECONDS|never, --snoop, -v) go in
 # NVDPCECD_OPTS through a drop-in (systemctl edit nvidia-dp-cecd), quoted as
 # Environment="NVDPCECD_OPTS=--unregister-delay 1000 -v", never in a copy of

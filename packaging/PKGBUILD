@@ -13,7 +13,7 @@
 # - the resume barrier, a drop-in for each sleep service;
 # - the restart hook and the install logic (/usr/lib/nvidia-dp-cec);
 # - the TV volume unit and its WirePlumber drop-in template.
-# SteamOS does not use this file: packaging/steamos/install.sh builds and
+# Other systems do not use this file: packaging/install.sh installs and
 # lays out its install itself.
 
 _repo() {

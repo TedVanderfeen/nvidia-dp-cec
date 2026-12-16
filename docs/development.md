@@ -525,7 +525,8 @@ branch they are used with. The hard rules behind this are in
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([above](#the-daemon))|
 |`tests/host/`|The host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`make vmtest`)|
-|`packaging/`|The units and the resume barrier, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/` ([packaging](#packaging))|
+|`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build) ([packaging](#packaging))|
+|`.github/workflows/`|`ci.yml` (the checks on code pushes) and `release.yml` (releases) ([Releases](#releases))|
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
 |`pixi.toml`, `pixi.lock`|The development environment ([Building](#building))|
@@ -537,6 +538,7 @@ branch they are used with. The hard rules behind this are in
 pixi run check        # build, host tests, clippy, shellcheck, probe help: the everyday checks
 make                  # build/nvidia-dp-cecd
 make static           # the same, statically linked (musl)
+make dist             # the release tarball and its .sha256 in dist/ (Releases)
 make test             # host tests
 make vmtest           # the holder in VMs (tests/vm/README.md)
 make clean            # build/ and target/
@@ -547,8 +549,8 @@ copies the binary to `build/` (`CARGO` and `CARGO_TARGET_DIR` are honoured).
 It needs Rust 1.81 or newer and no network: there are no dependencies.
 `make static` builds for `$(uname -m)-unknown-linux-musl`, which links
 statically by default; the static binary copies to any distribution as a
-single file. SteamOS gets it; Arch's package uses the dynamic one (glibc and
-`libgcc_s`).
+single file. Releases and SteamOS's source build use it; Arch's package uses
+the dynamic one (glibc and `libgcc_s`).
 
 ### The development environment
 
@@ -563,7 +565,7 @@ build use the system's or Valve's toolchain.
 
 Outside pixi, from the system:
 
-- the musl target for `make static` (Arch: `rust-musl`; rustup:
+- the musl target for `make static` and `make dist` (Arch: `rust-musl`; rustup:
   `rustup target add "$(uname -m)-unknown-linux-musl"`);
 - QEMU and virtme-ng for `make vmtest`
   ([`tests/vm/README.md`](../tests/vm/README.md));
@@ -671,21 +673,28 @@ is fetched or built under `~/.cache/vmtest`. Kernels, scenarios and timings:
 Also:
 
 - `python3 tools/nvaux-probe.py --help` must run anywhere.
-- `shellcheck -x packaging/lib/*.sh packaging/steamos/*.sh
-  packaging/PKGBUILD` and `shellcheck -s bash packaging/arch/*.install`,
-  from the repository root (`pixi run lint-shell`).
+- `shellcheck -x packaging/install.sh packaging/lib/*.sh
+  packaging/steamos/*.sh packaging/PKGBUILD` and `shellcheck -s bash
+  packaging/arch/*.install`, from the repository root (`pixi run
+  lint-shell`).
 - In `packaging/`, `makepkg -f` (its `check()` runs `make test`) and
   `namcap` on the result.
-- `packaging/steamos/install.sh --dry-run` prints the SteamOS build plan and
-  changes nothing.
+- `packaging/install.sh --dry-run` prints the build plan, the files and
+  every step for this system's layout and changes nothing;
+  `NVDPCEC_LAYOUT=steamos` (or `local`) shows the other layout, in a dry run
+  only. For the release path: `make dist`, then a copy of `install.sh`
+  outside the tree, `bash /tmp/install.sh --dry-run --archive
+  dist/nvidia-dp-cec-x86_64.tar.gz`.
+- CI (`.github/workflows/ci.yml`) runs `pixi run check` and `make static`
+  on pushes to `main` and pull requests that change more than docs.
 - On hardware: `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.
 
 ## Packaging
 
 The binary, both units and the resume barrier ship together. The install
-logic lives in scripts both systems share; pacman hooks and scriptlets call
-them on Arch, and `packaging/steamos/install.sh` calls them on SteamOS.
-Nothing is built per kernel.
+logic lives in scripts the Arch package and the installer share; pacman
+hooks and scriptlets call them on Arch, and `packaging/install.sh` calls
+them everywhere else. Nothing is built per kernel.
 
 **The units** (`packaging/`, `@DAEMON@` filled in at install):
 
@@ -717,7 +726,8 @@ Nothing is built per kernel.
   [TV volume](install.md#tv-volume) drop-in and its template.
 
 **`packaging/lib/`** (installed to `@LIBDIR@`: `/usr/lib/nvidia-dp-cec` on
-Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
+Arch, `/home/.nvidia-dp-cec/lib` on SteamOS, `/usr/local/lib/nvidia-dp-cec/lib`
+elsewhere):
 
 |Script|Contents|
 |---|---|
@@ -725,21 +735,31 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
 |`restart.sh`|`save-units`, `if-changed`, with `--dry-run`: the one owner of every holder and daemon restart after an install. `save-units` copies the installed units and drop-ins to `/run/nvidia-dp-cec-units` before the files are replaced (on Arch the scriptlet's `pre_upgrade` does the same). `if-changed` compares against that copy and runs `daemon-reload` if systemd has not yet; it restarts the holder when its unit changed, or when its binary was replaced and its build id or protocol major differs from the running holder's (or `status` gives no answer); else the daemon when its unit changed or its binary was replaced; and the running volume instances when their template changed|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 
-|What|Arch (`packaging/PKGBUILD`)|SteamOS (`packaging/steamos/install.sh`)|
-|---|---|---|
-|Build|`makepkg`: `git archive HEAD`, `make` (dynamic), `check()` runs `make test`|`steamos/build.sh` in a throwaway chroot: `make static`|
-|Kernel check|The scriptlet warns|`install.sh` stops|
-|Binary|`/usr/bin/nvidia-dp-cecd`|`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd` (static)|
-|Units|`/usr/lib/systemd/system/`, enabled and started by `arch/nvidia-dp-cec.install`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|
-|Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`, F50)|
-|Volume|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|`/etc/systemd/system/`, `/home/.nvidia-dp-cec/share/`|
-|Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|
-|After an install|`arch/95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed`|`install.sh` → `restart.sh if-changed`|
-|Units a user disabled|`post_upgrade` leaves them disabled and says how to enable them|`install.sh` enables both again on every run|
-|Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop and disable both units|`install.sh --uninstall`|
+|What|Arch (`packaging/PKGBUILD`)|`install.sh`, layout `steamos` (SteamOS)|`install.sh`, layout `local` (every other system)|
+|---|---|---|---|
+|Build|`makepkg`: `git archive HEAD`, `make` (dynamic), `check()` runs `make test`|None from a release; from source `steamos/build.sh` in a throwaway chroot: `make static`|None from a release; from source `make static` as the user if the musl target is installed, else `make`|
+|Checks|The scriptlet warns about the kernel|`install.sh` stops on the kernel or without systemd|The same, and while `pacman -Qq nvidia-dp-cec` finds the package|
+|Binary|`/usr/bin/nvidia-dp-cecd`|`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`|`/usr/local/bin/nvidia-dp-cecd`|
+|Install logic, volume template, version|`/usr/lib/nvidia-dp-cec/`, `/usr/share/nvidia-dp-cec/`, the package's|`/home/.nvidia-dp-cec/{lib,share,version}`|`/usr/local/lib/nvidia-dp-cec/{lib,share,version}`|
+|Units|`/usr/lib/systemd/system/`, enabled and started by `arch/nvidia-dp-cec.install`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|`/etc/systemd/system/`, enabled|
+|Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`, F50)|`/etc/systemd/system/<sleep service>.d/`|
+|Volume unit|`/usr/lib/systemd/system/`|`/etc/systemd/system/`|`/etc/systemd/system/`|
+|SELinux|—|`restorecon -R` on the installed paths when `selinuxenabled` succeeds|The same|
+|Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|The same|
+|After an install|`arch/95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed`|`install.sh` → `restart.sh if-changed`|The same|
+|Units a user disabled|`post_upgrade` leaves them disabled and says how to enable them|`install.sh` enables both again on every run|The same|
+|Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop and disable both units|`install.sh --uninstall`|The same, also deleting `/usr/local/bin/nvidia-dp-cecd`|
 
-`steamos/build.sh`, run as root by `install.sh`: SteamOS's `/usr/bin/gcc`
-has no `cc1`, so it mounts a tmpfs (8 GB cap), an overlay of `/` on it
+The `local` layout keeps everything out of `/usr` proper: `/usr/local` is
+writable on Fedora Atomic and Bazzite (`/var/usrlocal`), and units in
+`/etc/systemd/system` need no packaging per distribution. The units need no
+`ProtectHome` change there. `restorecon` gives the copied files the
+contexts the SELinux policy has for their paths, whatever `cp` left them
+with.
+
+`steamos/build.sh`, run as root by `install.sh` for a SteamOS source
+build: SteamOS's `/usr/bin/gcc` has no `cc1`, so it mounts a tmpfs (8 GB
+cap), an overlay of `/` on it
 (`lowerdir=/`, upper and work on the tmpfs, so nothing of it reaches the
 disk) with `/proc`, `/sys` and `/dev`, copies in the running `resolv.conf`,
 `pacman.conf` and mirrorlist, and installs `gcc`, `make`, `rust` and
@@ -749,15 +769,54 @@ failure and Ctrl-C included; the tmpfs takes the chroot with it. One build
 runs at a time (`flock` on `/run/nvidia-dp-cec-build.lock`). No `make test`
 there; the Arch package's `check()` runs it.
 
-`steamos/install.sh` is the one owner of the SteamOS file layout (`stage()`),
-the PKGBUILD's `package()` that of Arch; both fill in `@LAYOUT@`,
-`@LIBDIR@`, `@SHAREDIR@` and `@DAEMON@` in the shared scripts. Downloaded on
-its own, `install.sh` fetches the GitHub tarball of `--ref` and runs that
-tree's installer, so every ref takes one code path; run from a checkout, it
-builds the checkout.
+`install.sh` is the one owner of the `steamos` and `local` file layouts
+(`stage()`), the PKGBUILD's `package()` that of Arch; both fill in
+`@LAYOUT@`, `@LIBDIR@`, `@SHAREDIR@`, `@DAEMON@` and `@UNITDIR@` in the
+shared scripts. `install.sh` picks `steamos` when `/etc/os-release` says
+`ID=steamos`, else `local`; `NVDPCEC_LAYOUT` overrides that in a dry run
+only, for testing. Downloaded on its own, `install.sh` fetches a release
+(or with `--from-source` the GitHub tarball of `--ref`, or takes
+`--archive`), unpacks it and runs that tree's installer, so every version
+takes one code path; run from a tree, it installs the tree: a prebuilt
+tree as it is, a source tree built.
 
 The Arch package is not on the AUR, so there is no `.SRCINFO`; its version
-follows `HEAD`.
+follows `HEAD`. It stays a source build.
+
+### Releases
+
+A release is a tag `vX.Y.Z` pushed to GitHub: `.github/workflows/release.yml`
+runs `make test` and `make dist VERSION=<tag>` on `ubuntu-latest` (rustup's
+stable Rust and musl target) and publishes the two files of `dist/` as the
+release of that tag with `gh release create --generate-notes`, a
+prerelease for `v0.*`. While the repository is public it also attests their
+build provenance (`actions/attest-build-provenance`; `gh attestation verify
+nvidia-dp-cec-x86_64.tar.gz --repo TedVanderfeen/nvidia-dp-cec` checks it).
+Run by hand (`workflow_dispatch`), the workflow builds and uploads `dist/` as
+a workflow artifact for a week, and publishes nothing. Every action is
+pinned to a commit, with its version in a comment.
+
+`make dist` (needs git and the musl target) writes:
+
+- `dist/nvidia-dp-cec-x86_64.tar.gz`: one directory,
+  `nvidia-dp-cec-<VERSION>/`, holding `git archive HEAD` plus
+  `build/nvidia-dp-cecd` (`make static` of that archived tree, stripped)
+  and `build/VERSION` (one line, the version). The asset name carries no
+  version, so `releases/latest/download/nvidia-dp-cec-x86_64.tar.gz` always
+  names the latest release.
+- `dist/nvidia-dp-cec-x86_64.tar.gz.sha256`, in `sha256sum`'s format.
+
+`VERSION` defaults to `git describe --tags --always --dirty`. The binary is
+built from the archived tree in `target/dist/`, not from the working tree,
+so uncommitted changes are in neither. The build's paths are remapped
+(`--remap-path-prefix`) and the tarball's members get the commit's time,
+owner 0 and a sorted order, so the same commit and toolchain give the same
+bytes.
+
+A tree with `build/VERSION` and an executable `build/nvidia-dp-cecd` is a
+prebuilt tree: `install.sh` installs its daemon without building, and its
+version from `build/VERSION`. The release workflow runs neither `make
+vmtest` (it needs KVM) nor any hardware test: run those before tagging.
 
 ## Further reading
 

@@ -7,11 +7,11 @@
 # one owner of every holder and daemon restart after an install
 # (docs/development.md, "Restarts and upgrades"). Runs as root;
 # --dry-run prints what it would do.
-#  save-units     before the files are replaced (packaging/steamos/install.sh;
+#  save-units     before the files are replaced (packaging/install.sh;
 #                 the Arch scriptlet's pre_upgrade does the same itself): keep
 #                 a copy of the installed units and drop-ins for if-changed
 #  if-changed     after the files were replaced (95-nvidia-dp-cec-restart.hook
-#                 on Arch, packaging/steamos/install.sh). Changed units or
+#                 on Arch, packaging/install.sh). Changed units or
 #                 drop-ins (against save-units' copy) get a daemon-reload if
 #                 systemd has not done one yet. Then:
 #                 - the holder's unit changed, or the running binary was

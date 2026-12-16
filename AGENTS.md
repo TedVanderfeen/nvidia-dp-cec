@@ -80,7 +80,8 @@ invariants:
 |`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, engine, RM display logic, AUX/tunneling/EDID/pump/scan, FFI|
 |`tests/host/`|The one host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`make vmtest`)|
-|`packaging/`|The two units and the resume barrier drop-in, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
+|`packaging/`|The two units and the resume barrier drop-in, `install.sh` (the installer: SteamOS and every other system), `PKGBUILD` (Arch), `lib/` (install logic shared by the installer and the Arch package), `arch/`, `steamos/` (SteamOS's source build)|
+|`.github/workflows/`|`ci.yml` (`pixi run check`, `make static`) and `release.yml` (`make dist` on a `v*` tag)|
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation|
 
@@ -225,12 +226,20 @@ git history. File-level detail:
     scripts and `python3 tools/nvaux-probe.py --help`.
   - `make static` builds the musl binary warning-free (the musl target is
     outside pixi).
+  - `make dist` for changes to it or to what a release holds: both files in
+    `dist/`, and the tarball unpacks to a prebuilt tree (`build/VERSION`,
+    `build/nvidia-dp-cecd`).
   - `make vmtest`: the holder against the kernel's `serport` and
     `pulse8-cec` in VMs, plus the systemd suite with the real units, no GPU
     needed ([`tests/vm/README.md`](tests/vm/README.md)). Run it for changes
     to the holder, `pulse8.rs`, `sys.rs` or the units.
   - Packaging changes: in `packaging/` (a scratch copy if it writes into
     the tree), `makepkg -f` and `namcap` on the result;
-    `packaging/steamos/install.sh --dry-run`.
+    `packaging/install.sh --dry-run`, also with `NVDPCEC_LAYOUT=steamos`
+    (dry runs only); for the release path, a copy of `install.sh` outside
+    the tree with `--dry-run --archive dist/nvidia-dp-cec-x86_64.tar.gz`.
+  - Workflows (`.github/workflows/`) are checked locally (the YAML parses,
+    actions pinned to a commit SHA with a version comment); never push,
+    tag or dispatch to test one.
   - Integration testing uses `cec-ctl`, `cec-compliance` and, on SteamOS,
     cecd.

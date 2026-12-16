@@ -4,7 +4,7 @@
 # Usage: build.sh [--dry-run] SRC OUT
 #
 # Builds the static daemon from the source tree SRC, for
-# packaging/steamos/install.sh, which runs it as root. OUT gets
+# packaging/install.sh, which runs it as root on SteamOS. OUT gets
 # nvidia-dp-cecd and build.log. Nothing is built per kernel: /dev/cecN comes
 # from the kernel's own serport and pulse8-cec.
 #
@@ -94,7 +94,7 @@ if [ "$DRY_RUN" = 1 ]; then
 	say "  $OUT would get nvidia-dp-cecd and build.log"
 	exit 0
 fi
-[ "$(id -u)" = 0 ] || die "run as root (packaging/steamos/install.sh does)"
+[ "$(id -u)" = 0 ] || die "run as root (packaging/install.sh does)"
 
 # the lock file stays: /run is a tmpfs, and a file nobody unlinks cannot be
 # locked twice

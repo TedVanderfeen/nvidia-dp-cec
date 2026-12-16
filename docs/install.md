@@ -24,10 +24,10 @@ Both services are enabled and start at boot.
 
 Many DisplayPort→HDMI adapters don't pass CEC through. The daemon's `probe`
 command reports, read-only, whether yours does; it needs root, because RM's
-AUX control, `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, is privileged:
+AUX control, `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, is privileged. From an unpacked
+release tarball, or after `make` in a git checkout:
 
 ```bash
-make
 sudo ./build/nvidia-dp-cecd probe
 ```
 
@@ -56,73 +56,134 @@ module, or `(builtin)`, and fails when one is missing:
 modinfo -n serport pulse8-cec
 ```
 
-## SteamOS
+## The installer
 
-Run as `deck`, not with sudo; the script asks for sudo for the build and
-install steps (set a password with `passwd` first if you have none):
+One script installs, updates and removes nvidia-dp-cec on SteamOS, Bazzite,
+Fedora, Debian, Ubuntu, Arch Linux and CachyOS (on Arch and CachyOS the
+[package](#arch-linux-and-cachyos) is the other way). Run it as your desktop
+user (on SteamOS `deck`), not with sudo; it asks for sudo for the install
+steps (on SteamOS set a password with `passwd` first if you have none):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/steamos/install.sh
+curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh
 bash install.sh --dry-run
 bash install.sh
 ```
 
-Downloaded on its own like this, `install.sh` downloads the source of a ref
-from GitHub (`--ref REF`: a tag, branch or commit; default `main`), runs that
-tree's installer and deletes the download afterwards. Run from a git checkout
-(`packaging/steamos/install.sh`), it builds that tree as it is, uncommitted
-changes included, and downloads no source.
+Downloaded on its own like this, `install.sh` installs the latest release:
+it downloads `nvidia-dp-cec-x86_64.tar.gz` from the repository's
+[releases](https://github.com/TedVanderfeen/nvidia-dp-cec/releases) with its
+`.sha256`, checks it, unpacks it, runs the installer inside it and deletes
+the download afterwards. A release carries the daemon already built (a
+static x86_64 binary), so nothing is built on your system and no toolchain
+is needed. Run from an unpacked release
+(`nvidia-dp-cec-<version>/packaging/install.sh`), it installs that release;
+run from a git checkout, it builds that tree as it is, uncommitted changes
+included ([Building from source](#building-from-source)).
 
 |Option|Effect|
 |---|---|
-|`--dry-run`|Builds nothing and changes nothing: prints the build plan, the files it would install and every change it would make. It still downloads the source|
-|`--ref REF`|The source to download (only for a downloaded `install.sh`)|
+|`--dry-run`|Builds nothing and changes nothing: prints the build plan, the files it would install and every change it would make. It still downloads|
+|`--ref TAG`|Install the release `TAG` (for example `v0.1.0`) instead of the latest; with `--from-source`, the source to build (a tag, branch or commit; default `main`)|
+|`--archive FILE`|Install a release tarball you already have, `nvidia-dp-cec-x86_64.tar.gz` from a release page: nothing is downloaded. When `FILE.sha256` (the release's checksum file) is beside it, the tarball is checked against it|
+|`--from-source`|Download the source instead of a release and build it ([Building from source](#building-from-source))|
 |`--user NAME`|The desktop user for [TV volume](#tv-volume); default the user running the script|
 |`--uninstall`|Remove everything ([Uninstalling](#uninstalling))|
 
-SteamOS has no compiler, replaces its root filesystem on every update, and
-keeps only an allowlist of `/etc`. The script:
+`--ref`, `--archive` and `--from-source` are for the downloaded script; the
+one inside a tree installs that tree.
 
-1. stops at once when the running kernel lacks `serport` or `pulse8-cec`;
-2. builds the daemon in a throwaway chroot: an overlay of the running root
-   filesystem on a tmpfs, into which pacman installs `gcc`, `make`, `rust`
-   and `rust-musl` from Valve's own repositories. It builds a static binary
-   there and undoes every mount afterwards; nothing of the chroot reaches the
-   disk. A failed build leaves its log in `/tmp/nvidia-dp-cec-build.log`;
-3. installs under `/home/.nvidia-dp-cec` (root-owned; survives OS updates):
-   `bin/nvidia-dp-cecd`, `lib/` (the install scripts), `share/` (the volume
-   drop-in template) and `version` (the installed version: the downloaded
-   ref and its commit, or the checkout's `r<commits>.<hash>`, with `-dirty`
-   for local changes);
-4. installs in `/etc/systemd/system`, which SteamOS keeps across updates:
-   `nvidia-dp-cec-holder.service` and `nvidia-dp-cecd.service` (of `/home`
-   only `/home/.nvidia-dp-cec` is visible to them, read-only), both enabled;
-   the resume barrier's drop-in in each sleep service's `.service.d`
-   directory; and `nvidia-dp-cec-volume@.service`, with
-   `nvidia-dp-cec-volume@deck.service` enabled when cec-audio-control is
-   installed;
+The script:
+
+1. stops at once when the running kernel lacks `serport` or `pulse8-cec`
+   ([what each system needs](#what-each-system-needs)), when systemd is not
+   running, and, outside SteamOS, when the Arch package `nvidia-dp-cec` is
+   installed (update or remove that with pacman);
+2. installs the daemon, the install scripts (`lib/`), the volume drop-in
+   template (`share/`) and `version` (the installed version: the release
+   tag, the downloaded ref and its commit, or the checkout's
+   `r<commits>.<hash>`, with `-dirty` for local changes), in the layout
+   below;
+3. installs in `/etc/systemd/system`: `nvidia-dp-cec-holder.service` and
+   `nvidia-dp-cecd.service`, both enabled; the resume barrier's drop-in in
+   each sleep service's `.service.d` directory; and
+   `nvidia-dp-cec-volume@.service`, with `nvidia-dp-cec-volume@USER.service`
+   enabled for the desktop user when cec-audio-control is installed
+   (SteamOS);
+4. with SELinux enabled (Fedora, Bazzite), restores the default SELinux
+   contexts of the installed files;
 5. puts the new build into service: when the holder's part of the binary
    changed, it restarts the holder, which re-creates every `/dev/cecN` once
    (cecd and cec-audio-control find the new ones by themselves); otherwise it
    restarts only `nvidia-dp-cecd`, and `/dev/cecN` stays. Then it starts
    whatever isn't running yet.
 
+|Part|SteamOS|Every other system|
+|---|---|---|
+|The daemon|`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`|`/usr/local/bin/nvidia-dp-cecd`|
+|Install scripts, volume template, `version`|`/home/.nvidia-dp-cec/{lib,share,version}`|`/usr/local/lib/nvidia-dp-cec/{lib,share,version}`|
+|Units and the resume barrier|`/etc/systemd/system/`; of `/home` only `/home/.nvidia-dp-cec` is visible to the units, read-only|`/etc/systemd/system/`|
+
+SteamOS replaces its root filesystem on every update and keeps only an
+allowlist of `/etc`, so everything but the units lives in
+`/home/.nvidia-dp-cec` (root-owned), which updates keep. On Bazzite and
+Fedora Atomic, `/usr/local` is `/var/usrlocal`, which is writable and kept
+across image updates.
+
 It ends with `installed nvidia-dp-cec <version>` and the commands to check
 the result.
 
-**To update,** run the script again: download it again, or `git pull` in
-the checkout first.
+**To update,** run the downloaded script again (it installs the latest
+release), or `git pull` in the checkout and run it there. **An OS or kernel
+update needs nothing:** nothing is built for the kernel. A kernel without
+`pulse8-cec` makes `nvidia-dp-cec-holder.service` fail at boot (`systemctl
+status nvidia-dp-cec-holder`).
 
-**A SteamOS update needs nothing.** Nothing is built for the kernel. A
-SteamOS kernel without `pulse8-cec` would make
-`nvidia-dp-cec-holder.service` fail at boot (`systemctl status
-nvidia-dp-cec-holder`).
+### What each system needs
 
-## Arch Linux
+Every system needs the kernel modules `serport` and `pulse8-cec`; the
+installer checks for them with `modinfo -n serport pulse8-cec` (see
+[Check your adapter](#check-your-adapter)) and stops when one is missing.
+Some distributions ship part of their kernel's modules in a separate
+package; when the check fails, install the one for your running kernel. The
+packages below follow from where these distributions put such drivers, not
+from a test on each:
 
-Needs `base-devel` and `git`. `makepkg -s` installs the rest of the build
-dependencies (`rust`), and its `check()` runs the host tests. The package is
-built from the checkout's committed `HEAD`; uncommitted changes are left out.
+|System|Install with|What the module check may need|
+|---|---|---|
+|SteamOS|the installer|nothing: SteamOS's kernel has both|
+|Bazzite, Fedora Atomic|the installer|Bazzite builds its own kernel; if the check fails, the modules are missing from that kernel|
+|Fedora|the installer|`kernel-modules` (or `kernel-modules-extra`) for the running kernel|
+|Debian|the installer|nothing: Debian's `linux-image` packages carry every module|
+|Ubuntu|the installer|`linux-modules-extra-$(uname -r)`|
+|Arch Linux, CachyOS|the [package](#arch-linux-and-cachyos) or the installer|nothing with Arch's `linux` or CachyOS's kernels|
+
+Only SteamOS has been tested on hardware ([Status](../README.md#status)).
+
+### Building from source
+
+`--from-source` downloads the source of `--ref` (default `main`) from GitHub
+instead of a release; run from a git checkout, the script builds the
+checkout. Releases exist for x86_64 only; other machines build from source.
+
+- **SteamOS** has no compiler, so the script builds in a throwaway chroot:
+  an overlay of the running root filesystem on a tmpfs, into which pacman
+  installs `gcc`, `make`, `rust` and `rust-musl` from Valve's own
+  repositories. It builds a static binary there and undoes every mount
+  afterwards; nothing of the chroot reaches the disk. A failed build leaves
+  its log in `/tmp/nvidia-dp-cec-build.log`.
+- **Elsewhere** it builds as you, in the tree: `make static` when Rust's
+  musl target is installed (Arch: `rust-musl`; rustup: `rustup target add
+  x86_64-unknown-linux-musl`), else `make`, a binary linked against the
+  system's glibc. Both need Rust 1.81 or newer, cargo, `make` and a C
+  compiler (the linker); without cargo the script stops and says so.
+
+## Arch Linux and CachyOS
+
+The Arch package is built from source with `makepkg`. Needs `base-devel` and
+`git`. `makepkg -s` installs the rest of the build dependencies (`rust`), and
+its `check()` runs the host tests. The package is built from the checkout's
+committed `HEAD`; uncommitted changes are left out.
 
 ```bash
 git clone https://github.com/TedVanderfeen/nvidia-dp-cec
@@ -132,7 +193,10 @@ makepkg -si
 
 It builds one package, `nvidia-dp-cec`; installing it enables and starts
 both services, and warns when the running kernel lacks `serport` or
-`pulse8-cec`.
+`pulse8-cec`. The [installer](#the-installer) is the other way; use one of
+the two. The installer refuses while the package is installed; before
+installing the package, remove an installer's install with `bash install.sh
+--uninstall`, whose units in `/etc/systemd/system` would hide the package's.
 
 |Part|Where|
 |---|---|
@@ -168,8 +232,9 @@ packages elsewhere).
 - Like Valve's own profile, it names one user's cec-audio-control socket, so
   the unit is a template instance per user; enable one.
 
-SteamOS: the install script enables it for `deck` (`--user NAME` for
-another desktop user). Arch: enable it yourself:
+The installer enables it for the user running it (`deck` on SteamOS;
+`--user NAME` for another desktop user) when cec-audio-control is
+installed. With the Arch package, enable it yourself:
 
 ```bash
 sudo systemctl enable --now nvidia-dp-cec-volume@USER.service
@@ -189,13 +254,16 @@ without Steam (cecd alone), set `allow_standby = false` in a file under
 
 ## Uninstalling
 
-- **SteamOS:** `bash install.sh --uninstall` (`--dry-run` shows what it
-  would do). It stops and disables the volume instances (removing the
-  drop-in), `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`;
-  cecd copes), deletes the units, the resume barrier's drop-ins and
-  `/home/.nvidia-dp-cec`, and unloads `pulse8-cec` and `serport` unless
-  something else uses them.
-- **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops and disables the volume
+- **The installer:** `bash install.sh --uninstall` (`--dry-run` shows what
+  it would do; the downloaded script downloads a release for it, or takes
+  `--archive FILE`). It stops and disables the volume instances (removing
+  the drop-in), `nvidia-dp-cecd` and the holder (removing every
+  `/dev/cecN`; cecd copes), deletes the units, the resume barrier's
+  drop-ins and the installed files (`/home/.nvidia-dp-cec` on SteamOS,
+  `/usr/local/bin/nvidia-dp-cecd` and `/usr/local/lib/nvidia-dp-cec`
+  elsewhere), and unloads `pulse8-cec` and `serport` unless something else
+  uses them.
+- **The Arch package:** `sudo pacman -R nvidia-dp-cec`. It stops and disables the volume
   instances (removing the drop-in) and both services; the resume barrier
   goes with the package. `pulse8-cec` and `serport` stay loaded until reboot
   or `sudo modprobe -r pulse8-cec serport`.
@@ -217,7 +285,8 @@ cec-ctl -d0                                            # /dev/cec0: driver pulse
 systemctl status 'nvidia-dp-cec-volume@*'              # TV volume drop-in
 ```
 
-On SteamOS the binary is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`.
+On SteamOS the binary is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`, outside
+`PATH`.
 
 `status` prints the running holder's protocol and build, this binary's, then
 one line per port:
@@ -287,8 +356,8 @@ Common failures:
 ### Changing how the daemon runs
 
 The sections below add options to the daemon's `run` command. They go in
-the unit's `NVDPCECD_OPTS` variable through a drop-in, the same on SteamOS
-and Arch:
+the unit's `NVDPCECD_OPTS` variable through a drop-in, the same on every
+system:
 
 ```bash
 sudo systemctl edit nvidia-dp-cecd.service
@@ -338,9 +407,9 @@ It logs tunneling and monitor-all on and off, the logical-address mask,
 received and sent messages as hex, transmit results, DP IRQ events, and the
 RM calls per minute. Remove the drop-in afterwards.
 
-## Other distributions
+## Other systems
 
-A working install needs:
+The installer needs systemd. Without it, a working install needs:
 
 - a kernel with `serport` and `pulse8-cec` ([Requirements](../README.md#requirements));
 - the daemon (Rust 1.81 or newer; `make static` builds a single static
@@ -351,5 +420,4 @@ A working install needs:
 - `packaging/90-nvidia-dp-cec.conf`, with `@DAEMON@` filled in, as a drop-in
   of each of the four sleep services.
 
-Only SteamOS and Arch have an install path. Building by hand:
-[`development.md`](development.md#building).
+Building by hand: [`development.md`](development.md#building).
