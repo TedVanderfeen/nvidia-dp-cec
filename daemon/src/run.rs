@@ -140,7 +140,13 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
         ),
     );
     let rc = serve(&session, &mut engine, &mut registry, host, snoop);
-    host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
+    // Only a clean stop leaves the holder known to be there; after a failure it may be the
+    // holder that went away.
+    if rc == exit::STOPPED {
+        host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
+    } else {
+        host.log(Level::Info, format_args!("stopping"));
+    }
     DaemonPort { registry: &mut registry, session: &session, host }.idle_all();
     // Best effort: transmit results and the like still queued.
     let _ = registry.registrar().link.borrow_mut().flush();
