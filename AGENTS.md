@@ -5,9 +5,7 @@ documentation: [`README.md`](README.md) (overview, requirements, limits,
 status), [`docs/install.md`](docs/install.md) (everything a user does) and
 [`docs/development.md`](docs/development.md) (architecture, layout, building,
 tests, packaging). Read `docs/development.md` before changing code; keep
-human-facing material in those files, not here. The design behind the
-current layout is [`docs/reports/serio-cec-design.md`](docs/reports/serio-cec-design.md)
-(Revision 1, D39–D53).
+human-facing material in those files, not here.
 
 ## Scope
 
@@ -70,7 +68,7 @@ invariants:
 
 |Component|Minimum|
 |---|---|
-|Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is Ubuntu 22.04's 5.15, the oldest kernel `make vmtest` runs (design §9.1)|
+|Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is Ubuntu 22.04's 5.15, the oldest kernel `make vmtest` runs|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
 |systemd|254 for the daemon unit's `RestartSteps=`/`RestartMaxDelaySec=` (older versions skip them and retry every 2 s); Ubuntu 22.04's 249 is the oldest the units target|
 |Toolchain|Rust 1.81 (the workspace's `rust-version`, `Cargo.toml`, for both crates: the oldest rustc the build and host tests were run with)|
@@ -84,7 +82,7 @@ invariants:
 |`tests/vm/`|The holder's VM test (`make vmtest`) and the CEC core fix's before/after test|
 |`packaging/`|The two units and the resume barrier drop-in, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
 |`tools/`|`nvaux-probe.py`|
-|`docs/`|Human documentation; `planning/` holds the implementation tracker, `reports/` the designs, reviews and drafts|
+|`docs/`|Human documentation|
 
 The C module of the previous design (`kmod/`, `include/uapi/`) exists only
 in tag `c-module-final`. File-level detail:
@@ -178,20 +176,19 @@ in tag `c-module-final`. File-level detail:
      machine needs their go-ahead.
    - Never reboot, suspend or restart a display session to test without
      asking.
-   - If a local, untracked `STEAM-MACHINE.md` exists, it describes the
-     primary test rig (SteamOS): how to connect, build for it, deploy, check
-     and undo. Use it for anything checked on that system, and never commit
-     it or copy its contents (hosts, addresses) into tracked files.
-10. **Commit every change.** Each completed change (code, docs, tracker
-    updates) is committed on its own with a message describing what changed;
+   - A local, untracked test-rig notes file, if present, describes the test
+     machine: how to connect, build for it, deploy, check and undo. Use it
+     for anything checked on that system; never commit it or copy its hosts
+     or addresses into tracked files.
+10. **Commit every change.** Each completed change (code, docs) is
+    committed on its own with a message describing what changed;
     never leave finished work uncommitted.
 
 ## Working practice
 
-- Record findings with evidence (command, driver version, output) in
-  `docs/planning/implementation-tracker.md` as you make them, under the test
-  rig they came from; update task status there in the same change as the
-  code.
+- Keep findings with evidence (command, driver version, output, the test rig
+  they came from) in your local, untracked notes (never committed) as you
+  make them.
 - When behaviour, requirements or status change in a way users see, update
   the docs in the same change. Each fact has one owner and every other place
   links to it: requirements, limits and status in `README.md`, user steps in
@@ -202,7 +199,7 @@ in tag `c-module-final`. File-level detail:
   is fine; so is the migration from the kernel-module install, a step users
   take). `docs/development.md` may use the past for design rationale ("we
   tried X; it failed because Y, so Z"), not as a changelog. History lives in
-  the tracker and `docs/reports/`.
+  local notes and git history.
 - Name the concrete thing, never a broad label: not "the framework does the
   protocol" but which component (`drivers/media/cec`, `pulse8-cec`, the
   holder, cecd, the adapter's firmware, RM's

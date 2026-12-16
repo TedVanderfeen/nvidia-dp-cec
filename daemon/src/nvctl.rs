@@ -7,7 +7,7 @@
 //!
 //! Declarations mirror NVIDIA open-gpu-kernel-modules (MIT); paths are relative to that tree.
 //! Every struct here is byte-identical in tags 535.247.01, 550.163.01, 570.195.03, 580.105.08,
-//! 590.48.01 and 620.85.02 (tracker F3, D15). `NVOS64_PARAMETERS` gained `paramsSize` in
+//! 590.48.01 and 620.85.02 (F3, D15). `NVOS64_PARAMETERS` gained `paramsSize` in
 //! 535.43.02, so 535 is the minimum driver branch ([`MIN_DRIVER_MAJOR`]).
 //! Layouts are LP64 (x86_64, aarch64); every struct has a size assertion.
 //!

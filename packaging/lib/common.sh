@@ -10,13 +10,13 @@ HOLDER_UNIT=nvidia-dp-cec-holder.service
 DAEMON_UNIT=nvidia-dp-cecd.service
 # The in-tree modules the holder unit loads (ExecStartPre=+modprobe)
 KERNEL_MODULES=(serport pulse8-cec)
-# The resume barrier (design docs/reports/serio-cec-design.md §3.5): this
+# The resume barrier (docs/development.md, "Suspend and resume"): this
 # drop-in in each sleep service's .service.d directory
 BARRIER_CONF=90-nvidia-dp-cec.conf
 SLEEP_SERVICES=(systemd-suspend.service systemd-hibernate.service
 	systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service)
 WP_CONF=90-nvidia-dp-cec-volume.conf
-# The C-module install that the migration replaces (§8.5): its module and
+# The C-module install that the migration replaces: its module and
 # SteamOS's unit that loaded it
 LEGACY_MODNAME=nvidia_dp_cec
 LEGACY_LOAD_UNIT=nvidia-dp-cec-load.service
@@ -143,7 +143,7 @@ kernel_has_modules() {
 	modinfo -n "${KERNEL_MODULES[@]}" >/dev/null 2>&1
 }
 
-# stop_cec_users: stop what keeps /dev/cecN open (tracker F21), cecd and the
+# stop_cec_users: stop what keeps /dev/cecN open (F21), cecd and the
 # socket-activated cec-audio-control in each user session. Adds the users
 # whose cecd ran to CEC_STOPPED_USERS.
 CEC_STOPPED_USERS=()

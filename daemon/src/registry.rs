@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The daemon's adapter table (serio design `docs/reports/serio-cec-design.md` §2.3, §2.4,
-//! §2.6, §3.3, R1, R4, R7): one [`Adapter`] per CEC-capable display the scans found, keyed by
+//! The daemon's adapter table (`docs/development.md`, "The daemon"): one [`Adapter`] per
+//! CEC-capable display the scans found, keyed by
 //! (GPU index, RM display id), with what the engine's scan keeps (the probe, whether the last
 //! scans reported it), the display's registration as a holder port (the holder's handle, its
 //! name, physical address and unregister delay) and its tunnelling state. [`Registry`] keeps the

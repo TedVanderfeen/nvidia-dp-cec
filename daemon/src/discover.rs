@@ -23,7 +23,7 @@ pub(crate) const PHYS_ADDR_INVALID: u16 = 0xffff;
 /// How long an adapter's display must stay missing before the adapter is unregistered, by
 /// default: `run --unregister-delay`'s default (in seconds, [`unregister_delay_ms`]). Its
 /// `/dev/cecN` goes with it, and a new one re-runs cecd's configuration, so it rides out the HPD
-/// drops of HDMI mode switches, HDCP and TV power-up (tracker F32, F45, F47) and a TV cold boot
+/// drops of HDMI mode switches, HDCP and TV power-up (F32, F45, F47) and a TV cold boot
 /// (F76: HPD down 12.5 s) without re-creating the node (serio design Decision 6). A real
 /// Pulse-Eight dongle would stay too, with an invalid physical address.
 pub(crate) const UNREGISTER_DELAY_MS: u64 = 60_000;

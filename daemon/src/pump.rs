@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Scheduling policy of the tunneling pump (tracker D17, F16), as a plain
+//! Scheduling policy of the tunneling pump (D17, F16), as a plain
 //! state machine: no clock, no allocation, no I/O. The caller feeds it a
 //! monotonic `now_ms` and what happened; it answers what to do now and when to
 //! run next.

@@ -35,7 +35,7 @@ Type=exec
 Environment=NVDPCECD_OPTS=
 # $NVDPCECD_OPTS unbraced: split at whitespace, nothing when empty
 ExecStart=@DAEMON@ run $NVDPCECD_OPTS
-# Exit codes (design docs/reports/serio-cec-design.md §7.3): 0 stopped, 1
+# Exit codes (docs/development.md, "Commands"): 0 stopped, 1
 # runtime failure, 2 this system can't be served (not root, bad command line,
 # unsupported NVIDIA driver, no NVIDIA GPU), 3 the holder speaks another
 # protocol major (restart the holder), 4 not ready yet (NVIDIA nodes missing,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# nvidia-dp-cec scriptlet (design docs/reports/serio-cec-design.md §8.1). The
+# nvidia-dp-cec scriptlet (docs/development.md, "Packaging"). The
 # units start at boot (WantedBy=multi-user.target), enabled here.
 # 95-nvidia-dp-cec-restart.hook restarts a changed holder or daemon after an
 # upgrade (its binary or, against pre_upgrade's copy, its unit), and replaces
@@ -31,7 +31,7 @@ _kernel_check() {
 
 _volume_hint() {
 	[ -e /usr/lib/systemd/user/cec-audio-control.socket ] || return 0
-	echo "==> TV volume through cec-audio-control (tracker F48), for desktop user USER:"
+	echo "==> TV volume through cec-audio-control, for desktop user USER:"
 	echo "      sudo systemctl enable --now nvidia-dp-cec-volume@USER.service"
 }
 

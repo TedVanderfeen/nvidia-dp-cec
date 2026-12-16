@@ -2,9 +2,9 @@
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
 # Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
 #
-# The Arch Linux package of nvidia-dp-cec (design
-# docs/reports/serio-cec-design.md §8.1), built from this checkout: run
-# makepkg in packaging/. It packages the committed HEAD; uncommitted changes
+# The Arch Linux package of nvidia-dp-cec (docs/development.md, "Packaging"),
+# built from this checkout: run makepkg in packaging/. It packages the
+# committed HEAD; uncommitted changes
 # are not included. One package, nvidia-dp-cec, with no kernel part: the
 # kernel's own serport and pulse8-cec provide /dev/cecN.
 # - the daemon (/usr/bin/nvidia-dp-cecd) and its two units, the port holder
@@ -46,7 +46,7 @@ prepare() {
 
 build() {
 	cd "$pkgname"
-	# the daemon, dynamic: Arch has glibc and libgcc (tracker P1)
+	# the daemon, dynamic: Arch has glibc and libgcc (P1)
 	make
 }
 

@@ -5,7 +5,7 @@
 #
 # Puts a newly installed nvidia-dp-cecd into service without a reboot, the
 # one owner of every holder, daemon and module restart after an install
-# (design docs/reports/serio-cec-design.md §8.3, §8.5). Runs as root;
+# (docs/development.md, "Restarts and upgrades"). Runs as root;
 # --dry-run prints what it would do.
 #  save-units     before the files are replaced (packaging/steamos/install.sh;
 #                 the Arch scriptlet's pre_upgrade does the same itself): keep
@@ -33,7 +33,7 @@
 #                 and lists the new /dev/cecN. Does nothing without systemd.
 #  unload-module  the C-module install's part of the migration: stop
 #                 nvidia-dp-cecd, cecd and cec-audio-control (they keep
-#                 /dev/cecN open, which pins the module, tracker F21), unload
+#                 /dev/cecN open, which pins the module, F21), unload
 #                 nvidia-dp-cec.ko and stop SteamOS's load unit. Remembers
 #                 whose cecd it stopped, for if-changed or start-cecd
 #  start-cecd     start cecd where unload-module stopped it

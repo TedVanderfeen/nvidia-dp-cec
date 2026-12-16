@@ -7,7 +7,7 @@
 //! Pure DPCD I/O, no CEC protocol decisions (AGENTS.md rule 8). Writes only
 //! `0x3000`–`0x30FF` (rule 1). Interrupt state comes from
 //! `DP_CEC_TUNNELING_IRQ_FLAGS` (`0x3004`), never from the sink's ESI vector the
-//! NVIDIA DP library consumes (tracker F4, rule 3).
+//! NVIDIA DP library consumes (F4, rule 3).
 //!
 //! Adapter rules kept here:
 //! - F11: the logical-address mask always keeps the broadcast bit (15); the

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `run`: the daemon's service (design `docs/reports/serio-cec-design.md` §2, §3.3, §4, §7.3).
+//! `run`: the daemon's service (`docs/development.md`, "The daemon").
 //! One thread polls the holder's socket and the RM event fd, hands what the holder sends to the
 //! adapter table ([`Registry::holder_events`]) and runs the engine when its delay is up. The
 //! engine scans, probes and polls the adapters; it reports the displays to the table, which

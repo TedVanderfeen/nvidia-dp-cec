@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The pump's timing rules (`daemon/src/pump.rs`, tracker D17; review E3a): the flat 5 s check
+//! The pump's timing rules (`daemon/src/pump.rs`, D17; review E3a): the flat 5 s check
 //! with DP IRQ events, the check at once after a hotplug event or a resume (design §5.2), 20 ms
 //! while a transmit is pending, and the fallback to polling. Which adapters an IRQ polls is the
 //! engine's (`test_engine.rs`).

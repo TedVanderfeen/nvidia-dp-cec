@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The port holder's state core (`daemon/src/holder.rs`, design
-//! `docs/reports/serio-cec-design.md` §2–3, §10.1), driven with a recording `PortIo`, the clock
+//! The port holder's state core (`daemon/src/holder.rs`; `docs/development.md`, "The holder"
+//! and "Suspend and resume"), driven with a recording `PortIo`, the clock
 //! in ms, encoded socket messages and Pulse-Eight command bytes: the hello, handles and `F`
 //! (R4), the 1.5 s bound with `K`, the hold while a daemon is expected (Decision 5), `K` for a
 //! replaced transmit, `K` before `D` at a death (R7), the kept fd's lifecycle, the seat gate
 //! (R3) and the daemon gate with its generations (§3.3, Revision 1's races), a close during a
-//! gate (R9), orphans, every barrier row of §3.5, the status lines, no deadline at idle (R8); a
+//! gate (R9), orphans, every barrier row, the status lines, no deadline at idle (R8); a
 //! consumer known by its configuration (D55); the barrier's grace for a live port's death.
 
 use std::io;

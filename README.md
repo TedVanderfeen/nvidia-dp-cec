@@ -76,8 +76,7 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
   then sets the physical address itself from its own EDID lookup, which with
   one HDMI display agrees with the daemon's. With several HDMI displays cecd
   can pick another display's address, or none; set `physical_address` in
-  cecd's configuration until cecd handles it
-  ([pending cecd issue](docs/reports/cecd-issue-phys-addr-ambiguous.md)).
+  cecd's configuration until cecd handles it.
 - **One logical address** per adapter, as `pulse8-cec` registers.
 - **Monitor-all** (`cec-ctl -M`) shows other devices' traffic only when the
   daemon runs with `run --snoop`, a debugging switch, off by default
@@ -87,13 +86,11 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
   cecd 0.3.0 never retries a node it could not open. The holder waits for
   seat0's active session before re-creating a node after suspend, but a node
   created while no session is active (a holder restart during a VT switch)
-  stays unused until cecd restarts
-  ([pending cecd issue](docs/reports/cecd-issue-eacces-no-retry.md)).
+  stays unused until cecd restarts.
 - **Logical address at suspend:** cecd re-claims its logical address on a DRM
   property change that nvidia-drm makes at suspend entry, and that claim can
-  fail while the NVIDIA driver suspends
-  ([pending cecd issue](docs/reports/cecd-issue-la-lost-at-suspend.md)); the
-  `/dev/cecN` re-created at resume makes cecd configure it and claim again.
+  fail while the NVIDIA driver suspends; the `/dev/cecN` re-created at resume
+  makes cecd configure it and claim again.
 - **Retries** happen in `drivers/media/cec`, not in the adapter: a message
   nobody acknowledges goes on the bus up to 4 times, each a round trip
   through the daemon.
@@ -126,9 +123,6 @@ through `nvidia-suspend.service`; the Arch package on a machine; other
 distributions; the closed driver; drivers 535–550; more than one GPU;
 `cec-compliance`; long-running use; adapters without DisplayPort IRQ
 events (polling).
-
-Progress, and every decision and finding with its evidence:
-[`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
 
 ## Installing
 

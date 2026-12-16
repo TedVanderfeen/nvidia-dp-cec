@@ -3,7 +3,7 @@
 #
 # Usage: volume.sh [--dry-run] start USER | stop | disable-all
 #
-# The WirePlumber drop-in for TV volume over HDMI-CEC (tracker F48), for
+# The WirePlumber drop-in for TV volume over HDMI-CEC (F48), for
 # SteamOS's cec-audio-control. It hands the volume to the TV, which only
 # works with CEC, so it exists only while CEC is available. Runs as root.
 #  start USER   (nvidia-dp-cec-volume@USER.service) write the drop-in with

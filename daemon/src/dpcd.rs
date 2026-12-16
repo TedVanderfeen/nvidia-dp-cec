@@ -38,7 +38,7 @@ pub(crate) const DP_CEC_TX_MESSAGE_INFO: u32 = 0x03003;
 pub(crate) const DP_CEC_TX_RETRY_COUNT_SHIFT: u32 = 4;
 pub(crate) const DP_CEC_TX_MESSAGE_SEND: u8 = 1 << 7;
 
-/// Write-1-to-clear; only we touch it (tracker F4, AGENTS.md rule 3).
+/// Write-1-to-clear; only we touch it (F4, AGENTS.md rule 3).
 pub(crate) const DP_CEC_TUNNELING_IRQ_FLAGS: u32 = 0x03004;
 pub(crate) const DP_CEC_RX_MESSAGE_INFO_VALID: u8 = 1 << 0;
 pub(crate) const DP_CEC_RX_MESSAGE_OVERFLOW: u8 = 1 << 1;

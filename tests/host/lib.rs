@@ -5,7 +5,7 @@
 //! `version.rs` and `cmd.rs`, plus the pure parts of `sys.rs`, `nvctl.rs` and
 //! `host.rs` (the rest of those three is compiled but not run:
 //! `allow(dead_code)`),
-//! and of the holder's files (design `docs/reports/serio-cec-design.md` §10.1):
+//! and of the holder's files (`docs/development.md`, "Tests"):
 //! `holder_proto.rs`, `pulse8.rs`, `holder.rs`'s state core and
 //! `holder_link.rs` (over a socket pair; its connect is compiled but not run).
 //! `build.rs` sets the build id that `holder.rs` reads.

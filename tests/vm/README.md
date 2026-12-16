@@ -2,8 +2,8 @@
 
 `make vmtest` (or `tests/vm/run.sh [KERNEL...]`) builds `build/nvidia-dp-cecd` and boots each
 kernel twice in QEMU with virtme-ng, on the host's root filesystem read-only, to run
-`holder_vm.py` (design `docs/reports/serio-cec-design.md` §10.2). There is no GPU: the real
-`nvidia-dp-cecd hold` keeps its emulated Pulse-Eight dongles on ptys with `serport`, the in-tree
+`holder_vm.py`. There is no GPU: the real `nvidia-dp-cecd hold` keeps its emulated Pulse-Eight
+dongles on ptys with `serport`, the in-tree
 `pulse8-cec` registers `/dev/cecN`, and a fake daemon in `holder_vm.py` speaks the holder
 protocol and plays a CEC bus (a TV at logical address 0 that answers
 `<Give Device Power Status>`, 50 ms per frame). `cec-ctl` from v4l-utils is the CEC application.
@@ -94,9 +94,7 @@ probes PASS only with the fix:
 `dp-cec-fake/` is a test module that runs the kernel's `drm_dp_cec.c` on an emulated DPCD and
 logs every access to 0x3001; the probes need `CONFIG_DRM_DISPLAY_DP_AUX_CEC` (Debian 6.12 and the
 host, not the debug kernel or Ubuntu's 5.15). With no arguments it runs those two kernels. The
-holder doesn't use monitor-all; the test stays until the patch
-([`docs/reports/draft-cec-monitor-all-bug.md`](../../docs/reports/draft-cec-monitor-all-bug.md))
-is upstream (tracker F88).
+holder doesn't use monitor-all; the test stays until `cec-monitor-all.patch` is upstream.
 
 ## Requirements and cache
 

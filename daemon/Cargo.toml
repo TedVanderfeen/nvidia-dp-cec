@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# nvidia-dp-cecd (design docs/reports/serio-cec-design.md): the port holder (hold), which keeps
+# nvidia-dp-cecd (docs/development.md, "Architecture"): the port holder (hold), which keeps
 # one emulated Pulse-Eight dongle per display, and the daemon (run): NVIDIA RM access through
 # /dev/nvidiactl, display discovery, CEC tunnelling and a holder port per CEC-capable display;
 # plus the resume-barrier, status, probe, bench and test-tx commands. No dependencies: the FFI

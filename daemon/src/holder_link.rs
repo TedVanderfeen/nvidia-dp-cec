@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The daemon's end of the holder protocol (design `docs/reports/serio-cec-design.md` §2.4,
-//! §3.3, §4): [`HolderLink`], the connection, which the adapter table (`crate::registry`) uses
-//! for the holder's ports.
+//! The daemon's end of the holder protocol (`docs/development.md`, "The holder protocol"):
+//! [`HolderLink`], the connection, which the adapter table (`crate::registry`) uses for the
+//! holder's ports.
 //!
 //! It owns:
 //! - **The hello** as role `D` ([`HolderLink::connect`]): a socket that is missing or refuses the

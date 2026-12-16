@@ -193,7 +193,7 @@ impl<R: RmClient> Gpu<R> {
         Ok(out)
     }
 
-    /// The EDID RM has cached for `display_id` (`COPY_CACHE_YES`: no DDC traffic, tracker F10),
+    /// The EDID RM has cached for `display_id` (`COPY_CACHE_YES`: no DDC traffic, F10),
     /// in `buf` (about 2 KiB, the caller's reusable buffer); empty if RM has none.
     pub(crate) fn edid<'a>(&self, display_id: u32, buf: &'a mut abi::Nv0073CtrlSpecificGetEdidV2Params) -> &'a [u8] {
         buf.sub_device_instance = self.sub_device_instance;

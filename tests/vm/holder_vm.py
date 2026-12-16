@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""VM test of the port holder (design docs/reports/serio-cec-design.md §10.2).
+"""VM test of the port holder (tests/vm/README.md).
 
 Runs as root inside a throwaway VM (tests/vm/run.sh) with no GPU. The real `nvidia-dp-cecd hold`
 keeps its emulated Pulse-Eight dongles on ptys with serport, so the in-tree pulse8-cec registers

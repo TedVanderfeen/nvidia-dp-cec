@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `nvidia-dp-cecd`: CEC over DisplayPort for the NVIDIA driver, without a kernel module (design
-//! `docs/reports/serio-cec-design.md`). One binary, two processes, plus read-only and debug
+//! `nvidia-dp-cecd`: CEC over DisplayPort for the NVIDIA driver, without a kernel module
+//! (`docs/development.md`, "Architecture"). One binary, two processes, plus read-only and debug
 //! commands:
 //!
 //! - `hold`: the port holder ([`holder::main`]): one emulated Pulse-Eight dongle per display on a

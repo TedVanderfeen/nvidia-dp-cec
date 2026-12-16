@@ -14,8 +14,8 @@
 # disk. pacman installs into it, from Valve's own repositories
 # (/etc/pacman.conf): rust and rust-musl for the daemon, linked statically
 # (/home outlives /usr), and gcc and make, which the musl link and make static
-# use (design docs/reports/serio-cec-design.md Decision 10). It builds a copy
-# of SRC there (make static). Every mount is undone on exit, also after a
+# use (docs/development.md, "Packaging"). It builds a copy of SRC there
+# (make static). Every mount is undone on exit, also after a
 # failure or Ctrl-C, and the chroot, the downloads and the build go with the
 # tmpfs.
 # --dry-run (any user, any system) prints the packages and the steps, and

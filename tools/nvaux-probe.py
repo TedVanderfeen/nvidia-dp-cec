@@ -33,7 +33,7 @@ def system_ctrl_ids(major):
 
     ctrl0073system.h renumbered both in 555: 0x730120/0x730122 at 535.43.02 ...
     550.163.01 (0x730108 is GET_SCANLINE there), 0x730107/0x730108 at 555.42.02 ...
-    620.85.02 (SystemCtrl in shared/rm/abi.rs, tracker F64)."""
+    620.85.02 (SystemCtrl in shared/rm/abi.rs, F64)."""
     return (0x730120, 0x730122) if major < 555 else (0x730107, 0x730108)
 
 class PciInfo(C.Structure):

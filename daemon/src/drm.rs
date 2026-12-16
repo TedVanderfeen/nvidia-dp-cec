@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The DRM connector that shows a display, found through sysfs (design
-//! `docs/reports/userspace-only-option.md` §2.3, the pre-D18 C helper's `src/drm.c`): the cards
-//! `cardN` whose `device` link names the GPU's PCI address, their connectors `cardN-<type>-<index>`
-//! whose `edid` equals RM's EDID byte for byte. Its card number and name (`DP-1`) name the display
+//! The DRM connector that shows a display, found through sysfs (as the pre-D18 C helper's
+//! `src/drm.c` did): the cards `cardN` whose `device` link names the GPU's PCI address, their
+//! connectors `cardN-<type>-<index>` whose `edid` equals RM's EDID byte for byte. Its card
+//! number and name (`DP-1`) name the display
 //! in `probe` and the logs only: `pulse8-cec` carries no connector info, so the connector's
 //! `connector_id` (a sysfs attribute only since Linux 6.5) is not read, and the lookup works on
 //! older kernels too.

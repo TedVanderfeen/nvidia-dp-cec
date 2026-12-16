@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# The Rust daemon and every host test, through cargo (design docs/reports/oo-design-76859d7.md
-# §8.2). The workspace has no dependencies, so --locked --offline always works. There is no
-# kernel part.
+# The Rust daemon and every host test, through cargo (docs/development.md, "Building"). The
+# workspace has no dependencies, so --locked --offline always works. There is no kernel part.
 #   make          build/nvidia-dp-cecd, dynamically linked (glibc)
 #   make static   build/nvidia-dp-cecd, static (musl; needs that rustup target or rust-musl)
 #   make test     every host test, warnings as errors

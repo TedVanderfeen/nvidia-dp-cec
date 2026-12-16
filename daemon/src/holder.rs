@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The port holder, `nvidia-dp-cecd hold`, and its two one-shot clients, `resume-barrier` and
-//! `status` (design `docs/reports/serio-cec-design.md` §2.2–2.5, §3, §4; implemented in §12
-//! step 4, ported from the prototype's `proto_holder.rs` with R2–R9 of §5).
+//! `status` (`docs/development.md`, "The holder" and "Suspend and resume"; ported from the
+//! prototype's `proto_holder.rs`).
 //!
 //! The holder makes no RM call and opens nothing of NVIDIA's. It owns:
 //! - **Ports** (§2.2): per display key, the pty master and the `serport` slave, a reader thread

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The emulated Pulse-Eight dongle (design `docs/reports/serio-cec-design.md` §2.2, §2.3, §2.5,
-//! §2.6; implemented in §12 step 3, ported from the prototype's `proto_serio.rs`): what the
-//! in-tree `pulse8-cec` driver sees on the other end of its `serport` pty.
+//! The emulated Pulse-Eight dongle (`docs/development.md`, "The holder"; ported from the
+//! prototype's `proto_serio.rs`): what the in-tree `pulse8-cec` driver sees on the other end of
+//! its `serport` pty.
 //!
 //! It owns:
 //! - **The driver's framing:** `0xff` … `0xfe` with `0xfd` escapes, both ways

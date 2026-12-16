@@ -1,9 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Install, update or remove nvidia-dp-cec on SteamOS (design
-# docs/reports/serio-cec-design.md §8.2). Run it as the desktop user (deck),
-# not with sudo: it asks sudo for the build and install steps. Nothing is
+# Install, update or remove nvidia-dp-cec on SteamOS (docs/development.md,
+# "Packaging"). Run it as the desktop user (deck), not with sudo: it asks sudo
+# for the build and install steps. Nothing is
 # built for the kernel, so a SteamOS update needs no re-run.
 #
 #   curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/steamos/install.sh
@@ -29,7 +29,7 @@
 #   systemd-hibernate, systemd-hybrid-sleep and
 #   systemd-suspend-then-hibernate.service; and, when cec-audio-control is
 #   installed, nvidia-dp-cec-volume@USER.service for the desktop user (or
-#   --user): TV volume over CEC (tracker F48), a WirePlumber drop-in that
+#   --user): TV volume over CEC (F48), a WirePlumber drop-in that
 #   exists only while CEC is available.
 # - Updating in place: each file is replaced by a rename, so none is ever
 #   missing. Then (lib/restart.sh if-changed): when the holder's unit
@@ -332,7 +332,7 @@ install_all() {
 	# 3. the units: holder and daemon always
 	priv systemctl daemon-reload
 	priv systemctl enable "$HOLDER_UNIT" "$DAEMON_UNIT"
-	# 4. TV volume (tracker F48): one instance, for the desktop user
+	# 4. TV volume (F48): one instance, for the desktop user
 	if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
 		say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"
 		lib_run volume.sh disable-all

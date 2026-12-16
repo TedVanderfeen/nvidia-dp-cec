@@ -14,9 +14,9 @@
 //!   (`Gpu`, `GpuAux`).
 //! - [`session`]: the client and its GPUs, set up once at the start (`Session`).
 //!
-//! The contract every implementation satisfies (design `docs/reports/oo-design-76859d7.md`
-//! §7.1, Liskov): every `control` is exactly one RM call (AGENTS.md rule 2); statuses are RM
-//! statuses; `alloc` returns RM-chosen handles; freeing the client frees everything under it.
+//! The contract every implementation satisfies (Liskov): every `control` is exactly one RM call
+//! (AGENTS.md rule 2); statuses are RM statuses; `alloc` returns RM-chosen handles; freeing the
+//! client frees everything under it.
 
 pub(crate) mod abi;
 pub(crate) mod gpu;

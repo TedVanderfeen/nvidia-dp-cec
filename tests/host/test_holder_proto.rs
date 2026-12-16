@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The holder protocol (`daemon/src/holder_proto.rs`, design
-//! `docs/reports/serio-cec-design.md` §2.4, §10.1): every kind both ways, the wire layout,
-//! partial reads at every byte boundary, bad `len`, unknown kinds, malformed payloads, the
-//! hello's major across versions, and the bounded outbound buffer against writers that take
-//! 0, 1 or k bytes (R2: whole messages or nothing).
+//! The holder protocol (`daemon/src/holder_proto.rs`; `docs/development.md`, "The holder
+//! protocol"): every kind both ways, the wire layout, partial reads at every byte boundary,
+//! bad `len`, unknown kinds, malformed payloads, the hello's major across versions, and the
+//! bounded outbound buffer against writers that take 0, 1 or k bytes (R2: whole messages or
+//! nothing).
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};

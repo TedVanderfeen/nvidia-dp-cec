@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The holder protocol, both ends (design `docs/reports/serio-cec-design.md` §2.4; implemented in
-//! §12 step 3): the holder (`holder.rs`) and the daemon's `HolderLink` (`holder_link.rs`) speak
-//! it over one `SOCK_STREAM` connection per client on [`SOCKET_PATH`].
+//! The holder protocol, both ends (`docs/development.md`, "The holder protocol"): the holder
+//! (`holder.rs`) and the daemon's `HolderLink` (`holder_link.rs`) speak it over one
+//! `SOCK_STREAM` connection per client on [`SOCKET_PATH`].
 //!
 //! It owns:
 //! - **Framing:** `[len: u16 LE][kind: u8][port: u8][payload]`, `len` = 2 + payload length, at

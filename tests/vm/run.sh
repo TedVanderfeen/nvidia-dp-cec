@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# VM test of the port holder (docs/reports/serio-cec-design.md §10.2); see README.md.
+# VM test of the port holder; see README.md.
 #
 #   tests/vm/run.sh [KERNEL...]      KERNEL: host debug debian-6.12 ubuntu-5.15 (default: all)
 #

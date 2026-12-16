@@ -72,9 +72,8 @@ libcec need no changes.
 
 ### Why this shape
 
-The project went through three shapes before this one (history and
-evidence: the [tracker](planning/implementation-tracker.md), D7, D18, D23,
-D27, D39):
+The project went through three shapes before this one (D7, D18, D23, D27,
+D39):
 
 - A C module and a C helper (M1–M3) worked (F31), but the C helper and the
   later Rust module duplicated the AUX, tunneling and scan logic.
@@ -294,8 +293,8 @@ with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
 after the resume, so the barrier then answers at once in the normal case; it
 ships until SteamOS's cecd has that replay and takes nodes whose ACL arrives
-late (D45). Every cecd workaround and what removes it:
-[the tracker's table](planning/implementation-tracker.md#cecd-workarounds).
+late (D45). The cecd problems users see are in the README's
+[Limits](../README.md#limits).
 
 **The daemon at a suspend.** nvidia.ko takes `nv_system_pm_lock` for read
 around every RM ioctl, `/dev/nvidiactl` included, and for write around
@@ -531,7 +530,7 @@ branch they are used with. The hard rules behind this are in
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
 |`pixi.toml`, `pixi.lock`|The development environment ([Building](#building))|
-|`docs/`|`install.md`, this file, `planning/` (the tracker), `reports/` (designs, reviews and drafts)|
+|`docs/`|`install.md` and this file|
 
 ## Building
 
@@ -762,24 +761,8 @@ follows `HEAD`.
 
 ## Further reading
 
-- [`planning/implementation-tracker.md`](planning/implementation-tracker.md):
-  findings (F*), decisions (D*), milestones and open items, with evidence.
-- [`reports/serio-cec-design.md`](reports/serio-cec-design.md): the design of
-  the port holder and the dongle emulation (D39–D53), with the evidence for
-  every timing above.
-- [`reports/cecd-issue-eacces-no-retry.md`](reports/cecd-issue-eacces-no-retry.md),
-  [`reports/cecd-issue-phys-addr-ambiguous.md`](reports/cecd-issue-phys-addr-ambiguous.md),
-  [`reports/cecd-issue-la-lost-at-suspend.md`](reports/cecd-issue-la-lost-at-suspend.md):
-  the pending cecd issues behind the seat gate, the barrier and the README's
-  limits.
-- [`reports/userspace-only-option.md`](reports/userspace-only-option.md): the
-  design of the C module and the daemon (D27–D35), the previous shape.
-- [`reports/draft-cec-monitor-all-bug.md`](reports/draft-cec-monitor-all-bug.md):
-  a kernel CEC core bug in monitor-all for drivers with
-  `adap_monitor_all_enable`, and its fix.
-- [`reports/oo-design-76859d7.md`](reports/oo-design-76859d7.md): the design
-  of the engine's one implementation (D23).
-- [`reports/review-75bd5f9.md`](reports/review-75bd5f9.md): the review whose
-  follow-ups the tracker lists.
+- [`tests/vm/README.md`](../tests/vm/README.md): the VM test's kernels and
+  scenarios, and the before/after test of a kernel CEC core fix in
+  monitor-all for drivers with `adap_monitor_all_enable`.
 - [`AGENTS.md`](../AGENTS.md): the rules for AI agents, including the hard
   rules.

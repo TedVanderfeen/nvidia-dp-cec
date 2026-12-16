@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The emulated Pulse-Eight dongle (`daemon/src/pulse8.rs`, design
-//! `docs/reports/serio-cec-design.md` §2.2, §2.3, §10.1): the command sequences of the
-//! prototype's Round 2 rig log replayed byte for byte, framing and escapes both ways, one result
-//! per transmit, broadcast NACK as `TRANSMIT_FAILED_LINE`, late results dropped by `seq`, and the
-//! sysfs match of a `cecN` to its pts tag.
+//! The emulated Pulse-Eight dongle (`daemon/src/pulse8.rs`; `docs/development.md`, "The
+//! holder"): the command sequences of the prototype's start-up capture on the Steam machine
+//! replayed byte for byte, framing and escapes both ways, one result per transmit, broadcast
+//! NACK as `TRANSMIT_FAILED_LINE`, late results dropped by `seq`, and the sysfs match of a
+//! `cecN` to its pts tag.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use crate::holder_proto::TxStatus;
 use crate::pulse8::{node_serio_tag, rx_frames, Event, Firmware, Parser};
 
-/// `/tmp/serio-proto/r2-rig-01-start.log` (Round 2, the rig's start: set-up, cecd's LA claim
-/// and its first transmits), the emulator's debug lines `-> NAME [command] <- [answer]` and the
+/// The prototype's start-up capture on the Steam machine (Round 2: set-up, cecd's LA claim and
+/// its first transmits), the emulator's debug lines `-> NAME [command] <- [answer]` and the
 /// daemon's `tx result N` (the engine's 0 OK, 2 NACK), plus a `PING` of the Round 3 holder log.
 const R2_RIG_START: &str = "\
 -> FIRMWARE_VERSION [15] <- [15, 00, 0c]

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The FFI the standard library lacks (design `docs/reports/oo-design-76859d7.md` §8.3, Decision
-//! 2 = A: no external crates; `docs/reports/serio-cec-design.md` §2.6 for the holder's part). The
-//! only `extern "C"` block of the daemon.
+//! The FFI the standard library lacks (no external crates, AGENTS.md rule 7). The only
+//! `extern "C"` block of the daemon.
 //!
 //! - **The daemon:** `ioctl` with its `EINTR` rule, `poll` of its fds, `sigaction`, `geteuid`,
 //!   `getrusage`, `clock_gettime`.
