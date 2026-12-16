@@ -5,8 +5,8 @@
 #   make          build/nvidia-dp-cecd, dynamically linked (glibc)
 #   make static   build/nvidia-dp-cecd, static (musl; needs that rustup target or rust-musl)
 #   make test     every host test, warnings as errors
-#   make vmtest   the C module in VMs: Ubuntu 5.15, Debian 6.12, the host kernel, a debug kernel
-#                 (tests/vm/README.md)
+#   make vmtest   the port holder in VMs (build/nvidia-dp-cecd): the host kernel, a debug
+#                 kernel, Debian 6.12, Ubuntu 5.15 (tests/vm/README.md)
 CARGO      ?= cargo
 TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 MUSL       := $(shell uname -m)-unknown-linux-musl
@@ -31,7 +31,7 @@ static:
 test:
 	RUSTFLAGS=-Dwarnings $(CARGO) test --workspace --locked --offline
 
-vmtest:
+vmtest: all
 	tests/vm/run.sh
 
 clean:

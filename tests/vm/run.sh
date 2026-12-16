@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# VM test of the C module (docs/reports/userspace-only-option.md §12 U5); see README.md.
+# VM test of the port holder (docs/reports/serio-cec-design.md §10.2); see README.md.
 #
-#   tests/vm/run.sh [KERNEL...]      KERNEL: ubuntu-5.15 debian-6.12 host debug (default: all)
+#   tests/vm/run.sh [KERNEL...]      KERNEL: host debug debian-6.12 ubuntu-5.15 (default: all)
 #
 # Needs no root: QEMU, virtiofsd, busybox and bc come from pinned Arch packages, virtme-ng from
 # PyPI into a venv, the distro kernels from their .debs, all under $VMTEST_CACHE. The debug
 # kernel (mainline, virtme-ng's minimal config + debug.config) is built once. Each kernel boots
-# with the host's root filesystem read-only (vng), builds nothing inside, and runs
-# ctl_client.py against kmod/nvidia-dp-cec.ko built here for that kernel.
+# twice with the host's root filesystem read-only (vng): holder_vm.py's main suite under vng's
+# own init, its systemd suite with systemd as init. Both run build/nvidia-dp-cecd (make).
 #
-# Environment: VMTEST_CACHE (default ~/.cache/vmtest), VMTEST_CYCLES (load/add/remove/unload
-# cycles per kernel, default 20), VMTEST_ONLY (scenario names for ctl_client.py --only),
+# Environment: VMTEST_CACHE (default ~/.cache/vmtest), VMTEST_DAEMON (default
+# build/nvidia-dp-cecd), VMTEST_CYCLES (HPD bounces and freezes per kernel, default 25),
+# VMTEST_ONLY (scenario names for holder_vm.py --only), VMTEST_SUITES (default "main systemd"),
 # VMTEST_KEEP_SRC=1 keeps the debug kernel's source tree after building it.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 VM=$REPO/tests/vm
 C=${VMTEST_CACHE:-$HOME/.cache/vmtest}
-CYCLES=${VMTEST_CYCLES:-20}
+DAEMON=${VMTEST_DAEMON:-$REPO/build/nvidia-dp-cecd}
+CYCLES=${VMTEST_CYCLES:-25}
+SUITES=${VMTEST_SUITES:-main systemd}
 JOBS=$(nproc)
 
 ARCH_PKGS=(
@@ -40,6 +43,9 @@ ARCH_PKGS=(
 	b/bc/bc-1.08.2-1-x86_64
 )
 VIRTME_NG=virtme-ng==1.42
+# libcec's cec-client for holder_vm.py's libcec scenario, unpacked on its own (not on QEMU's
+# library path)
+LIBCEC_PKG=l/libcec/libcec-8.1.7-1-x86_64
 
 UBUNTU=http://archive.ubuntu.com/ubuntu/pool/main/l/linux
 UBUNTU_REL=5.15.0-203-generic
@@ -62,12 +68,12 @@ MAINLINE=7.3.7
 MAINLINE_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$MAINLINE.tar.xz
 DEBUG_REL=$MAINLINE-vmtest-debug
 
-# Modules a distro kernel keeps in the cache: what vng's guest needs, cec, and
-# drm_display_helper for dp-cec-fake (cec-monitor-all.sh). The rest of the module tree is
-# deleted after unpacking.
-KEEP_MODS=(cec virtiofs 9p 9pnet_virtio overlay fuse virtio_pci virtio_mmio virtio_console
-	virtio_blk virtio_net virtio_rng vmw_vsock_virtio_transport vsock unix i8042 atkbd
-	serio_raw crc32c_generic drm_display_helper)
+# Modules a distro kernel keeps in the cache: what vng's guest needs, the holder's serport and
+# pulse8-cec (with cec), and drm_display_helper for dp-cec-fake (cec-monitor-all.sh). The rest
+# of the module tree is deleted after unpacking.
+KEEP_MODS=(cec serport pulse8-cec virtiofs 9p 9pnet_virtio overlay fuse virtio_pci virtio_mmio
+	virtio_console virtio_blk virtio_net virtio_rng vmw_vsock_virtio_transport vsock unix i8042
+	atkbd serio_raw crc32c_generic drm_display_helper)
 
 log() { printf '== %s\n' "$*" >&2; }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 1; }
@@ -112,6 +118,18 @@ tools() {
 	echo "$want" >"$C/.tools"
 }
 
+libcec() {
+	local f=$C/pkgs/libcec.pkg.tar.zst
+	stamp_ok "$C/libcec/.stamp" "$LIBCEC_PKG" && return
+	log "libcec: $LIBCEC_PKG from archive.archlinux.org"
+	rm -rf "$C/libcec"
+	mkdir -p "$C/pkgs" "$C/libcec"
+	fetch "https://archive.archlinux.org/packages/$LIBCEC_PKG.pkg.tar.zst" "$f"
+	bsdtar -xf "$f" -C "$C/libcec" --exclude '.[A-Z]*' usr/bin usr/lib
+	rm -f "$f"
+	echo "$LIBCEC_PKG" >"$C/libcec/.stamp"
+}
+
 # Deletes every module outside the closure of KEEP_MODS, then refreshes modules.dep.
 # ROOT/lib/modules/RELEASE must exist (Debian's /lib is a link to usr/lib).
 prune_mods() { # ROOT RELEASE
@@ -121,7 +139,9 @@ prune_mods() { # ROOT RELEASE
 	for m in "${KEEP_MODS[@]}"; do
 		modprobe -d "$root" -S "$rel" --show-depends "$m" 2>/dev/null || true
 	done | awk '$1 == "insmod" { n = split($2, p, "/"); print p[n] }' | sort -u >"$keep"
-	grep -q '^cec\.ko' "$keep" || die "no cec module in $rel"
+	for m in cec serport pulse8-cec; do
+		grep -q "^$m\.ko" "$keep" || die "no $m module in $rel"
+	done
 	find "$root/lib/modules/$rel/kernel" -name '*.ko*' |
 		awk -F/ 'NR == FNR { keep[$0]; next } !($NF in keep)' "$keep" - | xargs -r rm -f
 	find "$root/lib/modules/$rel/kernel" -type d -empty -delete
@@ -162,7 +182,7 @@ debug_kernel() {
 	(
 		cd "$src"
 		vng --kconfig --config "$VM/debug.config" >/dev/null
-		for o in CEC_CORE=m AUXILIARY_BUS=y DEBUG_KOBJECT_RELEASE=y KASAN=y PROVE_LOCKING=y; do
+		for o in CEC_CORE=m USB_PULSE8_CEC=m PM_DEBUG=y DEBUG_KOBJECT_RELEASE=y KASAN=y PROVE_LOCKING=y; do
 			grep -qx "CONFIG_$o" .config || die "debug.config: CONFIG_$o did not stick"
 		done
 		make -s -j"$JOBS" bzImage modules
@@ -181,72 +201,81 @@ debug_kernel() {
 	echo "$want" >"$k/.stamp"
 }
 
-# LABEL -> IMG (kernel image) and KDIR (its module build tree), fetching or building it first
+# LABEL -> IMG (kernel image), MODDIR (its module directory, empty for the host's) and KDIR (its
+# module build tree, for cec-monitor-all.sh), fetching or building it first
+# shellcheck disable=SC2034
 kernel() {
 	case $1 in
 	ubuntu-5.15)
 		distro "$1" "$UBUNTU" "$UBUNTU_REL" "${UBUNTU_DEBS[@]}"
 		IMG=$C/k/$1/root/boot/vmlinuz-$UBUNTU_REL
+		MODDIR=$C/k/$1/root/lib/modules/$UBUNTU_REL
 		KDIR=$C/k/$1/root/usr/src/linux-headers-$UBUNTU_REL
 		;;
 	debian-6.12)
 		distro "$1" "$DEBIAN" "$DEBIAN_REL" "${DEBIAN_DEBS[@]}"
 		IMG=$C/k/$1/root/boot/vmlinuz-$DEBIAN_REL
+		MODDIR=$C/k/$1/root/lib/modules/$DEBIAN_REL
 		KDIR=$C/k/$1/root/usr/src/linux-headers-$DEBIAN_REL
 		;;
 	host)
 		IMG=/usr/lib/modules/$(uname -r)/vmlinuz
+		MODDIR=
 		KDIR=/usr/lib/modules/$(uname -r)/build
 		[ -r "$IMG" ] || die "host: no readable $IMG"
 		;;
 	debug)
 		debug_kernel
 		IMG=$C/kdebug/root/boot/vmlinuz-$DEBUG_REL
+		MODDIR=$C/kdebug/root/lib/modules/$DEBUG_REL
 		KDIR=$C/kdebug/build
 		;;
 	*) die "unknown kernel $1 (ubuntu-5.15 debian-6.12 host debug)" ;;
 	esac
 }
 
-build_module() { # LABEL KDIR
-	local b=$C/build/$1
-	rm -rf "$b"
-	mkdir -p "$b"
-	cp -r "$REPO/kmod" "$REPO/include" "$b/"
-	rm -f "$b"/kmod/*.ko "$b"/kmod/*.o
-	make -s -C "$b/kmod" KDIR="$2" >"$b/build.log" 2>&1 || { cat "$b/build.log" >&2; return 1; }
-	echo "$b/kmod/nvidia-dp-cec.ko"
-}
-
-boot() { # LABEL IMAGE KO [CTL_CLIENT_ARGS...]
-	local cmd="python3 $VM/ctl_client.py --ko $3 --label $1 --cycles $CYCLES ${*:4}"
-	[ -n "${VMTEST_ONLY:-}" ] && cmd+=" --only $VMTEST_ONLY"
+# Boots IMAGE with vng and runs CMD in the guest; the guest's output goes to LOG, and its
+# VMTEST, kmsg, info and journal lines to stderr. SYSTEMD=1: systemd as init (vng --systemd).
+vm() { # LOG IMAGE CMD
+	local extra=()
+	[ "${SYSTEMD:-0}" = 1 ] && extra=(--systemd)
 	# a scratch cwd: vng shares the cwd with the guest. vng's default 1 GiB of memory:
 	# with --memory 2G the CachyOS 7.3 kernel hangs in ACPI init under this QEMU.
-	(cd "$C/logs" && timeout 1800 vng -r "$2" --cpus 2 --exec "$cmd") 2>&1 |
-		tee "$C/logs/$1.log" | grep --line-buffered -E '^VMTEST|^    (kmsg|info)' || true
+	rm -f "$1"
+	(cd "$C/logs" && timeout 2400 vng -r "$2" --cpus 2 "${extra[@]}" --exec "$3") 2>&1 |
+		tee "$1" | grep --line-buffered -E '^VMTEST|^    (kmsg|info|holder|journal)' >&2 || true
 }
 
+boot() { # LABEL SUITE IMAGE
+	local cmd="python3 $VM/holder_vm.py --daemon $DAEMON --label $1 --suite $2 --cycles $CYCLES"
+	cmd+=" --libcec $C/libcec"
+	[ -n "$MODDIR" ] && cmd+=" --moddir $MODDIR"
+	[ -n "${VMTEST_ONLY:-}" ] && cmd+=" --only $VMTEST_ONLY"
+	SYSTEMD=$([ "$2" = systemd ] && echo 1 || echo 0) vm "$C/logs/$1.$2.log" "$3" "$cmd"
+}
+
+# One column per label, from every log $C/logs/LABEL.*.log; each log must have its VMTEST-END.
 matrix() {
 	python3 - "$C/logs" "$@" <<-'EOF'
-	import re, sys
+	import glob, re, sys
 	logdir, labels = sys.argv[1], sys.argv[2:]
 	res, order, rel = {}, [], {}
 	for lab in labels:
-	    try:
-	        text = open(f"{logdir}/{lab}.log", errors="replace").read()
-	    except FileNotFoundError:
-	        text = ""
-	    m = re.search(rf"^VMTEST-START {re.escape(lab)} (\S+)", text, re.M)
-	    rel[lab] = m.group(1) if m else "?"
-	    for m in re.finditer(rf"^VMTEST {re.escape(lab)} (\S+) (PASS|FAIL)", text, re.M):
-	        if m.group(1) not in order:
-	            order.append(m.group(1))
-	        res[lab, m.group(1)] = m.group(2)
-	    if not re.search(rf"^VMTEST-END {re.escape(lab)} ", text, re.M):
-	        res[lab, "(run completed)"] = "FAIL"
-	        if "(run completed)" not in order:
-	            order.append("(run completed)")
+	    rel[lab] = "?"
+	    logs = sorted(glob.glob(f"{glob.escape(logdir)}/{glob.escape(lab)}.*.log")) or [None]
+	    for log in logs:
+	        text = open(log, errors="replace").read() if log else ""
+	        m = re.search(rf"^VMTEST-START {re.escape(lab)} (\S+)", text, re.M)
+	        if m:
+	            rel[lab] = m.group(1)
+	        for m in re.finditer(rf"^VMTEST {re.escape(lab)} (\S+) (PASS|FAIL)", text, re.M):
+	            if m.group(1) not in order:
+	                order.append(m.group(1))
+	            res[lab, m.group(1)] = m.group(2)
+	        if not re.search(rf"^VMTEST-END {re.escape(lab)} ", text, re.M):
+	            res[lab, "(run completed)"] = "FAIL"
+	            if "(run completed)" not in order:
+	                order.append("(run completed)")
 	w = max(len(s) for s in order + ["scenario"])
 	cw = [max(len(l), len(rel[l])) for l in labels]
 	print("\n" + "scenario".ljust(w) + "  " + "  ".join(l.ljust(c) for l, c in zip(labels, cw)))
@@ -261,19 +290,21 @@ matrix() {
 }
 
 main() {
-	local labels=("$@") lab ko
-	[ ${#labels[@]} -gt 0 ] || labels=(ubuntu-5.15 debian-6.12 host debug)
+	local labels=("$@") lab suite
+	[ ${#labels[@]} -gt 0 ] || labels=(host debug debian-6.12 ubuntu-5.15)
 	[ -e /dev/kvm ] || die "/dev/kvm missing"
+	[ -x "$DAEMON" ] || die "no $DAEMON (make)"
 	mkdir -p "$C/logs"
 	tools
+	libcec
 	export PATH="$C/bin:$C/venv/bin:$C/xbin:$PATH"
 	for lab in "${labels[@]}"; do
 		kernel "$lab"
-		log "$lab: module against $KDIR"
-		ko=$(build_module "$lab" "$KDIR") || die "$lab: module build failed"
-		log "$lab: booting $IMG"
-		rm -f "$C/logs/$lab.log"
-		boot "$lab" "$IMG" "$ko"
+		rm -f "$C/logs/$lab".*.log
+		for suite in $SUITES; do
+			log "$lab: $suite suite, booting $IMG"
+			boot "$lab" "$suite" "$IMG"
+		done
 	done
 	matrix "${labels[@]}"
 }

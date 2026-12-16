@@ -5,16 +5,15 @@
 # monitor-all opened on an already enabled adapter never reaches the driver, and closing it
 # on a disabled adapter tells the driver again).
 #
-#   tests/vm/cec-monitor-all.sh [KERNEL...]   default: ubuntu-5.15 debian-6.12 host debug
+#   tests/vm/cec-monitor-all.sh [KERNEL...]   default: debian-6.12 host
 #
-# For each kernel the b1_* probes of ctl_client.py run three times: with the kernel's own
+# For each kernel the probes of cec_monitor_all.py run three times: with the kernel's own
 # cec.ko ("stock"), with drivers/media/cec/core of the kernel's upstream release built here
 # ("rebuilt", to show the build is not the difference) and with that source plus the patch
-# ("fixed"). The probes drive our module with the fake daemon and, where the kernel has
-# CONFIG_DRM_DISPLAY_DP_AUX_CEC, drm_dp_cec.c (amdgpu, i915, nouveau) through
-# dp-cec-fake. Ubuntu's 5.15 runs stock only: its CEC core is not an upstream release, and
-# it has the regression too (f9222f8ca18b, 5.19, is in 5.10.y, 5.15.y and 6.1.y as well).
-# Uses run.sh's cache and kernels.
+# ("fixed"). The probes drive drm_dp_cec.c (amdgpu, i915, nouveau) through dp-cec-fake, so
+# they need CONFIG_DRM_DISPLAY_DP_AUX_CEC: Debian's 6.12 and the host kernel (Ubuntu's 5.15
+# has the older symbol and the debug kernel lacks it; both are skipped). The regression,
+# f9222f8ca18b (5.19), is in 5.10.y, 5.15.y and 6.1.y as well. Uses run.sh's cache and kernels.
 set -euo pipefail
 # shellcheck source=run.sh
 source "$(dirname "${BASH_SOURCE[0]}")/run.sh"
@@ -67,31 +66,34 @@ dp_ko() { # LABEL KDIR -> path, or nothing without CONFIG_DRM_DISPLAY_DP_AUX_CEC
 	echo "$b/dp-cec-fake.ko"
 }
 
+boot_b1() { # LABEL IMAGE ARGS...
+	vm "$C/logs/b1-$1.b1.log" "$2" "python3 $VM/cec_monitor_all.py --label b1-$1 ${*:3}"
+}
+
 b1_main() {
-	local kernels=("$@") lab tag ko dp ck probes runs=() v
-	[ ${#kernels[@]} -gt 0 ] || kernels=(ubuntu-5.15 debian-6.12 host debug)
+	local kernels=("$@") lab tag dp ck runs=() v
+	[ ${#kernels[@]} -gt 0 ] || kernels=(debian-6.12 host)
 	mkdir -p "$C/logs"
 	tools
 	export PATH="$C/bin:$C/venv/bin:$C/xbin:$PATH"
 	for lab in "${kernels[@]}"; do
 		kernel "$lab"
-		ko=$(build_module "$lab" "$KDIR") || die "$lab: module build failed"
 		dp=$(dp_ko "$lab" "$KDIR") || die "$lab: dp-cec-fake build failed"
-		probes="b1_late_monitor b1_close_hpd_low"
-		[ -n "$dp" ] && probes+=" b1_dp_late_monitor b1_dp_close_hpd_low"
+		if [ -z "$dp" ]; then
+			log "$lab: no CONFIG_DRM_DISPLAY_DP_AUX_CEC, skipped"
+			continue
+		fi
 		tag=$(upstream_tag "$lab")
 		for v in stock rebuilt fixed; do
 			[ "$v" = stock ] || [ -n "$tag" ] || continue
-			local args=(--only "$probes")
-			[ -n "$dp" ] && args+=(--dp-ko "$dp")
+			local args=(--dp-ko "$dp")
 			if [ "$v" != stock ]; then
 				ck=$(cec_ko "$lab" "$tag" "$KDIR" "$v") || die "$lab: cec.ko ($v) build failed"
 				args+=(--cec-ko "$ck")
 			fi
 			log "$lab: $v cec.ko"
-			rm -f "$C/logs/$lab-$v.log"
-			CYCLES=0 boot "$lab-$v" "$IMG" "$ko" "${args[@]}"
-			runs+=("$lab-$v")
+			boot_b1 "$lab-$v" "$IMG" "${args[@]}"
+			runs+=("b1-$lab-$v")
 		done
 	done
 	matrix "${runs[@]}" || true
