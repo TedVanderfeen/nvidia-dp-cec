@@ -146,13 +146,14 @@ git history. File-level detail:
      lacks (ioctls, pty, inotify, `sd_notify`, signal masks) is hand-written
      in `daemon/src/sys.rs`, the only `extern "C"` block. At runtime nothing
      beyond the C library (glibc and `libgcc_s` dynamically), no libsystemd.
-   - SteamOS gets a static musl binary (`make static`), built in Valve's
-     toolchain (D48); target environments include read-only-rootfs distros
-     without a toolchain.
+   - Releases ship one static musl binary for every system (`make dist`,
+     built by `.github/workflows/release.yml` with a pinned Rust); a source
+     install on SteamOS builds it in Valve's toolchain (D48). Target
+     environments include read-only-rootfs distros without a toolchain.
    - Development uses pixi (`pixi.toml`, conda-forge) for the everyday
      checks. Binaries pixi builds carry an RPATH into `.pixi/` and are for
-     development only; release builds (`makepkg`, `steamos/build.sh`) never
-     use pixi.
+     development only; release builds (`make dist`, `makepkg`,
+     `steamos/build.sh`) never use pixi.
 8. **Keep responsibilities clean.**
    - The CEC protocol (logical-address claiming, core messages, retries,
      timing) belongs to `drivers/media/cec`, `pulse8-cec` and the adapter's

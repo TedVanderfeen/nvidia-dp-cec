@@ -24,8 +24,11 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned to the Rust that pixi.lock gives CI, so a release is reproducible from its tag
       - name: Toolchain
-        run: rustup target add x86_64-unknown-linux-musl
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+          rustup default 1.100.1
       - name: make test
         run: make test
       - name: make dist

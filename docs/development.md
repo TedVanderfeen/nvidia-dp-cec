@@ -787,7 +787,7 @@ follows `HEAD`. It stays a source build.
 
 A release is a tag `vX.Y.Z` pushed to GitHub: `.github/workflows/release.yml`
 runs `make test` and `make dist VERSION=<tag>` on `ubuntu-latest` (rustup's
-stable Rust and musl target) and publishes the two files of `dist/` as the
+Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and publishes the two files of `dist/` as the
 release of that tag with `gh release create --generate-notes`, a
 prerelease for `v0.*`. While the repository is public it also attests their
 build provenance (`actions/attest-build-provenance`; `gh attestation verify
