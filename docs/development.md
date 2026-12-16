@@ -345,7 +345,7 @@ send.
 
 ### The daemon
 
-`daemon/` is a cargo crate, `nvidia-dp-cecd`: stable Rust (1.82 or newer,
+`daemon/` is a cargo crate, `nvidia-dp-cecd`: stable Rust (1.81 or newer,
 the workspace's `rust-version`), edition 2021, no dependencies. The holder,
 the daemon and the engine ([below](#the-engine)) are one binary crate; the
 host tests include its files by `#[path]`.
@@ -448,8 +448,7 @@ The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 |`edid.rs`|Physical address and manufacturer from the EDID|
 |`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 5 s safety poll that also checks the tunneling control and mask (1 s without IRQ events), a check at once after an RM hotplug event or a resume, a 5 s rescan, a 2 s transmit timeout, which GPUs' adapters an IRQ polls, and coalescing|
 |`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
-|`attach.rs`|Which of the GPUs RM lists (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`) to set up, each tried once, and what to log while none has a display|
-|`rm/`|`RmCall`, `RmClient`, the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs)|
+|`rm/`|`RmCall`, `RmClient` (with the GPUs card info lists, `Card`), the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs with a display, set up once at the start)|
 |`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the inputs from the event loop|
 
 The engine reports raw facts to a `CecPort`: each CEC-capable display it
@@ -477,8 +476,6 @@ The engine is generic, not `dyn`: the daemon instantiates it once.
 
 - The daemon build is the dead-code check: an item the daemon doesn't use
   fails `make`.
-- Large types (`Engine` about 15 KiB, `Session` about 3 KiB) are built in
-  place with `init_at` into a `Box::new_uninit`, never on the stack.
 - No panics in normal paths: slices are bounded and indexes checked with
   `get`. Every `unsafe` has a `// SAFETY:` comment.
 
@@ -538,7 +535,7 @@ make clean            # build/ and target/
 
 `make` runs `cargo build --release --locked --offline -p nvidia-dp-cecd` and
 copies the binary to `build/` (`CARGO` and `CARGO_TARGET_DIR` are honoured).
-It needs Rust 1.82 or newer and no network: there are no dependencies.
+It needs Rust 1.81 or newer and no network: there are no dependencies.
 `make static` builds for `$(uname -m)-unknown-linux-musl`, which links
 statically by default; the static binary copies to any distribution as a
 single file. SteamOS gets it; Arch's package uses the dynamic one (glibc and
@@ -615,7 +612,7 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   physical addresses, the holder's `F` retried with one log line, the
   unregister delay;
 - the AUX layer, the tunneling registers, DPCD, EDID, pump timing, the scan
-  cache, GPU attach, RM discovery (`test_rm_gpu.rs`), whole engine runs
+  cache, GPU set-up and RM discovery (`test_rm_gpu.rs`), whole engine runs
   (`test_engine.rs`), the sysfs connector lookup on temporary trees
   (`test_drm.rs`), the RM event and node-wait logic (`test_nvctl.rs`), the
   `EINTR` and resume rules and the holder's unprivileged platform calls (pty,

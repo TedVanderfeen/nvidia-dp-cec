@@ -4,8 +4,8 @@
 //! EDID cache and the AUX channel ([`GpuAux`]). Set up and owned by
 //! [`super::session::Session`].
 //!
-//! Every RM call goes through the GPU's own call path (`RmClient::Gpu`: the kernel's per-GPU
-//! stack, the daemon's fd), one call per transaction (AGENTS.md rule 2).
+//! Every RM call goes through the GPU's own call path (`RmClient::Gpu`: the daemon's
+//! `/dev/nvidiaN`, registered with the control fd), one call per transaction (AGENTS.md rule 2).
 
 use super::abi::{self, RmParams, SystemCtrl, NV_OK};
 use super::{EventKind, RmCall, RmClient};
@@ -31,8 +31,6 @@ pub(crate) struct Gpu<R: RmClient> {
     h_subdev: u32,
     /// False when the device object belongs to another GPU of the same RM device (SLI).
     owns_device: bool,
-    dp_irq: Option<R::EventKeep>,
-    hotplug: Option<R::EventKeep>,
     /// Handle of the DP IRQ event object; 0: not armed. OS events carry it (`NvUnixEvent.hObject`,
     /// design §9), so it names this GPU.
     h_dp_irq_event: u32,
@@ -40,7 +38,7 @@ pub(crate) struct Gpu<R: RmClient> {
     h_hotplug_event: u32,
 }
 
-/// What `GET_ID_INFO_V2` and `GET_PCI_INFO` told about a GPU before it is opened.
+/// What the card info and `GET_ID_INFO_V2` told about a GPU before it is opened.
 pub(super) struct GpuInfo {
     pub(super) gpu_id: u32,
     pub(super) index: usize,
@@ -65,8 +63,6 @@ impl<R: RmClient> Gpu<R> {
             h_disp: 0,
             h_subdev: 0,
             owns_device: false,
-            dp_irq: None,
-            hotplug: None,
             h_dp_irq_event: 0,
             h_hotplug_event: 0,
         }
@@ -91,7 +87,7 @@ impl<R: RmClient> Gpu<R> {
     /// Whether the DP IRQ and hotplug events are armed. Without DP IRQ the caller has to poll
     /// (D17); without hotplug, rescan periodically.
     pub(crate) fn events_armed(&self) -> (bool, bool) {
-        (self.dp_irq.is_some(), self.hotplug.is_some())
+        (self.h_dp_irq_event != 0, self.h_hotplug_event != 0)
     }
 
     /// Whether `h_object` is the handle of this GPU's armed DP IRQ or hotplug event object.
@@ -260,8 +256,7 @@ impl<R: RmClient> Gpu<R> {
             let mut dev = abi::Nv0080AllocParams::zeroed();
             dev.device_id = self.device_instance;
             dev.h_client_share = h_client;
-            // SAFETY: not an event class; plain parameters.
-            let h = unsafe { self.call.alloc(h_client, abi::NV01_DEVICE_0, Some(&mut dev)) };
+            let h = self.call.alloc(h_client, abi::NV01_DEVICE_0, Some(&mut dev));
             self.h_device = h.map_err(|st| {
                 host.log(
                     Level::Warn,
@@ -269,8 +264,7 @@ impl<R: RmClient> Gpu<R> {
                 );
             })?;
             self.owns_device = true;
-            // SAFETY: not an event class; no parameters.
-            let h = unsafe { self.call.alloc::<abi::Nv2080AllocParams>(self.h_device, abi::NV04_DISPLAY_COMMON, None) };
+            let h = self.call.alloc::<abi::Nv2080AllocParams>(self.h_device, abi::NV04_DISPLAY_COMMON, None);
             match h {
                 Ok(h) => self.h_disp = h,
                 Err(st) => {
@@ -280,8 +274,7 @@ impl<R: RmClient> Gpu<R> {
             }
         }
         let mut sub = abi::Nv2080AllocParams { sub_device_id: self.sub_device_instance };
-        // SAFETY: not an event class; plain parameters.
-        let h = unsafe { self.call.alloc(self.h_device, abi::NV20_SUBDEVICE_0, Some(&mut sub)) };
+        let h = self.call.alloc(self.h_device, abi::NV20_SUBDEVICE_0, Some(&mut sub));
         self.h_subdev = h.map_err(|st| {
             host.log(
                 Level::Warn,
@@ -293,18 +286,12 @@ impl<R: RmClient> Gpu<R> {
 
     /// Arms the DP IRQ and hotplug events; a failure leaves that event unarmed.
     pub(super) fn arm_events<H: Host>(&mut self, rm: &R, host: &H) {
-        if let Some((keep, h)) = self.arm_event(rm, EventKind::DpIrq, host) {
-            self.dp_irq = Some(keep);
-            self.h_dp_irq_event = h;
-        }
-        if let Some((keep, h)) = self.arm_event(rm, EventKind::Hotplug, host) {
-            self.hotplug = Some(keep);
-            self.h_hotplug_event = h;
-        }
+        self.h_dp_irq_event = self.arm_event(rm, EventKind::DpIrq, host).unwrap_or(0);
+        self.h_hotplug_event = self.arm_event(rm, EventKind::Hotplug, host).unwrap_or(0);
     }
 
-    /// The armed event object's keep and handle.
-    fn arm_event<H: Host>(&self, rm: &R, kind: EventKind, host: &H) -> Option<(R::EventKeep, u32)> {
+    /// The armed event object's handle.
+    fn arm_event<H: Host>(&self, rm: &R, kind: EventKind, host: &H) -> Option<u32> {
         let notify_index = kind.notify_index();
         let target = rm.event_target(self.index, kind)?;
         let h_client = self.call.h_client();
@@ -315,10 +302,7 @@ impl<R: RmClient> Gpu<R> {
             notify_index,
             data: target.data,
         };
-        // SAFETY: `target.keep` (what `data` points to) is kept in this `Gpu` until it drops,
-        // which is after the event object is freed: with the client (`Session`'s drop) or with
-        // the subdevice (`Gpu::release`), or below.
-        let h_event = match unsafe { self.call.alloc(self.h_subdev, target.class, Some(&mut ev)) } {
+        let h_event = match self.call.alloc(self.h_subdev, target.class, Some(&mut ev)) {
             Ok(h) => h,
             Err(st) => {
                 host.log(
@@ -340,12 +324,12 @@ impl<R: RmClient> Gpu<R> {
             self.call.free(self.h_subdev, h_event);
             return None;
         }
-        Some((target.keep, h_event))
+        Some(h_event)
     }
 
-    /// Frees this GPU's own objects and closes it (set-up failure; the session's drop frees the
-    /// client instead).
-    pub(super) fn release(&mut self, rm: &R) {
+    /// Frees this GPU's own objects and closes it, its call path dropping (set-up failure; the
+    /// session's drop frees the client instead).
+    pub(super) fn release(self) {
         if self.h_subdev != 0 {
             self.call.free(self.h_device, self.h_subdev);
         }
@@ -353,7 +337,6 @@ impl<R: RmClient> Gpu<R> {
             // Frees the display object with it.
             self.call.free(self.call.h_client(), self.h_device);
         }
-        rm.close_gpu(self.gpu_id);
     }
 }
 

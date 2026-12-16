@@ -134,8 +134,8 @@ pub(crate) struct Pump {
 }
 
 impl Pump {
-    /// `events_armed`: the DP IRQ notification could be armed (F16). The first
-    /// [`Pump::begin`] scans, polls and checks.
+    /// `events_armed`: the DP IRQ notification could be armed on every GPU
+    /// (F16). The first [`Pump::begin`] scans, polls and checks.
     pub(crate) const fn new(events_armed: bool) -> Self {
         Pump {
             irq_mode: events_armed,
@@ -152,12 +152,6 @@ impl Pump {
     /// to polling every [`POLL_MS`]).
     pub(crate) const fn irq_mode(&self) -> bool {
         self.irq_mode
-    }
-
-    /// A GPU set up after [`Pump::new`] could not arm its DP IRQ notification:
-    /// poll every [`POLL_MS`] from now on, as without events.
-    pub(crate) fn events_unavailable(&mut self) {
-        self.irq_mode = false;
     }
 
     /// Rescan at the next [`Pump::begin`] (a rescan the daemon asks for).

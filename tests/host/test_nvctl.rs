@@ -8,7 +8,7 @@ use std::io;
 
 use crate::fake::FakeHost;
 use crate::nvctl::{Drained, NodeWait, NODE_RETRY_MS, NODE_WAIT_MS};
-use crate::attach::MAX_GPUS;
+use crate::rm::MAX_GPUS;
 use crate::host::{Clock, Level};
 use crate::rm::abi::{NV2080_NOTIFIERS_DP_IRQ, NV2080_NOTIFIERS_HOTPLUG};
 

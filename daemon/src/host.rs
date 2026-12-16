@@ -48,14 +48,14 @@ pub(crate) trait Host: Clock {
     fn log_enabled(&self, level: Level) -> bool;
 }
 
-/// PCI address of a GPU, as the daemon's DRM connector lookup matches it (the `device` link of
-/// `/sys/class/drm/cardN`) and the holder's port key names it.
+/// PCI address of a GPU, from the driver's card info (`NV_ESC_CARD_INFO`), as the daemon's DRM
+/// connector lookup matches it (the `device` link of `/sys/class/drm/cardN`) and the holder's
+/// port key names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PciAddr {
     pub(crate) domain: u32,
     pub(crate) bus: u32,
-    /// `PCI_DEVFN(slot, 0)`: RM reports domain, bus and slot only (`NV0000_CTRL_GPU_GET_PCI_INFO`),
-    /// and NVIDIA GPUs are function 0 (nvkms prints them the same way).
+    /// `PCI_DEVFN(slot, function)`.
     pub(crate) devfn: u32,
 }
 

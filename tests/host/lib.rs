@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Host unit tests of the daemon's files, included with `#[path]` at the
-//! module paths the daemon has: the engine, `pump.rs`, `scan.rs`, `attach.rs`,
+//! module paths the daemon has: the engine, `pump.rs`, `scan.rs`,
 //! AUX, tunnelling, EDID and `rm/`, `discover.rs`, `registry.rs`, `drm.rs`,
 //! `version.rs` and `cmd.rs`, plus the pure parts of `sys.rs`, `nvctl.rs` and
 //! `host.rs` (the rest of those three is compiled but not run:
@@ -15,8 +15,6 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-#[path = "../../daemon/src/attach.rs"]
-mod attach;
 #[path = "../../daemon/src/aux.rs"]
 mod aux;
 #[path = "../../daemon/src/dpcd.rs"]
@@ -84,8 +82,6 @@ mod fake_port;
 mod fake_registrar;
 #[cfg(test)]
 mod fake_rm;
-#[cfg(test)]
-mod test_attach;
 #[cfg(test)]
 mod test_aux;
 #[cfg(test)]

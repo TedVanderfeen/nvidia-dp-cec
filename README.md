@@ -50,7 +50,7 @@ How the parts fit together: [`docs/development.md`](docs/development.md#architec
 |NVIDIA driver|535 or newer, open or closed kernel modules. The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
 |systemd|Both services are systemd units. systemd 254 or newer for the daemon's growing restart delay; older versions retry every 2 s|
-|Build|Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds it itself, with Valve's packages|
+|Build|Rust 1.81 or newer and cargo, with no external crates. On SteamOS the installer builds it itself, with Valve's packages|
 
 Both services run as root under hardened systemd units (`CAP_SYS_ADMIN`
 only): the NVIDIA driver allows DisplayPort AUX access only to root, and

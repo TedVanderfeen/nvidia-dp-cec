@@ -43,33 +43,10 @@ use crate::nvctl::{self, IoctlRm, NodeWait, OpenError, RmCalls, NODE_WAIT_MS};
 use crate::port::DaemonPort;
 use crate::registry::DisplayRegistry;
 use crate::rm::session::Session;
-use crate::rm::RmClient;
 use crate::sys::{self, PollFd};
 
 /// How often `-v` logs the RM calls.
 const CALL_LOG_MS: u64 = 60_000;
-
-/// A session of `rm`, built in place on the heap (about 3 KiB with room for every GPU; design
-/// §7.3).
-pub(crate) fn boxed_session<R: RmClient>(rm: R) -> Box<Session<R>> {
-    let mut b = Box::<Session<R>>::new_uninit();
-    // SAFETY: `b` is a valid, aligned, writable `Session<R>` slot; `init_at` initialises it
-    // fully, so `assume_init` is sound.
-    unsafe {
-        Session::init_at(b.as_mut_ptr(), rm);
-        b.assume_init()
-    }
-}
-
-/// An engine built in place on the heap (about 15 KiB; design §7.3).
-pub(crate) fn boxed_engine<R: RmClient>() -> Box<Engine<R>> {
-    let mut b = Box::<Engine<R>>::new_uninit();
-    // SAFETY: as in `boxed_session`: `init_at` initialises the whole slot.
-    unsafe {
-        Engine::init_at(b.as_mut_ptr());
-        b.assume_init()
-    }
-}
 
 /// The root check of every command that opens the RM: the driver allows DisplayPort AUX access
 /// only to root (`RMCTRL_FLAGS_PRIVILEGED`, AGENTS.md rule 6).
@@ -105,17 +82,17 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
         Err(e) if e == OpenError::Stopped || sys::terminated() => return stopped(),
         Err(e) => return e.exit_code(),
     };
-    let session = boxed_session(rm);
-    let mut engine = boxed_engine::<IoctlRm>();
     // `IoctlRm` lists GPUs once at open, so none can appear later; one that isn't usable yet
     // may be after a restart.
-    if engine.attach_gpus(&session, host) == 0 {
+    let session = Session::new(rm, host);
+    if session.gpus().is_empty() {
         if sys::terminated() {
             return stopped();
         }
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display yet"));
         return exit::TRANSIENT;
     }
+    let mut engine = Engine::new(&session, host);
     let link = match HolderLink::connect(Path::new(SOCKET_PATH), HELLO_TIMEOUT) {
         Ok(l) => l,
         Err(e) => {

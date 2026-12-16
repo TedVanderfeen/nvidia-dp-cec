@@ -19,16 +19,6 @@ use crate::rm::RmClient;
 use crate::scan::{GpuDisplays, DISPLAY_BITS};
 use crate::tunnel::{self, Probe, TxResult, CEC_LOG_ADDR_BROADCAST};
 
-/// One GPU the driver lists, usable or not (the daemon: `NV_ESC_CARD_INFO`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Card {
-    pub(crate) gpu_id: u32,
-    /// Shown for a GPU without a session [`Gpu`]; a set-up GPU shows `Gpu::pci`.
-    pub(crate) pci: PciAddr,
-    pub(crate) vendor_id: u16,
-    pub(crate) device_id: u16,
-}
-
 /// The `strerror()` text of an AUX error's errno (glibc).
 pub(crate) fn strerror(e: AuxError) -> &'static str {
     match e {
@@ -61,13 +51,12 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
     })
 }
 
-/// `probe`: every GPU, its connected DisplayPort displays, their adapters, CEC tunnelling and
-/// DRM connector, read-only. `connector` looks up the DRM connector showing an EDID on a GPU (the
-/// daemon: `crate::drm::find_connector`).
+/// `probe`: every GPU the driver lists, its connected DisplayPort displays, their adapters, CEC
+/// tunnelling and DRM connector, read-only. `connector` looks up the DRM connector showing an EDID
+/// on a GPU (the daemon: `crate::drm::find_connector`).
 pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,
-    cards: &[Card],
     s: &Session<R>,
     connector: &dyn Fn(PciAddr, &[u8]) -> Result<Connector, Lookup>,
     host: &H,
@@ -75,12 +64,12 @@ pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     let mut edid_buf = Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed());
     let mut cec = 0u32;
     writeln!(out, "NVIDIA driver {version}")?;
-    for card in cards {
+    for card in s.rm().cards() {
         let gpu = s.gpus().iter().find(|g| g.gpu_id() == card.gpu_id);
         writeln!(
             out,
             "GPU {} [{:04x}:{:04x}]{}",
-            gpu.map_or(card.pci, |g| g.pci()),
+            card.pci,
             card.vendor_id,
             card.device_id,
             if gpu.is_some() { "" } else { " (unavailable)" }

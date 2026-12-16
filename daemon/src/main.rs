@@ -27,8 +27,7 @@
 //!   [`aux`] (chunked AUX reads and writes with retries), [`tunnel`] (the tunnelling registers
 //!   and the per-display probe), [`edid`] (the physical address).
 //! - The engine ([`engine`]): the pump run, the scan and the adapter requests, with its timing
-//!   ([`pump`]), what the scan remembers between scans ([`scan`]) and which GPUs are set up
-//!   ([`attach`]).
+//!   ([`pump`]) and what the scan remembers between scans ([`scan`]).
 //! - RM ([`rm`]): the call paths, the ABI, one GPU and the session; the ioctls are [`nvctl`]'s.
 //! - Platform: [`host`] (clock, logging, address types), [`sys`] (the FFI `std` lacks).
 //!
@@ -38,7 +37,6 @@
 
 #![deny(dead_code)]
 
-mod attach;
 mod aux;
 mod cmd;
 mod discover;
@@ -68,7 +66,6 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use attach::GpuWatch;
 use dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
 use host::{Host, Level, UserHost};
 use nvctl::{IoctlRm, NodeWait};
@@ -195,12 +192,11 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
 
 /// The RM session of the read-only and debug commands: root, the RM without OS events, every GPU
 /// set up. None (logged) when that fails or no GPU is usable.
-fn open_session(host: &UserHost) -> Option<Box<Session<IoctlRm>>> {
+fn open_session(host: &UserHost) -> Option<Session<IoctlRm>> {
     if !run::require_root(host) {
         return None;
     }
-    let session = run::boxed_session(IoctlRm::open(host, false, NodeWait::NONE).ok()?);
-    session.attach(&mut GpuWatch::new(), host);
+    let session = Session::new(IoctlRm::open(host, false, NodeWait::NONE).ok()?, host);
     if session.gpus().is_empty() {
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
         return None;
@@ -220,7 +216,7 @@ fn probe(host: &UserHost) -> u8 {
     };
     let mut out = io::stdout().lock();
     let connector = |pci, edid: &[u8]| drm::find_connector(Path::new(drm::SYSFS_DRM), pci, edid);
-    match cmd::probe(&mut out, s.rm().version(), s.rm().cards(), &s, &connector, host).and_then(|()| out.flush()) {
+    match cmd::probe(&mut out, s.rm().version(), &s, &connector, host).and_then(|()| out.flush()) {
         Ok(()) => 0,
         Err(e) => output_failed(e),
     }

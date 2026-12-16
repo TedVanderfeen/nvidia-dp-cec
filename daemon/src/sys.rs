@@ -90,15 +90,19 @@ const CEC_DQEVENT: u32 = 0xc050_6107;
 /// or the initial state that every open queues.
 pub(crate) const CEC_EVENT_STATE_CHANGE: u32 = 1;
 
-/// The size field of an `_IOC` request (`uapi/asm-generic/ioctl.h`: 14 bits from bit 16).
-const fn ioc_size(req: u32) -> usize {
-    (req >> 16 & 0x3fff) as usize
+/// The size field of an `_IOC` request (`uapi/asm-generic/ioctl.h`: 14 bits from bit 16). A
+/// macro: rustc before 1.89 counts a function used only in `const _` as dead code
+/// (rust-lang/rust#142208), which `#![deny(dead_code)]` would make an error.
+macro_rules! ioc_size {
+    ($req:expr) => {
+        ($req >> 16 & 0x3fff) as usize
+    };
 }
 const _: () = {
-    assert!(ioc_size(TIOCGPTN) == size_of::<u32>());
-    assert!(ioc_size(SPIOCSTYPE) == size_of::<c_ulong>());
-    assert!(ioc_size(CEC_ADAP_S_PHYS_ADDR) == size_of::<u16>());
-    assert!(ioc_size(CEC_DQEVENT) == size_of::<CecEventRaw>());
+    assert!(ioc_size!(TIOCGPTN) == size_of::<u32>());
+    assert!(ioc_size!(SPIOCSTYPE) == size_of::<c_ulong>());
+    assert!(ioc_size!(CEC_ADAP_S_PHYS_ADDR) == size_of::<u16>());
+    assert!(ioc_size!(CEC_DQEVENT) == size_of::<CecEventRaw>());
 };
 
 /// `ioctl`'s request: `unsigned long` in glibc, `int` in musl.

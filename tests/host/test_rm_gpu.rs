@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The RM logic (`daemon/src/rm/gpu.rs`, `daemon/src/rm/session.rs`) over `FakeRm`: GPU set-up as
-//! RM attaches GPUs, the SLI share, set-up and event-arming failures, the GPU an event handle
-//! names (design §9), teardown, display
+//! The RM logic (`daemon/src/rm/gpu.rs`, `daemon/src/rm/session.rs`) over `FakeRm`: GPU set-up of
+//! every GPU the client lists, the SLI share, set-up and event-arming failures, the GPU an event
+//! handle names (design §9), teardown, display
 //! discovery with its RM-call counts per scan (E2d), the RM EDID cache (F10), the AUX packing
 //! with its rule-1/2 guards, and the system control ids per driver branch (§4.3.1, F64).
 
-use crate::fake::FakeHost;
-use crate::fake_rm::*;
-use crate::attach::{GpuWatch, Note};
 use crate::aux::{self, AuxBackend};
 use crate::dpcd::{DP_CEC_TUNNELING_CAPABILITY, DP_CEC_TUNNELING_CONTROL};
+use crate::fake::FakeHost;
+use crate::fake_rm::*;
 use crate::host::{Level, PciAddr};
 use crate::rm::abi::*;
 use crate::rm::session::Session;
-use crate::rm::{parse_major, RmClient};
+use crate::rm::{parse_major, RmClient, MAX_GPUS};
 use crate::scan::GpuDisplays;
 
 /// The system control ids from 555 and before it, as the headers define them (the fake's table).
@@ -38,10 +37,8 @@ fn hdmi(id: u32) -> FakeDisplay {
 }
 
 /// A session with every GPU set up.
-fn attached(rm: &FakeRm, host: &FakeHost) -> Box<Session<FakeRm>> {
-    let s = rm.session();
-    s.attach(&mut GpuWatch::new(), host);
-    s
+fn attached(rm: &FakeRm, host: &FakeHost) -> Session<FakeRm> {
+    rm.session(host)
 }
 
 #[test]
@@ -82,16 +79,13 @@ fn discovery_uses_the_running_branchs_control_ids() {
 }
 
 #[test]
-fn attach_sets_up_a_gpu() {
+fn a_listed_gpu_is_set_up_with_its_card_info_address() {
     let host = FakeHost::new();
     let mut g = FakeGpu::new(0x100, 0, 1);
     g.pci = (2, 0x41, 3);
     let rm = FakeRm::new(620, vec![g]);
-    let s = rm.session();
-    let mut watch = GpuWatch::new();
-    let att = s.attach(&mut watch, &host);
-    assert_eq!(att.added, 0..1);
-    assert_eq!(att.note, Some(Note::Ready));
+    let s = rm.session(&host);
+    assert_eq!(s.gpus().len(), 1);
 
     let gpu = &s.gpus()[0];
     assert_eq!(gpu.gpu_id(), 0x100);
@@ -99,17 +93,17 @@ fn attach_sets_up_a_gpu() {
     assert!(gpu.owns_display());
     assert_eq!(gpu.events_armed(), (true, true));
 
-    // Client controls on the client's path, objects on the GPU's own path.
+    // The one client control on the client's path (no PCI query: card info has the address),
+    // objects on the GPU's own path.
     let calls = rm.calls();
     let gpu_path = Path::Gpu(0x100);
     assert!(matches!(calls[0], Call::Control { path: Path::Client, h_object: H_CLIENT, cmd: NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, status: NV_OK }));
-    assert!(matches!(calls[1], Call::Control { path: Path::Client, h_object: H_CLIENT, cmd: NV0000_CTRL_CMD_GPU_GET_PCI_INFO, status: NV_OK }));
-    assert_eq!(calls[2], Call::OpenGpu(0x100));
-    assert!(matches!(calls[3], Call::Alloc { path, h_parent: H_CLIENT, class: NV01_DEVICE_0, result: Ok(_) } if path == gpu_path));
-    assert!(matches!(calls[4], Call::Alloc { path, class: NV04_DISPLAY_COMMON, result: Ok(_), .. } if path == gpu_path));
-    assert!(matches!(calls[5], Call::Alloc { path, class: NV20_SUBDEVICE_0, result: Ok(_), .. } if path == gpu_path));
-    assert_eq!(calls.len(), 10, "{calls:?}");
-    assert!(calls[6..].iter().all(|c| match c {
+    assert_eq!(calls[1], Call::OpenGpu(0x100));
+    assert!(matches!(calls[2], Call::Alloc { path, h_parent: H_CLIENT, class: NV01_DEVICE_0, result: Ok(_) } if path == gpu_path));
+    assert!(matches!(calls[3], Call::Alloc { path, class: NV04_DISPLAY_COMMON, result: Ok(_), .. } if path == gpu_path));
+    assert!(matches!(calls[4], Call::Alloc { path, class: NV20_SUBDEVICE_0, result: Ok(_), .. } if path == gpu_path));
+    assert_eq!(calls.len(), 9, "{calls:?}");
+    assert!(calls[5..].iter().all(|c| match c {
         Call::Alloc { path, .. } | Call::Control { path, .. } => *path == gpu_path,
         _ => false,
     }));
@@ -126,56 +120,26 @@ fn attach_sets_up_a_gpu() {
         // `data` is what the client named for GPU index 0 (FakeRm::event_target).
         assert_eq!(o.data, u64::from(idx));
     }
-    assert_eq!(rm.keeps.get(), 2);
-
-    // Known GPUs are not set up again.
-    rm.clear_calls();
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (1..1, None));
-    assert!(rm.calls().is_empty());
 }
 
 #[test]
-fn gpus_attached_later_are_set_up_then() {
+fn every_listed_gpu_is_set_up_in_order_up_to_max_gpus() {
     let host = FakeHost::new();
-    let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
-    rm.with(|s| s.attached.clear());
-    let s = rm.session();
-    let mut watch = GpuWatch::new();
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)));
-    assert!(s.gpus().is_empty());
-
-    rm.with(|s| s.attached.push(0x200));
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (0..1, Some(Note::Appeared)));
-    rm.with(|s| s.attached.insert(0, 0x100));
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (1..2, None));
+    let gpus: Vec<FakeGpu> = (0..=MAX_GPUS as u32).map(|i| FakeGpu::new(0x100 * (i + 1), i, i as u8 + 1)).collect();
+    let rm = FakeRm::new(620, gpus);
+    let s = rm.session(&host);
     let ids: Vec<u32> = s.gpus().iter().map(|g| g.gpu_id()).collect();
-    assert_eq!(ids, [0x200, 0x100]);
+    let want: Vec<u32> = (0..MAX_GPUS as u32).map(|i| 0x100 * (i + 1)).collect();
+    assert_eq!(ids, want);
+    // The one beyond MAX_GPUS is never opened.
+    assert!(!rm.calls().contains(&Call::OpenGpu(0x100 * (MAX_GPUS as u32 + 1))));
     // Each GPU's events name its index in `gpus()`.
-    let mut data: Vec<u64> = rm.objects_of(FAKE_EVENT_CLASS).into_iter().map(|(_, o)| o.data).collect();
-    data.sort_unstable();
     let dp = u64::from(NV2080_NOTIFIERS_DP_IRQ);
-    let hp = u64::from(NV2080_NOTIFIERS_HOTPLUG);
-    assert_eq!(data, [hp, dp, 1 << 8 | hp, 1 << 8 | dp]);
-}
-
-#[test]
-fn failed_gpu_listing_is_logged_once_per_run_of_failures() {
-    let host = FakeHost::new();
-    let rm = one_gpu(620, vec![]);
-    rm.with(|s| s.gpu_ids_status = Some(0x65));
-    let s = rm.session();
-    let mut watch = GpuWatch::new();
-    assert_eq!(s.attach(&mut watch, &host).note, Some(Note::CheckFailed));
-    assert_eq!(s.attach(&mut watch, &host).note, None);
-    assert_eq!(host.logs.borrow().len(), 1);
-    assert!(host.logged(Level::Warn, "GET_ATTACHED_IDS failed (status 0x65); retrying at every scan"));
-    rm.with(|s| s.gpu_ids_status = None);
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (0..1, Some(Note::Ready)));
+    for (h, o) in rm.objects_of(FAKE_EVENT_CLASS) {
+        let gi = s.gpu_for_event(h).expect("an armed event names its GPU");
+        assert_eq!(o.data >> 8, gi as u64);
+        assert!(o.data & 0xff == dp || o.data & 0xff == u64::from(NV2080_NOTIFIERS_HOTPLUG));
+    }
 }
 
 #[test]
@@ -187,38 +151,31 @@ fn a_stop_during_open_gpu_logs_nothing_and_tries_no_further_gpu() {
         s.open_refused.push(0x100);
         s.open_refused_with = -crate::rm::EINTR;
     });
-    let s = rm.session();
-    let att = s.attach(&mut GpuWatch::new(), &host);
-    assert_eq!((att.added, att.note), (0..0, None));
-    // No "open_gpu failed", no "skipped", no waiting note: the shell reports the stop.
+    let s = rm.session(&host);
+    assert!(s.gpus().is_empty());
+    // No "open_gpu failed", no "skipped": the shell reports the stop.
     assert!(host.logs.borrow().is_empty(), "{:?}", host.logs.borrow());
     assert!(!rm.calls().contains(&Call::OpenGpu(0x200)));
     assert!(rm.with(|s| s.open.is_empty()));
 }
 
 #[test]
-fn gpu_without_display_is_closed_and_not_tried_again() {
+fn gpu_without_display_is_closed() {
     let host = FakeHost::new();
     let mut g = FakeGpu::new(0x100, 0, 1);
     g.has_display = false;
-    let rm = FakeRm::new(620, vec![g]);
-    let s = rm.session();
-    let mut watch = GpuWatch::new();
-    let att = s.attach(&mut watch, &host);
-    assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)));
+    let rm = FakeRm::new(620, vec![g, FakeGpu::new(0x200, 1, 2)]);
+    let s = rm.session(&host);
+    assert_eq!(s.gpus().iter().map(|g| g.gpu_id()).collect::<Vec<_>>(), [0x200]);
     assert!(host.logged(Level::Info, &format!("GPU 0x100: no display (status {NV_ERR_NOT_SUPPORTED:#x})")));
-    assert!(rm.with(|s| s.objects.is_empty() && s.open.is_empty()));
-    assert_eq!(rm.calls().last(), Some(&Call::CloseGpu(0x100)));
-    rm.clear_calls();
-    s.attach(&mut watch, &host);
-    assert!(rm.calls().is_empty());
+    assert!(rm.calls().contains(&Call::CloseGpu(0x100)));
+    assert!(rm.with(|s| s.open == [0x200]));
 }
 
 #[test]
 fn set_up_failures_skip_the_gpu_and_release_it() {
-    let cases: [(&dyn Fn(&FakeRm), &str); 5] = [
+    let cases: [(&dyn Fn(&FakeRm), &str); 4] = [
         (&|rm| rm.fail(Op::Control(NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2), 0x1f), "GPU 0x100: GET_ID_INFO_V2 failed (status 0x1f)"),
-        (&|rm| rm.fail(Op::Control(NV0000_CTRL_CMD_GPU_GET_PCI_INFO), 0x1f), "GPU 0x100: GET_PCI_INFO failed (status 0x1f)"),
         (&|rm| rm.with(|s| s.open_refused.push(0x100)), &format!("GPU 0x100: open_gpu failed ({OPEN_GPU_ERR})")),
         (&|rm| rm.fail(Op::Alloc(NV01_DEVICE_0), 0x1f), "GPU 0x100: device allocation failed (status 0x1f)"),
         (&|rm| rm.fail(Op::Alloc(NV20_SUBDEVICE_0), 0x1f), "GPU 0x100: subdevice allocation failed (status 0x1f)"),
@@ -227,18 +184,12 @@ fn set_up_failures_skip_the_gpu_and_release_it() {
         let host = FakeHost::new();
         let rm = one_gpu(620, vec![FakeDisplay::dp(0x100)]);
         inject(&rm);
-        let s = rm.session();
-        let mut watch = GpuWatch::new();
-        let att = s.attach(&mut watch, &host);
-        assert_eq!((att.added, att.note), (0..0, Some(Note::Waiting)), "{msg}");
+        let s = rm.session(&host);
+        assert!(s.gpus().is_empty(), "{msg}");
         assert!(host.logged(Level::Warn, msg), "{msg}: {:?}", host.logs.borrow());
         assert!(host.logged(Level::Warn, "GPU 0x100: skipped"), "{msg}");
-        // Nothing stays allocated or open; the GPU is not tried again.
+        // Nothing stays allocated or open.
         assert!(rm.with(|s| s.objects.is_empty() && s.open.is_empty()), "{msg}");
-        assert_eq!(rm.keeps.get(), 0);
-        rm.clear_calls();
-        s.attach(&mut watch, &host);
-        assert!(rm.calls().is_empty(), "{msg}");
     }
 }
 
@@ -281,7 +232,6 @@ fn event_arming_failures_leave_that_event_unarmed() {
     assert_eq!(s.gpus()[0].events_armed(), (false, false));
     assert!(host.logged(Level::Warn, &format!("GPU 0x100: event {NV2080_NOTIFIERS_DP_IRQ} allocation failed (status 0x1f)")));
     assert!(host.logged(Level::Warn, &format!("GPU 0x100: event {NV2080_NOTIFIERS_HOTPLUG} allocation failed (status 0x1f)")));
-    assert_eq!(rm.keeps.get(), 0);
 
     // RM refuses SET_NOTIFICATION: the event object is freed again.
     let host = FakeHost::new();
@@ -291,7 +241,6 @@ fn event_arming_failures_leave_that_event_unarmed() {
     assert_eq!(s.gpus()[0].events_armed(), (false, false));
     assert!(host.logged(Level::Warn, &format!("GPU 0x100: enabling event {NV2080_NOTIFIERS_DP_IRQ} failed (status 0x1f)")));
     assert!(rm.objects_of(FAKE_EVENT_CLASS).is_empty());
-    assert_eq!(rm.keeps.get(), 0);
     // The GPU itself is usable.
     rm.heal(Op::Control(NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION));
     assert_eq!(s.gpus()[0].connected_dp_displays(&mut GpuDisplays::new(), &host), Ok(0));
@@ -341,7 +290,6 @@ fn drop_frees_the_client_then_closes_every_gpu() {
     let host = FakeHost::new();
     let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
     let s = attached(&rm, &host);
-    assert_eq!(rm.keeps.get(), 4);
     rm.clear_calls();
     drop(s);
     assert_eq!(
@@ -353,7 +301,6 @@ fn drop_frees_the_client_then_closes_every_gpu() {
         ]
     );
     assert!(rm.with(|s| s.client_freed && s.open.is_empty()));
-    assert_eq!(rm.keeps.get(), 0);
 }
 
 #[test]

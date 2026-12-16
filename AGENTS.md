@@ -73,7 +73,7 @@ invariants:
 |Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is Ubuntu 22.04's 5.15, the oldest kernel `make vmtest` runs (design §9.1)|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
 |systemd|254 for the daemon unit's `RestartSteps=`/`RestartMaxDelaySec=` (older versions skip them and retry every 2 s); Ubuntu 22.04's 249 is the oldest the units target|
-|Toolchain|Rust 1.82 (the workspace's `rust-version`, `Cargo.toml`, for both crates)|
+|Toolchain|Rust 1.81 (the workspace's `rust-version`, `Cargo.toml`, for both crates: the oldest rustc the build and host tests were run with)|
 
 ## Layout
 

@@ -380,7 +380,7 @@ RM calls per minute. Remove the drop-in afterwards.
 A working install needs:
 
 - a kernel with `serport` and `pulse8-cec` ([Requirements](../README.md#requirements));
-- the daemon (Rust 1.82 or newer; `make static` builds a single static
+- the daemon (Rust 1.81 or newer; `make static` builds a single static
   binary that runs on any distribution);
 - `packaging/nvidia-dp-cec-holder.service` and
   `packaging/nvidia-dp-cecd.service`, with the binary's path filled in for

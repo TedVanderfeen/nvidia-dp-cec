@@ -21,17 +21,17 @@
 //! is armed (`subdevice_ctrl_event_kernel.c`, `NV_ERR_INVALID_STATE`).
 
 use std::any::type_name;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::mem::{size_of, MaybeUninit};
+use std::mem::size_of;
 use std::rc::Rc;
 
-use crate::fake::Fake;
-use crate::attach::MAX_GPUS;
 use crate::aux::AuxBackend;
+use crate::fake::Fake;
+use crate::host::{Host, PciAddr};
 use crate::rm::abi::*;
 use crate::rm::session::Session;
-use crate::rm::{EventKind, EventTarget, RmCall, RmClient};
+use crate::rm::{Card, EventKind, EventTarget, RmCall, RmClient};
 
 /// The fake client's handle.
 pub(crate) const H_CLIENT: u32 = 0xc1d0_0001;
@@ -87,8 +87,10 @@ pub(crate) struct FakeGpu {
     /// `GET_ID_INFO_V2`; GPUs with the same device instance share one RM device (SLI).
     pub(crate) device_instance: u32,
     pub(crate) sub_device_instance: u32,
-    /// `GET_PCI_INFO`: domain, bus, slot.
-    pub(crate) pci: (u32, u16, u16),
+    /// Card info: domain, bus, slot (function 0).
+    pub(crate) pci: (u32, u8, u8),
+    /// Card info: PCI device id (vendor 0x10de).
+    pub(crate) device_id: u16,
     /// False: RM refuses `NV04_DISPLAY_COMMON` under its device (`NV_ERR_NOT_SUPPORTED`).
     pub(crate) has_display: bool,
     pub(crate) displays: Vec<FakeDisplay>,
@@ -97,15 +99,23 @@ pub(crate) struct FakeGpu {
 impl FakeGpu {
     /// GPU `gpu_id` alone on device `device_instance`, at `0000:<bus>:00.0`, with a display
     /// engine and no displays.
-    pub(crate) fn new(gpu_id: u32, device_instance: u32, bus: u16) -> Self {
-        FakeGpu { gpu_id, device_instance, sub_device_instance: 0, pci: (0, bus, 0), has_display: true, displays: Vec::new() }
+    pub(crate) fn new(gpu_id: u32, device_instance: u32, bus: u8) -> Self {
+        FakeGpu {
+            gpu_id,
+            device_instance,
+            sub_device_instance: 0,
+            pci: (0, bus, 0),
+            device_id: 0x2684,
+            has_display: true,
+            displays: Vec::new(),
+        }
     }
 }
 
 /// Which call path a call came through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path {
-    /// The [`FakeRm`] itself (kernel: the client stack).
+    /// The [`FakeRm`] itself (the daemon: `/dev/nvidiactl`).
     Client,
     /// An opened GPU's call path ([`FakeGpuCall`]), by RM GPU id.
     Gpu(u32),
@@ -118,6 +128,7 @@ pub(crate) enum Call {
     Alloc { path: Path, h_parent: u32, class: u32, result: Result<u32, u32> },
     Free { path: Path, h_parent: u32, h_object: u32, status: u32 },
     OpenGpu(u32),
+    /// A GPU's call path dropped (the daemon: its `/dev/nvidiaN` closed).
     CloseGpu(u32),
 }
 
@@ -150,10 +161,6 @@ pub(crate) enum Op {
 pub(crate) struct State {
     pub(crate) major: u32,
     pub(crate) gpus: Vec<FakeGpu>,
-    /// What `gpu_ids` lists (GPUs attach later than they exist, D21).
-    pub(crate) attached: Vec<u32>,
-    /// `gpu_ids` fails with this status.
-    pub(crate) gpu_ids_status: Option<u32>,
     /// `open_gpu` refuses these GPU ids.
     pub(crate) open_refused: Vec<u32>,
     /// The negative errno `open_gpu` refuses with (default [`OPEN_GPU_ERR`]).
@@ -177,35 +184,43 @@ pub(crate) struct State {
 #[derive(Clone)]
 pub(crate) struct FakeRm {
     pub(crate) state: Rc<RefCell<State>>,
-    /// Live [`FakeKeep`]s (event objects' kept data not yet dropped).
-    pub(crate) keeps: Rc<Cell<u32>>,
+    /// What `cards` lists: every GPU, as `FakeRm::new` got them.
+    cards: Rc<[Card]>,
 }
 
-/// The call path of one opened GPU (`RmClient::Gpu`).
+/// The call path of one opened GPU (`RmClient::Gpu`); its drop closes the GPU, as the daemon's
+/// `/dev/nvidiaN` file does.
 pub(crate) struct FakeGpuCall {
     rm: FakeRm,
     gpu_id: u32,
 }
 
-/// What an event object keeps alive (`RmClient::EventKeep`); counts itself in [`FakeRm::keeps`].
-pub(crate) struct FakeKeep(Rc<Cell<u32>>);
-
-impl Drop for FakeKeep {
+impl Drop for FakeGpuCall {
     fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
+        let mut s = self.rm.state.borrow_mut();
+        s.calls.push(Call::CloseGpu(self.gpu_id));
+        let i = s.open.iter().position(|&g| g == self.gpu_id).expect("an opened GPU is open");
+        s.open.remove(i);
     }
 }
 
 impl FakeRm {
-    /// A client of driver major `major` with these GPUs, all attached.
+    /// A client of driver major `major` with these GPUs, all listed.
     pub(crate) fn new(major: u32, gpus: Vec<FakeGpu>) -> Self {
-        let attached = gpus.iter().map(|g| g.gpu_id).collect();
+        let cards = gpus
+            .iter()
+            .map(|g| Card {
+                gpu_id: g.gpu_id,
+                pci: PciAddr { domain: g.pci.0, bus: u32::from(g.pci.1), devfn: u32::from(g.pci.2) << 3 },
+                vendor_id: 0x10de,
+                device_id: g.device_id,
+            })
+            .collect();
         FakeRm {
+            cards,
             state: Rc::new(RefCell::new(State {
                 major,
                 gpus,
-                attached,
-                gpu_ids_status: None,
                 open_refused: Vec::new(),
                 open_refused_with: OPEN_GPU_ERR,
                 open: Vec::new(),
@@ -218,20 +233,12 @@ impl FakeRm {
                 next_handle: 0xcaf0_0001,
                 in_call: false,
             })),
-            keeps: Rc::new(Cell::new(0)),
         }
     }
 
-    /// A session of this client with no GPU set up yet, built in place as the shells do (design
-    /// §7.3).
-    pub(crate) fn session(&self) -> Box<Session<FakeRm>> {
-        let mut b: Box<MaybeUninit<Session<FakeRm>>> = Box::new(MaybeUninit::uninit());
-        // SAFETY: `b` is room for one session; `init_at` initialises all of it, so the cast box
-        // owns an initialised value.
-        unsafe {
-            Session::init_at(b.as_mut_ptr(), self.clone());
-            Box::from_raw(Box::into_raw(b).cast::<Session<FakeRm>>())
-        }
+    /// A session of this client, with every GPU set up (`Session::new`), logging to `host`.
+    pub(crate) fn session<H: Host>(&self, host: &H) -> Session<FakeRm> {
+        Session::new(self.clone(), host)
     }
 
     /// Mutable access to the state, e.g. to plug a display or script a DPCD.
@@ -368,12 +375,6 @@ impl State {
                 let Some(g) = self.gpu_by_id(p.gpu_id) else { return NV_ERR_INVALID_ARGUMENT };
                 p.device_instance = g.device_instance;
                 p.sub_device_instance = g.sub_device_instance;
-                NV_OK
-            }
-            NV0000_CTRL_CMD_GPU_GET_PCI_INFO if h_object == H_CLIENT => {
-                let p: &mut Nv0000CtrlGpuGetPciInfoParams = cast(params);
-                let Some(g) = self.gpu_by_id(p.gpu_id) else { return NV_ERR_INVALID_ARGUMENT };
-                (p.domain, p.bus, p.slot) = g.pci;
                 NV_OK
             }
             c if c == get_supported => {
@@ -545,7 +546,7 @@ impl RmCall for FakeRm {
         self.do_control(Path::Client, h_object, cmd, params)
     }
 
-    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+    fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
         self.do_alloc(Path::Client, h_parent, class, params)
     }
 
@@ -563,7 +564,7 @@ impl RmCall for FakeGpuCall {
         self.rm.do_control(Path::Gpu(self.gpu_id), h_object, cmd, params)
     }
 
-    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+    fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
         self.rm.do_alloc(Path::Gpu(self.gpu_id), h_parent, class, params)
     }
 
@@ -574,20 +575,13 @@ impl RmCall for FakeGpuCall {
 
 impl RmClient for FakeRm {
     type Gpu = FakeGpuCall;
-    type EventKeep = FakeKeep;
 
     fn driver_major(&self) -> u32 {
         self.state.borrow().major
     }
 
-    fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> Result<usize, u32> {
-        let s = self.state.borrow();
-        if let Some(st) = s.gpu_ids_status {
-            return Err(st);
-        }
-        let n = s.attached.len().min(MAX_GPUS);
-        out[..n].copy_from_slice(&s.attached[..n]);
-        Ok(n)
+    fn cards(&self) -> &[Card] {
+        &self.cards
     }
 
     fn open_gpu(&self, gpu_id: u32) -> Result<FakeGpuCall, i32> {
@@ -604,18 +598,10 @@ impl RmClient for FakeRm {
         Ok(FakeGpuCall { rm: self.clone(), gpu_id })
     }
 
-    fn close_gpu(&self, gpu_id: u32) {
-        let mut s = self.state.borrow_mut();
-        s.calls.push(Call::CloseGpu(gpu_id));
-        let i = s.open.iter().position(|&g| g == gpu_id).unwrap_or_else(|| panic!("GPU {gpu_id:#x} closed but not open"));
-        s.open.remove(i);
-    }
-
-    fn event_target(&self, gpu: usize, kind: EventKind) -> Option<EventTarget<FakeKeep>> {
+    fn event_target(&self, gpu: usize, kind: EventKind) -> Option<EventTarget> {
         if self.state.borrow().no_events.contains(&(gpu, kind)) {
             return None;
         }
-        self.keeps.set(self.keeps.get() + 1);
-        Some(EventTarget { class: FAKE_EVENT_CLASS, data: (gpu as u64) << 8 | u64::from(kind.notify_index()), keep: FakeKeep(self.keeps.clone()) })
+        Some(EventTarget { class: FAKE_EVENT_CLASS, data: (gpu as u64) << 8 | u64::from(kind.notify_index()) })
     }
 }

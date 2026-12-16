@@ -116,8 +116,7 @@ pub(crate) const NV04_DISPLAY_COMMON: u32 = 0x0000_0073;
 pub(crate) const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
 
 /// `NV0005_ALLOC_PARAMETERS` (class/cl0005.h): an event object. `data` is what the event class
-/// needs: the address of the kernel callback struct (`NV01_EVENT_KERNEL_CALLBACK_EX`) or the
-/// file descriptor to notify (`NV01_EVENT_OS_EVENT`).
+/// needs: for `NV01_EVENT_OS_EVENT`, the file descriptor to notify.
 #[repr(C)]
 pub(crate) struct Nv0005AllocParams {
     pub(crate) h_parent_client: u32,
@@ -193,24 +192,6 @@ const _: () = {
 unsafe impl RmParams for Nv2080CtrlEventSetNotificationParams {}
 
 // src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000gpu.h (controls on the client)
-
-pub(crate) const NV0000_CTRL_CMD_GPU_GET_PCI_INFO: u32 = 0x0000_021B;
-
-/// `NV0000_CTRL_GPU_GET_PCI_INFO_PARAMS`. No PCI function: RM decodes domain, bus and device.
-#[repr(C)]
-pub(crate) struct Nv0000CtrlGpuGetPciInfoParams {
-    pub(crate) gpu_id: u32,
-    pub(crate) domain: u32,
-    pub(crate) bus: u16,
-    pub(crate) slot: u16,
-}
-const _: () = {
-    assert!(size_of::<Nv0000CtrlGpuGetPciInfoParams>() == 12);
-    assert!(offset_of!(Nv0000CtrlGpuGetPciInfoParams, bus) == 8);
-    assert!(offset_of!(Nv0000CtrlGpuGetPciInfoParams, slot) == 10);
-};
-// SAFETY: verified layout (module documentation); plain integers.
-unsafe impl RmParams for Nv0000CtrlGpuGetPciInfoParams {}
 
 pub(crate) const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
 

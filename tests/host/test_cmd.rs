@@ -5,12 +5,11 @@
 
 use std::cell::Cell;
 
-use crate::cmd::{probe, test_tx, Card};
+use crate::cmd::{probe, test_tx};
 use crate::discover::{Connector, Lookup};
+use crate::dpcd::*;
 use crate::fake::{FakeHost, NACK};
 use crate::fake_rm::{FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
-use crate::attach::GpuWatch;
-use crate::dpcd::*;
 use crate::host::{Level, PciAddr};
 use crate::rm::session::Session;
 
@@ -51,10 +50,8 @@ fn cec_display(id: u32) -> FakeDisplay {
 }
 
 /// A session of `rm` with every GPU set up.
-fn session(rm: &FakeRm, host: &FakeHost) -> Box<Session<FakeRm>> {
-    let s = rm.session();
-    s.attach(&mut GpuWatch::new(), host);
-    s
+fn session(rm: &FakeRm, host: &FakeHost) -> Session<FakeRm> {
+    rm.session(host)
 }
 
 fn pci(bus: u32, devfn: u32) -> PciAddr {
@@ -73,16 +70,12 @@ fn probe_prints_gpus_displays_and_adapters() {
     a.displays = vec![cec_display(TV), bad, monitor, hdmi];
     let mut b = FakeGpu::new(0xb00, 1, 0x02);
     b.has_display = false;
-    let c = FakeGpu::new(0xc00, 2, 0x03);
+    b.device_id = 0x1234;
+    let mut c = FakeGpu::new(0xc00, 2, 0x03);
+    c.device_id = 0x5678;
     let rm = FakeRm::new(620, vec![a, b, c]);
     let host = FakeHost::new();
     let s = session(&rm, &host);
-    let cards = [
-        // A set-up GPU shows RM's GET_PCI_INFO address (function 0), not card info's.
-        Card { gpu_id: 0xa00, pci: pci(0x01, 1), vendor_id: 0x10de, device_id: 0x2684 },
-        Card { gpu_id: 0xb00, pci: pci(0x02, 0), vendor_id: 0x10de, device_id: 0x1234 },
-        Card { gpu_id: 0xc00, pci: pci(0x03, 0), vendor_id: 0x10de, device_id: 0x5678 },
-    ];
 
     // The TV's EDID is on connector DP-1 of card 0 on GPU 0000:01:00.0.
     let looked_up = std::cell::RefCell::new(Vec::new());
@@ -95,7 +88,7 @@ fn probe_prints_gpus_displays_and_adapters() {
         }
     };
     let mut out = Vec::new();
-    probe(&mut out, "620.85.02", &cards, &s, &connector, &host).unwrap();
+    probe(&mut out, "620.85.02", &s, &connector, &host).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "NVIDIA driver 620.85.02\n\
@@ -127,13 +120,12 @@ fn probe_says_why_a_display_has_no_drm_connector() {
     let rm = FakeRm::new(620, vec![a]);
     let host = FakeHost::new();
     let s = session(&rm, &host);
-    let cards = [Card { gpu_id: 0xa00, pci: pci(0x01, 0), vendor_id: 0x10de, device_id: 0x2684 }];
     for (why, line) in [
         (Lookup::NoDevice, "DRM connector: none (no DRM device for this GPU)"),
         (Lookup::Ambiguous, "DRM connector: ambiguous (several connectors have this EDID)"),
     ] {
         let mut out = Vec::new();
-        probe(&mut out, "620.85.02", &cards, &s, &|_, _| Err(why), &host).unwrap();
+        probe(&mut out, "620.85.02", &s, &|_, _| Err(why), &host).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains(&format!("    CEC tunneling: yes, snooping\n    {line}\n    EDID: 256 bytes")), "{out}");
     }

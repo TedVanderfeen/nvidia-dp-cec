@@ -5,8 +5,8 @@
 //! adapters the display registry registered for them, plus the inbound requests of the CEC
 //! framework. The daemon runs it.
 //!
+//! - [`Engine::new`]: the engine for a session's GPUs, logging their events and the pump's mode.
 //! - [`Engine::run`]: one pump run (scan, poll, transmit timeout, scheduling).
-//! - [`Engine::attach_gpus`]: set up the GPUs RM newly attached, the first step of every scan.
 //! - [`adapter_request`], [`adapter_transmit`], [`adapter_release`]: an inbound CEC request, a
 //!   transmit, and the end of an adapter's registration, done synchronously on the caller's
 //!   thread.
@@ -47,13 +47,11 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ops::DerefMut;
-use core::ptr::addr_of_mut;
 
-use crate::attach::{GpuWatch, Note, MAX_GPUS};
 use crate::aux::AuxError;
 use crate::host::{Clock, Host, Level, PciAddr};
 use crate::pump::{self, Activity, AdapterClock, Pump, Verdict};
-use crate::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
+use crate::rm::abi::{Nv0073CtrlSpecificGetEdidV2Params, RmParams};
 use crate::rm::gpu::Gpu;
 use crate::rm::session::Session;
 use crate::rm::RmClient;
@@ -82,7 +80,7 @@ impl AdapterId {
 /// registers its adapter from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayFacts {
-    /// The GPU, from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`.
+    /// The GPU, from the driver's card info (`NV_ESC_CARD_INFO`).
     pub(crate) pci: PciAddr,
     /// RM display id, exactly one bit set.
     pub(crate) display_id: u32,
@@ -260,29 +258,17 @@ struct Entry {
     reported: bool,
 }
 
-/// The engine: pump, GPU watch, scan cache and the displays it follows. Generic over the RM
-/// client only; the port is a method parameter, so the shell lends a borrow of its registry per
-/// run. About 13 KiB: build it in place ([`Engine::init_at`]), never on a stack.
+/// The engine: pump, scan cache and the displays it follows. Generic over the RM client only;
+/// the port is a method parameter, so the shell lends a borrow of its registry per run.
 pub(crate) struct Engine<R: RmClient> {
     pump: Pump,
-    watch: GpuWatch,
     /// What the scan knows per GPU index ([`crate::scan`]).
-    gpus: [GpuDisplays; MAX_GPUS],
+    gpus: Vec<GpuDisplays>,
     slots: [Option<Entry>; MAX_ADAPTERS],
-    /// The scan's EDID buffer (review E2e).
-    edid: Nv0073CtrlSpecificGetEdidV2Params,
+    /// The scan's EDID buffer (review E2e), about 2 KiB.
+    edid: Box<Nv0073CtrlSpecificGetEdidV2Params>,
     _rm: PhantomData<fn() -> R>,
 }
-
-// The stack budget of design §7.3: the daemon and the tests box the engine.
-const _: () = assert!(
-    core::mem::size_of::<Pump>()
-        + core::mem::size_of::<GpuWatch>()
-        + core::mem::size_of::<[GpuDisplays; MAX_GPUS]>()
-        + core::mem::size_of::<[Option<Entry>; MAX_ADAPTERS]>()
-        + core::mem::size_of::<Nv0073CtrlSpecificGetEdidV2Params>()
-        <= 16 * 1024
-);
 
 /// What one adapter's turn in the run produced, delivered after its `io` guard is dropped.
 struct Serviced {
@@ -327,50 +313,17 @@ fn debug<H: Host>(host: &H, msg: fmt::Arguments<'_>) {
 }
 
 impl<R: RmClient> Engine<R> {
-    /// Builds an engine in place: the first run scans, polls and checks; DP IRQ events are
-    /// assumed armed until a GPU without them shows up.
-    ///
-    /// # Safety
-    ///
-    /// `slot` is valid for writes of `Self` and aligned. Whatever it held is overwritten without
-    /// being dropped.
-    pub(crate) unsafe fn init_at(slot: *mut Self) {
-        // SAFETY: the caller guarantees `slot` is valid and aligned; every field is written once
-        // through its own place, without building the whole value on the stack.
-        unsafe {
-            addr_of_mut!((*slot).pump).write(Pump::new(true));
-            addr_of_mut!((*slot).watch).write(GpuWatch::new());
-            let gpus = addr_of_mut!((*slot).gpus).cast::<GpuDisplays>();
-            for i in 0..MAX_GPUS {
-                gpus.add(i).write(GpuDisplays::new());
-            }
-            let slots = addr_of_mut!((*slot).slots).cast::<Option<Entry>>();
-            for i in 0..MAX_ADAPTERS {
-                slots.add(i).write(None);
-            }
-            // All-zero is a valid value of every `RmParams` struct (the trait's contract).
-            addr_of_mut!((*slot).edid).write_bytes(0, 1);
-            addr_of_mut!((*slot)._rm).write(PhantomData);
-        }
-    }
-
-    /// Sets up the GPUs RM newly attached and logs them, the first step of every scan; the
-    /// daemon also calls it once before opening the control device. Returns the number of usable
-    /// GPUs.
-    pub(crate) fn attach_gpus<H: Host>(&mut self, s: &Session<R>, host: &H) -> usize {
-        let att = s.attach(&mut self.watch, host);
+    /// The engine for the GPUs of `s`, logged with their events and the pump's mode: the first
+    /// run scans, polls and checks. It waits on DP IRQ events while every GPU has them armed,
+    /// else polls.
+    pub(crate) fn new<H: Host>(s: &Session<R>, host: &H) -> Self {
         let gpus = s.gpus();
-        for gi in att.added {
-            let Some(gpu) = gpus.get(gi) else {
-                continue;
-            };
+        let mut known = Vec::with_capacity(gpus.len());
+        for gpu in gpus {
             let (irq, hotplug) = gpu.events_armed();
-            if !irq {
-                self.pump.events_unavailable();
-            }
-            if let Some(known) = self.gpus.get_mut(gi) {
-                known.set_hotplug(hotplug);
-            }
+            let mut g = GpuDisplays::new();
+            g.set_hotplug(hotplug);
+            known.push(g);
             host.log(
                 Level::Info,
                 format_args!(
@@ -382,28 +335,20 @@ impl<R: RmClient> Engine<R> {
                 ),
             );
         }
-        let mode = if self.pump.irq_mode() {
+        let pump = Pump::new(gpus.iter().all(|g| g.events_armed().0));
+        let mode = if pump.irq_mode() {
             "waking on DisplayPort IRQ events"
         } else {
             "polling every 20 ms while tunneling is enabled"
         };
-        match att.note {
-            Some(Note::Ready) => host.log(Level::Info, format_args!("{} GPU(s) with a display; {}", gpus.len(), mode)),
-            Some(Note::Appeared) => host.log(
-                Level::Info,
-                format_args!("a GPU with a display was attached; {} GPU(s), {}", gpus.len(), mode),
-            ),
-            Some(Note::Waiting) => host.log(
-                Level::Info,
-                format_args!(
-                    "no GPU with a display is attached yet (nvidia-drm not loaded or still probing); \
-                     checking again every {} s",
-                    pump::RESCAN_MS / 1000
-                ),
-            ),
-            Some(Note::CheckFailed) | None => {}
+        host.log(Level::Info, format_args!("{} GPU(s) with a display; {}", gpus.len(), mode));
+        Engine {
+            pump,
+            gpus: known,
+            slots: [None; MAX_ADAPTERS],
+            edid: Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed()),
+            _rm: PhantomData,
         }
-        gpus.len()
     }
 
     /// One pump run (design §5.1). Returns the delay in ms to the next run, counted from the
@@ -493,7 +438,6 @@ impl<R: RmClient> Engine<R> {
     /// connected displays it read.
     fn scan<C: CecPort, H: Host>(&mut self, s: &Session<R>, cec: &mut C, host: &H, now: u64) -> u32 {
         let mut scanned = 0u32;
-        self.attach_gpus(s, host);
         for e in self.slots.iter_mut().flatten() {
             e.reported = e.seen;
             e.seen = false;
@@ -594,7 +538,7 @@ impl<R: RmClient> Engine<R> {
 
 /// Drops an entry the port no longer services, and has its display probed again should a
 /// later scan list it, so that it is reported again.
-fn forget_entry(known: &mut [GpuDisplays; MAX_GPUS], slot: &mut Option<Entry>) {
+fn forget_entry(known: &mut [GpuDisplays], slot: &mut Option<Entry>) {
     if let Some(e) = slot.take() {
         if let Some(g) = known.get_mut(e.gpu) {
             g.unprobed(e.display_id);
@@ -734,7 +678,7 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     req: Request,
     host: &H,
 ) -> Result<(), AuxError> {
-    // GPU indices come from the engine's scan and the GPU list only grows.
+    // GPU indices come from the engine's scan over the session's fixed GPU list.
     let Some(g) = s.gpus().get(gpu) else {
         return Err(AuxError::Inval);
     };

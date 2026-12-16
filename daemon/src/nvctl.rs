@@ -26,15 +26,13 @@ use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::cmd::Card;
 use crate::exit;
-use crate::attach::MAX_GPUS;
 use crate::host::{log, Host, Level, PciAddr, UserHost};
 use crate::rm::abi::{
     Nvos00Params, Nvos54Params, Nvos64Params, RmParams, SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL,
     NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, NV_OK,
 };
-use crate::rm::{EventKind, EventTarget, RmCall, RmClient, EINTR};
+use crate::rm::{Card, EventKind, EventTarget, RmCall, RmClient, EINTR, MAX_GPUS};
 use crate::sys;
 use crate::version::driver_version;
 
@@ -575,12 +573,6 @@ impl IoctlRm {
         &self.version
     }
 
-    /// Every GPU card info listed, usable or not (its PCI address from card info; Decision 3 = A
-    /// has the RM set-up use `GET_PCI_INFO`, so this one is shown only for unusable GPUs).
-    pub(crate) fn cards(&self) -> &[Card] {
-        &self.cards
-    }
-
     /// The fd RM signals with `POLLIN` when an event is queued; None without OS events (then it
     /// is never polled).
     pub(crate) fn event_fd(&self) -> Option<RawFd> {
@@ -700,7 +692,7 @@ impl RmCall for IoctlRm {
         self.calls().control(h_object, cmd, params)
     }
 
-    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+    fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
         self.calls().alloc(h_parent, class, params)
     }
 
@@ -718,7 +710,7 @@ impl RmCall for NvGpu {
         self.calls.control(h_object, cmd, params)
     }
 
-    unsafe fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
+    fn alloc<P: RmParams>(&self, h_parent: u32, class: u32, params: Option<&mut P>) -> Result<u32, u32> {
         self.calls.alloc(h_parent, class, params)
     }
 
@@ -729,18 +721,14 @@ impl RmCall for NvGpu {
 
 impl RmClient for IoctlRm {
     type Gpu = NvGpu;
-    /// An OS event names the control fd, which outlives every GPU (`Session`'s field order).
-    type EventKeep = ();
 
     fn driver_major(&self) -> u32 {
         self.major
     }
 
-    fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> Result<usize, u32> {
-        for (o, c) in out.iter_mut().zip(&self.cards) {
-            *o = c.gpu_id;
-        }
-        Ok(self.cards.len().min(MAX_GPUS))
+    /// Every GPU card info listed, usable or not.
+    fn cards(&self) -> &[Card] {
+        &self.cards
     }
 
     /// Opens `/dev/nvidiaN` and registers it with the control fd (`NV_ESC_REGISTER_FD`).
@@ -769,11 +757,9 @@ impl RmClient for IoctlRm {
         Ok(NvGpu { calls: self.calls(), _dev: dev })
     }
 
-    /// Nothing: the GPU's file closes when its [`NvGpu`] drops.
-    fn close_gpu(&self, _gpu_id: u32) {}
-
-    fn event_target(&self, _gpu: usize, _kind: EventKind) -> Option<EventTarget<()>> {
+    /// An OS event names the control fd, which outlives every GPU (`Session`'s field order).
+    fn event_target(&self, _gpu: usize, _kind: EventKind) -> Option<EventTarget> {
         let data = u64::try_from(self.ctl.as_raw_fd()).ok()?;
-        self.events.then_some(EventTarget { class: NV01_EVENT_OS_EVENT, data, keep: () })
+        self.events.then_some(EventTarget { class: NV01_EVENT_OS_EVENT, data })
     }
 }

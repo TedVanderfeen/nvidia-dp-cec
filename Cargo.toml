@@ -5,10 +5,10 @@
 resolver = "2"
 members = ["daemon", "tests/host"]
 
-# One MSRV for both crates: the host tests build the daemon's sources. Box::new_uninit
-# (daemon/src/run.rs, design §7.3).
+# One MSRV for both crates: the host tests build the daemon's sources. 1.81 is the oldest rustc
+# `make` and `make test` were run with; `offset_of!` needs 1.77 (older ones untried).
 [workspace.package]
-rust-version = "1.82"
+rust-version = "1.81"
 
 [workspace.lints.rust]
 unreachable_pub = "warn"

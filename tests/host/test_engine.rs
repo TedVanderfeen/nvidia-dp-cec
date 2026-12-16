@@ -6,8 +6,6 @@
 //! registry instead (`RegistryPort`, as the daemon's `DaemonPort` does), for what `FakePort` does
 //! not model: fresh ids per registration and the unregister delay.
 
-use std::alloc::{alloc, handle_alloc_error, Layout};
-
 use crate::fake::{rm, Fake, FakeHost, NACK};
 use crate::fake_port::{FakePort, RegistryPort, Report};
 use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
@@ -30,7 +28,7 @@ const TV: u32 = 0x0100;
 const TV2: u32 = 0x0200;
 const MONITOR: u32 = 0x0400;
 const HDMI: u32 = 0x0800;
-const BUS: u16 = 0x01;
+const BUS: u8 = 0x01;
 const PCI: PciAddr = PciAddr { domain: 0, bus: BUS as u32, devfn: 0 };
 const TV_EDID: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00tv edid";
 const IDENT: &[u8; DP_DEVICE_ID_LEN] = b"\x00\x1c\xf87218\0\0\x10\x01\x02";
@@ -64,29 +62,10 @@ fn hdmi(id: u32) -> FakeDisplay {
     d
 }
 
-/// A `T` built in place by `init` (an `init_at`), as the shells do (design §7.3).
-///
-/// # Safety
-///
-/// `init` initialises the whole value at the pointer it gets.
-unsafe fn boxed<T>(init: impl FnOnce(*mut T)) -> Box<T> {
-    let layout = Layout::new::<T>();
-    // SAFETY: `layout` has a non-zero size (the engine is a large struct); `init` writes the
-    // fresh allocation (caller), after which `Box` owns a valid, initialised value.
-    unsafe {
-        let p = alloc(layout).cast::<T>();
-        if p.is_null() {
-            handle_alloc_error(layout);
-        }
-        init(p);
-        Box::from_raw(p)
-    }
-}
-
 struct Rig {
     rm: FakeRm,
-    s: Box<Session<FakeRm>>,
-    e: Box<Engine<FakeRm>>,
+    s: Session<FakeRm>,
+    e: Engine<FakeRm>,
     sig: Signals,
     port: FakePort,
     host: FakeHost,
@@ -101,10 +80,10 @@ impl Rig {
     }
 
     fn with_rm(rm: FakeRm) -> Self {
-        let s = rm.session();
-        // SAFETY: `Engine::init_at` initialises the whole value.
-        let e = unsafe { boxed(|p| Engine::init_at(p)) };
-        Rig { rm, s, e, sig: Signals::new(), port: FakePort::new(), host: FakeHost::new() }
+        let host = FakeHost::new();
+        let s = rm.session(&host);
+        let e = Engine::new(&s, &host);
+        Rig { rm, s, e, sig: Signals::new(), port: FakePort::new(), host }
     }
 
     /// One engine run; the delay to the next.
