@@ -144,10 +144,10 @@ both services, and warns when the running kernel lacks `serport` or
 |The install scripts and the pacman hook `95-nvidia-dp-cec-restart.hook`|`/usr/lib/nvidia-dp-cec/`, `/usr/share/libalpm/hooks/`|
 
 **To update,** `git pull`, then `makepkg -si`. `95-nvidia-dp-cec-restart.hook`
-then restarts the holder when its part of the binary changed (every
-`/dev/cecN` is re-created once), else only `nvidia-dp-cecd`, and
-`/dev/cecN` stays. By hand: `sudo /usr/lib/nvidia-dp-cec/restart.sh
-if-changed`.
+then restarts the holder when its unit or its part of the binary changed
+(every `/dev/cecN` is re-created once), else only `nvidia-dp-cecd` when its
+unit or the binary changed, and `/dev/cecN` stays. By hand: `sudo
+/usr/lib/nvidia-dp-cec/restart.sh if-changed`.
 
 ## Replacing the kernel-module version
 
@@ -164,9 +164,10 @@ An install of the kernel-module version (the module `nvidia_dp_cec`, tag
    each new `/dev/cecN` with its `serioN` adapter and physical address.
 
 - **SteamOS:** `bash install.sh` as above.
-- **Arch:** `git pull`, then `makepkg -si` in `packaging/`. When the module
-  isn't loaded, the upgrade prints the command that enables and starts both
-  services.
+- **Arch:** `git pull`, then `makepkg -si` in `packaging/`. The upgrade
+  enables both services whether or not the module is loaded (DKMS may have
+  failed for the running kernel) and starts them, after unloading a loaded
+  module.
 
 A Machine Owner Key enrolled to sign the module stays enrolled. To remove
 it, give `mokutil` the certificate you enrolled (`MOK.der`, or DKMS's

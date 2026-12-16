@@ -285,10 +285,13 @@ send.
   `Requires=` stops the daemon, which then exits 0 and would not be restarted
   by its own `Restart=on-failure`; the holder's `Wants=nvidia-dp-cecd.service`
   starts it again with the holder's restart (D52).
-- **Upgrades:** an install replaces the one binary and runs
+- **Upgrades:** an install replaces the one binary and the units, and runs
   `packaging/lib/restart.sh if-changed`. The holder is restarted only when
-  its build id or its protocol major differs from the running holder's
-  (D42); otherwise only the daemon restarts, and `/dev/cecN` stays. The
+  its unit changed, or its build id or its protocol major differs from the
+  running holder's (D42); otherwise only the daemon restarts, when its unit
+  or the binary changed, and `/dev/cecN` stays. Changed units are compared
+  against a copy taken before the install (`restart.sh save-units` on
+  SteamOS, the scriptlet's `pre_upgrade` on Arch). The
   build id is `daemon/build.rs`'s 64-bit FNV-1a hash of `holder.rs`,
   `holder_proto.rs`, `pulse8.rs` and `sys.rs`; `nvidia-dp-cecd status` prints
   the running holder's and the binary's:
@@ -673,7 +676,7 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
 |Script|Contents|
 |---|---|
 |`common.sh`|Names, output and dry run, privileged file operations, session users, `user_systemctl`, the kernel check (`modinfo -n serport pulse8-cec`), stopping and starting cecd and cec-audio-control, restarting WirePlumber|
-|`restart.sh`|`if-changed`, `unload-module`, `start-cecd`, with `--dry-run`: the one owner of every holder, daemon and module restart after an install. `if-changed` restarts the holder when its binary was replaced and its build id or protocol major differs from the running holder's (or `status` gives no answer), else the daemon when its binary was replaced. `unload-module` is the kernel-module install's part of the migration: it stops `nvidia-dp-cecd`, cecd and cec-audio-control and unloads the module `nvidia_dp_cec`; `if-changed` then starts the new units, the volume instances and cecd, and lists the new `/dev/cecN`|
+|`restart.sh`|`save-units`, `if-changed`, `unload-module`, `start-cecd`, with `--dry-run`: the one owner of every holder, daemon and module restart after an install. `save-units` copies the installed units and drop-ins to `/run/nvidia-dp-cec-units` before the files are replaced (on Arch the scriptlet's `pre_upgrade` does the same). `if-changed` compares against that copy and runs `daemon-reload` if systemd has not yet; it restarts the holder when its unit changed, or when its binary was replaced and its build id or protocol major differs from the running holder's (or `status` gives no answer); else the daemon when its unit changed or its binary was replaced; and the running volume instances when their template changed. `unload-module` is the kernel-module install's part of the migration: it stops `nvidia-dp-cecd`, cecd and cec-audio-control and unloads the module `nvidia_dp_cec`; `if-changed` then starts the new units, the volume instances and cecd, and lists the new `/dev/cecN`|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 
 |What|Arch (`packaging/PKGBUILD`)|SteamOS (`packaging/steamos/install.sh`)|
@@ -684,8 +687,9 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
 |Units|`/usr/lib/systemd/system/`, enabled and started by `arch/nvidia-dp-cec.install`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|
 |Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`, F50)|
 |Volume|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|`/etc/systemd/system/`, `/home/.nvidia-dp-cec/share/`|
+|Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|
 |After an install|`arch/95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed`|`install.sh` → `restart.sh if-changed`|
-|Migration from the kernel module|The hook (after `post_upgrade` enabled the units)|`install.sh`: `restart.sh unload-module`, then deletes `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`|
+|Migration from the kernel module|`post_upgrade` from a version before `r172` (the kernel-module package) enables the units, loaded module or not, and starts them when the module is not loaded; the hook unloads a loaded one and starts them. Later upgrades never re-enable disabled units|`install.sh`: `restart.sh unload-module`, then deletes `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`|
 |Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop and disable both units|`install.sh --uninstall`|
 
 `steamos/build.sh`, run as root by `install.sh`: SteamOS's `/usr/bin/gcc`
