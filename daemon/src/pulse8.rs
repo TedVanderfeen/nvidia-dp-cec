@@ -330,10 +330,10 @@ pub(crate) fn rx_frames(frame: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// The pts tag (`id/id`, `id/extra`) of the serio port below `<sys_cec>/<name>`, where
-/// `sys_cec` is `/sys/bus/cec/devices` (the tests pass their own root). None when `name` isn't
-/// on a `serport` port.
-pub(crate) fn node_serio_tag(sys_cec: &Path, name: &str) -> Option<(u8, u8)> {
+/// The pts tag (`id/id`, `id/extra`) and the name (`serioN`) of the serio port below
+/// `<sys_cec>/<name>`, where `sys_cec` is `/sys/bus/cec/devices` (the tests pass their own
+/// root). None when `name` isn't on a `serport` port.
+pub(crate) fn node_serio_tag(sys_cec: &Path, name: &str) -> Option<((u8, u8), String)> {
     let dev = fs::canonicalize(sys_cec.join(name)).ok()?;
     let serio = dev.parent()?;
     if fs::read_to_string(serio.join("description")).ok()?.trim_end() != "Serial port" {
@@ -343,7 +343,8 @@ pub(crate) fn node_serio_tag(sys_cec: &Path, name: &str) -> Option<(u8, u8)> {
         let v = fs::read_to_string(serio.join("id").join(f)).ok()?;
         u8::from_str_radix(v.trim_end(), 16).ok()
     };
-    Some((byte("id")?, byte("extra")?))
+    let tag = (byte("id")?, byte("extra")?);
+    Some((tag, serio.file_name()?.to_string_lossy().into_owned()))
 }
 
 /// The PA worker's queue: the request not yet started, and whether the worker should end.

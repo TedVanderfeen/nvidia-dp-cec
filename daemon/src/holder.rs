@@ -1234,16 +1234,8 @@ fn read_seat0() -> bool {
     fs::read_to_string(Path::new(SEATS).join(SEAT0)).is_ok_and(|s| seat_active(&s))
 }
 
-/// The serio tag and the serio port's name of `/sys/bus/cec/devices/<name>`.
-fn node_info(name: &str) -> Option<((u8, u8), String)> {
-    let tag = pulse8::node_serio_tag(Path::new(SYS_CEC), name)?;
-    let dev = fs::canonicalize(Path::new(SYS_CEC).join(name)).ok()?;
-    let serio = dev.parent()?.file_name()?.to_string_lossy().into_owned();
-    Some((tag, serio))
-}
-
 fn node_seen(core: &mut Core, shell: &mut Shell, name: &str, now: Ms) {
-    if let Some((tag, serio)) = node_info(name) {
+    if let Some((tag, serio)) = pulse8::node_serio_tag(Path::new(SYS_CEC), name) {
         core.node_created(name, tag, &serio, now, shell);
     }
 }

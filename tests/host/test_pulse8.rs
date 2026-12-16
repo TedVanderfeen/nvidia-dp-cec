@@ -369,8 +369,8 @@ fn node_serio_tag_reads_the_serio_ports_tag() {
     sys.cec("cec1", "serio2", "Serial port\n", "00\n", "00\n");
     sys.cec("cec2", "pci0000:00/0000:00:02.0/i2c-3", "i2c adapter\n", "00\n", "00\n");
     let d = sys.cec_dir();
-    assert_eq!(node_serio_tag(&d, "cec0"), Some((0x2a, 0x01)));
-    assert_eq!(node_serio_tag(&d, "cec1"), Some((0, 0)));
+    assert_eq!(node_serio_tag(&d, "cec0"), Some(((0x2a, 0x01), "serio1".to_owned())));
+    assert_eq!(node_serio_tag(&d, "cec1"), Some(((0, 0), "serio2".to_owned())));
     assert_eq!(node_serio_tag(&d, "cec2"), None);
     assert_eq!(node_serio_tag(&d, "cec3"), None);
 }
