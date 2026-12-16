@@ -278,17 +278,12 @@ once without a holder. The holder answers:
 |A new node no consumer configured within 300 ms|After those 300 ms|
 |Otherwise|1.5 s after `W`|
 
-"Died" includes what the holder hasn't seen yet when `W` arrives:
-
-- **After a suspend:** the holder compares `CLOCK_BOOTTIME` −
-  `CLOCK_MONOTONIC` after every `poll()`; when it grew by at least 1 s
-  (`sys::RESUME_GAP_MS`), every port live at that moment is due to die, and
-  the barrier waits, within its 1.5 s cap, until each of them has died,
-  because a reader's wake can reach the main thread after the barrier's `W`.
-  Then the rules above apply.
-- **Without a suspend seen** (a shorter sleep or a freeze without one): when
-  one port died and others are still live, the barrier waits 100 ms
-  (`BARRIER_GRACE_MS`) for their deaths before applying the rules.
+"Died" includes a death still on its way (D55): `W` comes from the sleep
+services' `ExecStartPost=`, after `systemd-sleep` returned, so a thawed
+reader's wake reaches the holder within milliseconds. While a port is still
+live (no death since the last barrier, no gate), the barrier waits up to
+100 ms after `W` (`BARRIER_GRACE_MS`) for its death, then applies the rules
+above; a barrier with nothing that died answers after those 100 ms.
 
 cecd subscribes the device's task to `PrepareForSleep` before it configures
 the device (`cecd/src/dbus.rs:458`, then `configure_dev` in
@@ -612,8 +607,8 @@ second call within one transaction), `fake_port.rs`, `fake_registrar.rs`.
   transmit failed at disconnect, `K` for a replaced transmit, `K` before `D`
   at a death, the kept fd's lifecycle, the seat gate and the daemon gate with
   their generations and races, a close during a gate, orphans, every barrier
-  row, the barrier after a suspend (a `W` before the death, deaths split
-  around the `W`) and its grace without one, a consumer known by its
+  row, the barrier's 100 ms grace for a live port's death (a `W` before the
+  death, deaths split around the `W`, no death), a consumer known by its
   configuration (D55), a valid PA from elsewhere set back only while the
   daemon's is f.f.f.f, the status lines, no deadline at idle;
 - the protocol (`test_holder_proto.rs`): every kind both ways, partial reads

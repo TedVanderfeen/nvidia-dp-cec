@@ -6,8 +6,7 @@
 //! replaced transmit, `K` before `D` at a death (R7), the kept fd's lifecycle, the seat gate
 //! (R3) and the daemon gate with its generations (§3.3, Revision 1's races), a close during a
 //! gate (R9), orphans, every barrier row of §3.5, the status lines, no deadline at idle (R8); a
-//! consumer known by its configuration (D55); the barrier after a suspend waits for every live
-//! port's death.
+//! consumer known by its configuration (D55); the barrier's grace for a live port's death.
 
 use std::io;
 use std::iter;
@@ -244,10 +243,6 @@ impl H {
         h.claim(2);
         h.calls();
         h
-    }
-
-    fn resumed(&mut self) {
-        self.core.resumed(60_000, self.now, &mut self.io);
     }
 
     /// A transmit of `FRAME` from the driver on port 1; its command answers drained.
@@ -716,11 +711,7 @@ fn died_with_consumer() -> H {
 }
 
 #[test]
-fn barrier_without_a_death_or_seat_or_consumer_answers_at_once() {
-    let mut h = H::detached(true);
-    let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
-
+fn barrier_without_a_seat_or_consumer_answers_at_once() {
     let mut h = H::detached(false);
     h.node(1, "cec0");
     h.claim(1);
@@ -745,9 +736,10 @@ fn barrier_answers_when_the_new_node_is_configured() {
     h.at(1030);
     h.claim(1);
     assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 30)));
-    // The deaths are answered.
+    // The deaths are answered: the next barrier waits only the grace for the live port.
     let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
+    h.at(1030 + BARRIER_GRACE_MS);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 100)));
 
     // Configured before the node reached the holder.
     let mut h = died_with_consumer();
@@ -843,16 +835,15 @@ fn a_configured_adapter_is_a_consumer_at_the_death() {
 }
 
 #[test]
-fn barrier_after_a_suspend_waits_for_a_death_that_comes_after_w() {
+fn barrier_waits_the_grace_for_a_death_that_comes_after_w() {
     let mut h = H::detached(true);
     h.node(1, "cec0");
     h.claim(1);
     h.at(1000);
-    h.resumed();
     // The reader's wake datagram is still on its way.
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), None);
-    assert_eq!(h.core.next_deadline(h.now), Some(1000 + BARRIER_CAP_MS));
+    assert_eq!(h.core.next_deadline(h.now), Some(1000 + BARRIER_GRACE_MS));
     h.at(1005);
     h.died(1);
     assert_eq!(answer(&mut h, b), None);
@@ -864,36 +855,31 @@ fn barrier_after_a_suspend_waits_for_a_death_that_comes_after_w() {
 }
 
 #[test]
-fn barrier_after_a_suspend_waits_for_every_live_port_s_death() {
+fn barrier_waits_the_grace_for_every_live_port_s_death() {
     // Port 1 (no consumer) died before W, port 2 (a consumer) after it.
     let mut h = H::two_detached();
     h.at(1000);
-    h.resumed();
     h.died(1);
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), None);
-    h.at(1100);
+    h.at(1050);
     h.died(2);
     assert_eq!(answer(&mut h, b), None);
     h.node(2, "cec1");
     h.claim(2);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 100)));
-    // Answered: the next barrier waits for nothing.
-    let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 50)));
 
-    // A port that doesn't die: the cap.
+    // A port that doesn't die within the grace: the rules for the deaths so far.
     let mut h = H::two_detached();
     h.at(1000);
-    h.resumed();
     h.died(1);
     let b = barrier(&mut h);
-    h.at(1000 + BARRIER_CAP_MS - 1);
+    h.at(1000 + BARRIER_GRACE_MS - 1);
     assert_eq!(answer(&mut h, b), None);
-    h.at(1000 + BARRIER_CAP_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Cap, 1500)));
+    h.at(1000 + BARRIER_GRACE_MS);
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoConsumer, 100)));
 
-    // A port held by its gate at the suspend has no serio port to lose: not waited for.
+    // A port held by its gate has no serio port to lose: not waited for.
     let (mut h, d) = H::with_daemon(true);
     h.send(d, 2, Msg::Open { key: KEY2 });
     // Port 1's daemon gate stays closed: no U.
@@ -902,7 +888,6 @@ fn barrier_after_a_suspend_waits_for_every_live_port_s_death() {
     h.at(BARRIER_GRACE_MS);
     assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoConsumer, 100)));
     h.at(1000);
-    h.resumed();
     let b = barrier(&mut h);
     assert_eq!(answer(&mut h, b), None);
     h.died(2);
@@ -910,34 +895,18 @@ fn barrier_after_a_suspend_waits_for_every_live_port_s_death() {
 }
 
 #[test]
-fn barrier_without_a_suspend_answers_at_once_or_after_the_grace() {
-    // Nothing died: at once, whatever the ports.
+fn barrier_without_a_death_answers_after_the_grace_or_at_once_without_a_live_port() {
     let mut h = H::two_detached();
     h.at(1000);
     let b = barrier(&mut h);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
-
-    // One port died, the other is live: the grace, then the rules for the deaths so far.
-    let mut h = H::two_detached();
-    h.at(1000);
-    h.died(1);
-    let b = barrier(&mut h);
-    assert_eq!(h.core.next_deadline(h.now), Some(1000 + BARRIER_GRACE_MS));
     h.at(1000 + BARRIER_GRACE_MS - 1);
     assert_eq!(answer(&mut h, b), None);
     h.at(1000 + BARRIER_GRACE_MS);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoConsumer, 100)));
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 100)));
 
-    // The other port's death within the grace counts.
-    let mut h = H::two_detached();
-    h.at(1000);
-    h.died(1);
+    let mut h = H::new(true);
     let b = barrier(&mut h);
-    h.at(1050);
-    h.died(2);
-    h.node(2, "cec1");
-    h.claim(2);
-    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::Configured, 50)));
+    assert_eq!(answer(&mut h, b), Some((BarrierOutcome::NoDeath, 0)));
 }
 
 #[test]
