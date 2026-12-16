@@ -79,7 +79,7 @@ invariants:
 |---|---|
 |`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, engine, RM display logic, AUX/tunneling/EDID/pump/scan, FFI|
 |`tests/host/`|The one host test crate, with every fake|
-|`tests/vm/`|The holder's VM test (`make vmtest`) and the CEC core fix's before/after test|
+|`tests/vm/`|The holder's VM test (`make vmtest`)|
 |`packaging/`|The two units and the resume barrier drop-in, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation|

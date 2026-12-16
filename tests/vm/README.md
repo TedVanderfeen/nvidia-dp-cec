@@ -77,41 +77,20 @@ systemd suite:
 | `systemd_holder_stop` | stopping the holder stops the daemon; both stay stopped, the node goes |
 | `systemd_real_daemon` | the real `nvidia-dp-cecd run` under its unit: without an NVIDIA driver it exits 2 after the 30 s node wait and is not restarted |
 
-## Upstream CEC core bug B1: `cec-monitor-all.sh`
-
-`tests/vm/cec-monitor-all.sh [KERNEL...]` is a before/after test of `cec-monitor-all.patch`, a
-fix for `drivers/media/cec/core/cec-adap.c`: monitor-all opened on an already enabled adapter
-never reaches the driver, and closing it on a disabled adapter tells the driver again. For each
-kernel it runs `cec_monitor_all.py` with the kernel's own `cec.ko`, with the CEC core of the
-matching upstream release rebuilt here, and with that source plus the patch (`--cec-ko`). The
-probes PASS only with the fix:
-
-| Probe | Checks |
-|---|---|
-| `b1_dp_late_monitor` | `drm_dp_cec.c` (amdgpu, i915, nouveau) through `dp-cec-fake/`: `-M` after `--playback` writes `DP_CEC_SNOOPING_ENABLE` to DPCD 0x3001 |
-| `b1_dp_close_hpd_low` | `drm_dp_cec.c`: closing `-M` with HPD low makes no AUX access |
-
-`dp-cec-fake/` is a test module that runs the kernel's `drm_dp_cec.c` on an emulated DPCD and
-logs every access to 0x3001; the probes need `CONFIG_DRM_DISPLAY_DP_AUX_CEC` (Debian 6.12 and the
-host, not the debug kernel or Ubuntu's 5.15). With no arguments it runs those two kernels. The
-holder doesn't use monitor-all; the test stays until `cec-monitor-all.patch` is upstream.
-
 ## Requirements and cache
 
 No root. `/dev/kvm`, `curl`, `bsdtar`, `python3`, `make`, cargo (for `build/nvidia-dp-cecd`),
 `depmod`/`modprobe`, and `cec-ctl` on the host (the guest uses the host's root filesystem
-read-only); for `cec-monitor-all.sh` also gcc and clang (for clang-built host kernels).
-Everything else lives in `$VMTEST_CACHE` (default `~/.cache/vmtest`):
+read-only). Everything else lives in `$VMTEST_CACHE` (default `~/.cache/vmtest`):
 
 | Path | What |
 |---|---|
-| `root/`, `bin/`, `xbin/` | QEMU 11.1.4, virtiofsd, busybox, bc from pinned Arch packages; wrappers; `x86_64-linux-gnu-*` links for Debian's headers |
+| `root/`, `bin/` | QEMU 11.1.4, virtiofsd, busybox, bc from pinned Arch packages; wrappers |
 | `venv/` | virtme-ng 1.42 |
 | `libcec/` | libcec 8.1.7 (`cec-client`) from the Arch archive, for the `libcec` scenario |
-| `k/ubuntu-5.15/`, `k/debian-6.12/` | unpacked kernels, headers, and only the modules the guest needs |
-| `kdebug/` | the debug kernel, its modules and external-module tree (the source is deleted after building) |
+| `k/ubuntu-5.15/`, `k/debian-6.12/` | unpacked kernels and only the modules the guest needs |
+| `kdebug/` | the debug kernel and its modules (the source is deleted after building) |
 | `logs/<kernel>.main.log`, `logs/<kernel>.systemd.log` | the guest's full output per suite |
-| `b1/`, `logs/b1-*.log` | `cec-monitor-all.sh`: upstream CEC core sources, the `cec.ko`/`dp-cec-fake.ko` builds, the guests' output |
 
 Each part is rebuilt when its pinned versions (or `debug.config`) change; delete the cache to
 start over. A run from an empty cache downloads about 400 MB and builds the debug kernel in

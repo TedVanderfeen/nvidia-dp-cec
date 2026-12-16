@@ -524,7 +524,7 @@ branch they are used with. The hard rules behind this are in
 |---|---|
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([above](#the-daemon))|
 |`tests/host/`|The host test crate, with every fake|
-|`tests/vm/`|The holder's VM test (`make vmtest`) and the before/after test of a CEC core fix (`cec-monitor-all.sh`, kept until the fix is upstream)|
+|`tests/vm/`|The holder's VM test (`make vmtest`)|
 |`packaging/`|The units and the resume barrier, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/` ([packaging](#packaging))|
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|

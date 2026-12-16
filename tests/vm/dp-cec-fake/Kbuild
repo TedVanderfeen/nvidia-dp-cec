@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
-# tests/vm only: make -C <kernel build tree> M=$PWD modules
-obj-m := dp-cec-fake.o

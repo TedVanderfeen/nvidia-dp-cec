@@ -53,27 +53,21 @@ UBUNTU_DEBS=(
 	"linux-image-unsigned-${UBUNTU_REL}_5.15.0-203.213_amd64.deb"
 	"linux-modules-${UBUNTU_REL}_5.15.0-203.213_amd64.deb"
 	"linux-modules-extra-${UBUNTU_REL}_5.15.0-203.213_amd64.deb"
-	"linux-headers-${UBUNTU_REL}_5.15.0-203.213_amd64.deb"
-	"linux-headers-5.15.0-203_5.15.0-203.213_all.deb"
 )
 DEBIAN=http://deb.debian.org/debian/pool/main/l/linux
 DEBIAN_REL=6.12.117+deb13-amd64
 DEBIAN_DEBS=(
 	"linux-image-${DEBIAN_REL}-unsigned_6.12.117-1_amd64.deb"
-	"linux-headers-${DEBIAN_REL}_6.12.117-1_amd64.deb"
-	"linux-headers-6.12.117+deb13-common_6.12.117-1_all.deb"
-	"linux-kbuild-6.12.117+deb13_6.12.117-1_amd64.deb"
 )
 MAINLINE=7.3.7
 MAINLINE_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$MAINLINE.tar.xz
 DEBUG_REL=$MAINLINE-vmtest-debug
 
-# Modules a distro kernel keeps in the cache: what vng's guest needs, the holder's serport and
-# pulse8-cec (with cec), and drm_display_helper for dp-cec-fake (cec-monitor-all.sh). The rest
-# of the module tree is deleted after unpacking.
+# Modules a distro kernel keeps in the cache: what vng's guest needs and the holder's serport and
+# pulse8-cec (with cec). The rest of the module tree is deleted after unpacking.
 KEEP_MODS=(cec serport pulse8-cec virtiofs 9p 9pnet_virtio overlay fuse virtio_pci virtio_mmio
 	virtio_console virtio_blk virtio_net virtio_rng vmw_vsock_virtio_transport vsock unix i8042
-	atkbd serio_raw crc32c_generic drm_display_helper)
+	atkbd serio_raw crc32c_generic)
 
 log() { printf '== %s\n' "$*" >&2; }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 1; }
@@ -90,7 +84,7 @@ tools() {
 	stamp_ok "$C/.tools" "$want" && return
 	log "tools: QEMU, virtiofsd, busybox, bc from archive.archlinux.org; $VIRTME_NG"
 	rm -rf "$C/root" "$C/bin" "$C/venv"
-	mkdir -p "$C/pkgs" "$C/root" "$C/bin" "$C/xbin"
+	mkdir -p "$C/pkgs" "$C/root" "$C/bin"
 	for p in "${ARCH_PKGS[@]}"; do
 		f=$C/pkgs/$(basename "$p" | tr : _).pkg.tar.zst
 		fetch "https://archive.archlinux.org/packages/$p.pkg.tar.zst" "$f"
@@ -106,11 +100,6 @@ tools() {
 	done
 	ln -sf ../root/usr/bin/busybox "$C/bin/busybox"
 	ln -sf ../root/usr/bin/bc "$C/bin/bc"
-	# Debian's header tree calls the x86_64-linux-gnu- toolchain
-	for p in ar as ld nm objcopy objdump readelf strip; do
-		ln -sf "$(command -v $p)" "$C/xbin/x86_64-linux-gnu-$p"
-	done
-	ln -sf "$(command -v gcc)" "$C/xbin/x86_64-linux-gnu-gcc-14"
 	python3 -m venv "$C/venv"
 	"$C/venv/bin/pip" install -q "$VIRTME_NG"
 	"$C/bin/qemu-system-x86_64" --version >/dev/null
@@ -153,7 +142,7 @@ distro() { # LABEL URL RELEASE DEBS...
 	local label=$1 url=$2 rel=$3 k=$C/k/$1 d
 	shift 3
 	stamp_ok "$k/.stamp" "$* ${KEEP_MODS[*]}" && return
-	log "$label: kernel, modules and headers from $url"
+	log "$label: kernel and modules from $url"
 	rm -rf "$k/root"
 	mkdir -p "$k/debs" "$k/root"
 	for d in "$@"; do
@@ -161,9 +150,6 @@ distro() { # LABEL URL RELEASE DEBS...
 		bsdtar -xOf "$k/debs/$d" 'data.tar*' | bsdtar -xf - -C "$k/root"
 	done
 	[ -e "$k/root/lib" ] || ln -s usr/lib "$k/root/lib"
-	# Debian's header tree includes its common half by its installed path
-	find "$k/root/usr/src" -mindepth 2 -maxdepth 2 -name Makefile |
-		xargs -r sed -i "s|^include /usr/src/|include $k/root/usr/src/|"
 	prune_mods "$k/root" "$rel"
 	rm -rf "$k/debs" "$k/root/usr/share"
 	echo "$* ${KEEP_MODS[*]}" >"$k/.stamp"
@@ -193,16 +179,13 @@ debug_kernel() {
 		make -s modules_install INSTALL_MOD_PATH="$k/root" INSTALL_MOD_STRIP=1
 		rm -f "$k/root/lib/modules/$DEBUG_REL/build"
 		cp arch/x86/boot/bzImage "$k/root/boot/vmlinuz-$DEBUG_REL"
-		make -s run-command \
-			KBUILD_RUN_COMMAND="\${srctree}/scripts/package/install-extmod-build $k/build"
-		cp .config "$k/build/.config"
 	)
 	[ "${VMTEST_KEEP_SRC:-0}" = 1 ] || rm -rf "$C/src"
 	echo "$want" >"$k/.stamp"
 }
 
-# LABEL -> IMG (kernel image), MODDIR (its module directory, empty for the host's) and KDIR (its
-# module build tree, for cec-monitor-all.sh), fetching or building it first
+# LABEL -> IMG (kernel image) and MODDIR (its module directory, empty for the host's), fetching
+# or building it first
 # shellcheck disable=SC2034
 kernel() {
 	case $1 in
@@ -210,25 +193,21 @@ kernel() {
 		distro "$1" "$UBUNTU" "$UBUNTU_REL" "${UBUNTU_DEBS[@]}"
 		IMG=$C/k/$1/root/boot/vmlinuz-$UBUNTU_REL
 		MODDIR=$C/k/$1/root/lib/modules/$UBUNTU_REL
-		KDIR=$C/k/$1/root/usr/src/linux-headers-$UBUNTU_REL
 		;;
 	debian-6.12)
 		distro "$1" "$DEBIAN" "$DEBIAN_REL" "${DEBIAN_DEBS[@]}"
 		IMG=$C/k/$1/root/boot/vmlinuz-$DEBIAN_REL
 		MODDIR=$C/k/$1/root/lib/modules/$DEBIAN_REL
-		KDIR=$C/k/$1/root/usr/src/linux-headers-$DEBIAN_REL
 		;;
 	host)
 		IMG=/usr/lib/modules/$(uname -r)/vmlinuz
 		MODDIR=
-		KDIR=/usr/lib/modules/$(uname -r)/build
 		[ -r "$IMG" ] || die "host: no readable $IMG"
 		;;
 	debug)
 		debug_kernel
 		IMG=$C/kdebug/root/boot/vmlinuz-$DEBUG_REL
 		MODDIR=$C/kdebug/root/lib/modules/$DEBUG_REL
-		KDIR=$C/kdebug/build
 		;;
 	*) die "unknown kernel $1 (ubuntu-5.15 debian-6.12 host debug)" ;;
 	esac
@@ -297,7 +276,7 @@ main() {
 	mkdir -p "$C/logs"
 	tools
 	libcec
-	export PATH="$C/bin:$C/venv/bin:$C/xbin:$PATH"
+	export PATH="$C/bin:$C/venv/bin:$PATH"
 	for lab in "${labels[@]}"; do
 		kernel "$lab"
 		rm -f "$C/logs/$lab".*.log
@@ -309,5 +288,4 @@ main() {
 	matrix "${labels[@]}"
 }
 
-# cec-monitor-all.sh sources this file for its functions
-[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
+main "$@"
