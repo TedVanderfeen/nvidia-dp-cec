@@ -1,80 +1,93 @@
 # AGENTS.md
 
 Rules and facts for AI agents working in this repository. Human
-documentation: [`README.md`](README.md) (overview, requirements, status),
-[`docs/install.md`](docs/install.md) (everything a user does) and
+documentation: [`README.md`](README.md) (overview, requirements, limits,
+status), [`docs/install.md`](docs/install.md) (everything a user does) and
 [`docs/development.md`](docs/development.md) (architecture, layout, building,
 tests, packaging). Read `docs/development.md` before changing code; keep
 human-facing material in those files, not here. The design behind the
-current layout is [`docs/reports/userspace-only-option.md`](docs/reports/userspace-only-option.md)
-(D27–D37).
+current layout is [`docs/reports/serio-cec-design.md`](docs/reports/serio-cec-design.md)
+(Revision 1, D39–D53).
 
 ## Scope
 
 - HDMI-CEC for NVIDIA GPUs on Linux through DisplayPort→HDMI adapters that
   implement CEC-Tunneling-over-AUX (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
 - A real `/dev/cecN` per adapter, which the kernel's `drm_dp_cec.c` can't
-  register without NVIDIA providing a `drm_dp_aux`: a small C module
-  registers it, and a Rust daemon does all GPU access and registration
-  policy.
+  register without NVIDIA providing a `drm_dp_aux`: the in-tree `pulse8-cec`
+  driver registers it for an emulated Pulse-Eight dongle on a pty with the
+  `serport` line discipline, and a Rust daemon does all GPU access and
+  registration policy. No kernel code of our own.
 - Primary user: SteamOS on NVIDIA. Its cecd, steamos-manager and
-  cec-audio-control need only a kernel `/dev/cecN` with DRM connector info
-  (F9).
+  cec-audio-control need only a kernel `/dev/cecN` (F9); without DRM
+  connector info cecd sets the physical address itself.
 
 ## Architecture
 
 Described in [`docs/development.md`](docs/development.md#architecture). The
 invariants:
 
-- **`nvidia-dp-cec.ko`** (`kmod/nvidia-dp-cec.c`) is one C file. It
-  registers the CEC adapters the daemon asks for, under an auxiliary-bus
-  parent below the GPU (F21), passes `drivers/media/cec`'s requests and the
-  daemon's events through `/dev/nvidia-dp-cec`, and keeps a closed daemon's
-  adapters for `NVDPCEC_ORPHAN_GRACE_MS` (10 s) for a restarted daemon
-  (D32). It never calls NVIDIA code and makes no policy decision.
-- **`nvidia-dp-cecd`** (`daemon/`) does everything else: RM access
-  through `/dev/nvidiactl`, discovery, the engine (scan, pump, tunneling),
-  and display registration (DRM connector lookup through `/sys/class/drm`,
-  name, physical address, connector wait, unregister delay). Every install
-  runs it. "RM" names only NVIDIA's Resource Manager API (`shared/rm/`,
-  `daemon/src/nvctl.rs`).
+- **One binary, two processes** (D40), `nvidia-dp-cecd` (`daemon/`):
+  - **The port holder** (`hold`, `daemon/src/holder.rs`,
+    `nvidia-dp-cec-holder.service`) owns each emulated dongle: the pty, the
+    `serport` slave, the reader thread whose `read()` keeps the serio port
+    and its `/dev/cecN` registered, the `pulse8-cec` command answers, the
+    physical address ioctl on its one kept fd per node, the gates after a
+    port death and the resume barrier's answer. It makes no RM call, opens
+    nothing of NVIDIA's, and never blocks its main thread (no RM, no
+    `/dev/cecN` ioctl, no blocking write); it has no timer at idle.
+  - **The daemon** (`run`, `daemon/src/run.rs`, `nvidia-dp-cecd.service`)
+    does everything else: RM access through `/dev/nvidiactl`, discovery,
+    the engine (scan, pump, tunneling), and display registration (which
+    display gets a port, its physical address, the unregister delay; the DRM
+    connector only names it in the log, D47). "RM" names only NVIDIA's
+    Resource Manager API (`shared/rm/`, `daemon/src/nvctl.rs`).
+- **The holder protocol** (`daemon/src/holder_proto.rs`, both ends) is
+  protocol 1.0 on `/run/nvidia-dp-cec/holder.sock`: little-endian, framed,
+  bounded buffers, a hello with role and version. The holder outlives daemon
+  restarts, so the two can run different builds: a newer minor only adds
+  (bytes appended to the hello, kinds the other end skips after the hello);
+  anything else bumps the major, which makes the daemon exit 3 and the
+  installer restart the holder. The hello's leading bytes never change.
+- **The holder's build id** (`daemon/build.rs`, D42) hashes `holder.rs`,
+  `holder_proto.rs`, `pulse8.rs` and `sys.rs`; installers restart the holder
+  (re-creating every `/dev/cecN`) only when it or the protocol major changed.
+  Keep holder code in those files, and keep daemon-only code out of them
+  except `sys.rs`.
 - **One implementation per behaviour** (D23):
   - AUX, tunneling, EDID, pump, scan, RM display logic and the engine live
     once in `shared/`, which the daemon and the host tests include by
-    `#[path]`. It keeps its core-only rules for one release (D31):
+    `#[path]`. It keeps its `core`-only rules until it is folded into the
+    daemon crate after the merge (D31, D46):
     [`docs/development.md`](docs/development.md#the-shared-engine).
   - What needs `std` or the platform lives in `daemon/src/`.
   - A trait only where there are two real implementations (real/test
     fake).
-- **The module ↔ daemon interface** is alpha 0.3 (`include/uapi/`, mirrored
-  in `shared/uapi.rs`): the daemon adds adapters by key with their facts,
-  the module answers with ids and requests. While the major is 0, `HELLO`
-  requires an exact version match (D37). Call it "interface alpha 0.3" or
-  "interface 0.3", never "v3".
 
 ## Minimums
 
 |Component|Minimum|
 |---|---|
-|Kernel|5.11 with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS` (the module, design §2.2); 6.5 for DRM connector info (`connector_id` in sysfs; below it adapters register without it)|
+|Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is the oldest kernel `make vmtest` passes on; Ubuntu 22.04's 5.15 is the target (design §9.1)|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
-|Daemon toolchain|Rust 1.82 (`daemon/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31)|
+|systemd|254 for the daemon unit's `RestartSteps=`/`RestartMaxDelaySec=` (older versions skip them and retry every 2 s); Ubuntu 22.04's 249 is the oldest the units target|
+|Toolchain|Rust 1.82 (`daemon/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31) until the fold (D46)|
 
 ## Layout
 
 |Path|Contents|
 |---|---|
-|`kmod/`|The C kernel module and its Kbuild `Makefile`|
-|`include/uapi/`|Module ↔ daemon interface, alpha 0.3|
-|`daemon/`|Userspace daemon, cargo crate `nvidia-dp-cecd`|
-|`shared/`|`core`-only Rust used by the daemon and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan, uapi mirror|
+|`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, FFI|
+|`shared/`|`core`-only Rust used by the daemon and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan|
 |`tests/host/`|The one host test crate, with every fake|
-|`tests/vm/`|The module's VM test (`make vmtest`) and the CEC core fix's before/after test|
-|`packaging/`|`PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
+|`tests/vm/`|The holder's VM test (`make vmtest`) and the CEC core fix's before/after test|
+|`packaging/`|The two units and the resume barrier drop-in, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation; `planning/` holds the implementation tracker, `reports/` the designs, reviews and drafts|
 
-File-level detail: [`docs/development.md`](docs/development.md#layout).
+`kmod/` and `include/uapi/`, the C module of the previous design, are removed
+in this branch; its last tree is tag `c-module-final`. File-level detail:
+[`docs/development.md`](docs/development.md#layout).
 
 ## Hard rules
 
@@ -102,47 +115,72 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
      (`rs_resource.c`) and the ioctl path checks the top-level `NVOS*`
      structs, but nothing checks a same-size struct with a wrong layout, or
      controls whose table size is 0.
-5. **The NVIDIA boundary.** The module never calls NVIDIA code or references
-   NVIDIA symbols; only the daemon talks to RM, through `/dev/nvidiactl`.
-   Never work around the kernel's license and taint checks.
-6. **Never expose raw AUX access** to other programs or modules. Root is
-   required (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is `RMCTRL_FLAGS_PRIVILEGED`).
-   The daemon doesn't drop privileges itself; its unit
-   (`packaging/nvidia-dp-cecd.service`) confines it
-   (`CapabilityBoundingSet=CAP_SYS_ADMIN`, `NoNewPrivileges=yes`,
-   `DevicePolicy=closed`): keep it that way.
+5. **The NVIDIA boundary.** Only the daemon talks to RM, through the ioctls
+   on `/dev/nvidiactl` and `/dev/nvidiaN`; the holder opens nothing of
+   NVIDIA's. The project has no kernel code: never add a module or anything
+   else that calls NVIDIA kernel symbols (`nvidia_get_rm_ops()` and the
+   like), and never work around the kernel's license and taint checks.
+   The only kernel parts we use are upstream: `drivers/media/cec`,
+   `pulse8-cec` and `serport`, through their userspace APIs.
+6. **Never expose raw AUX access** to other programs. Root is required
+   (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is `RMCTRL_FLAGS_PRIVILEGED`). The
+   holder's socket carries CEC frames, ports and physical addresses, never
+   DPCD addresses or AUX transfers, and stays root-only (`RuntimeDirectory`
+   mode 0700, `UMask=0077`). Neither process drops privileges itself; their
+   units confine them, and keep it that way:
+   - `packaging/nvidia-dp-cec-holder.service`:
+     `CapabilityBoundingSet=CAP_SYS_ADMIN` (for `TIOCSETD`),
+     `NoNewPrivileges=yes`, `DevicePolicy=closed` with only `/dev/ptmx`,
+     `char-pts` and `char-cec`, `RestrictAddressFamilies=AF_UNIX`,
+     `PrivateNetwork=yes`, `ProtectKernelModules=yes` (the modules load in
+     the `+` `ExecStartPre=`).
+   - `packaging/nvidia-dp-cecd.service`:
+     `CapabilityBoundingSet=CAP_SYS_ADMIN`, `NoNewPrivileges=yes`,
+     `DevicePolicy=closed` with only `char-nvidia` and
+     `char-nvidia-frontend`, `RestrictAddressFamilies=AF_UNIX` (the holder's
+     socket), `PrivateNetwork=yes`.
 7. **Dependencies.**
-   - The module is plain C, built by kbuild with the kernel's own compiler
-     (`LLVM=1` for clang-built kernels); it uses only upstream kernel APIs
-     available since 5.11.
-   - The daemon is Rust built with cargo on stable, with no external crates
-     (the FFI `std` lacks is hand-written in `daemon/src/sys.rs`), and needs
-     nothing at runtime beyond the C library (glibc and `libgcc_s`
-     dynamically). SteamOS gets a static musl binary; target environments
-     include read-only-rootfs distros without a toolchain.
+   - Rust built with cargo on stable, with no external crates: the FFI `std`
+     lacks (ioctls, pty, inotify, `sd_notify`, signal masks) is hand-written
+     in `daemon/src/sys.rs`, the only `extern "C"` block. At runtime nothing
+     beyond the C library (glibc and `libgcc_s` dynamically), no libsystemd.
+   - SteamOS gets a static musl binary (`make static`), built in Valve's
+     toolchain (D48); target environments include read-only-rootfs distros
+     without a toolchain.
+   - Development uses pixi (`pixi.toml`, conda-forge) for the everyday
+     checks. Binaries pixi builds carry an RPATH into `.pixi/` and are for
+     development only; release builds (`makepkg`, `steamos/build.sh`) never
+     use pixi.
 8. **Keep responsibilities clean.**
    - The CEC protocol (logical-address claiming, core messages, retries,
-     timing) belongs to `drivers/media/cec` and the adapter's firmware.
-     Neither the module nor the daemon makes CEC decisions: no address
-     claiming, no replies, no retries beyond what `TX_MESSAGE_INFO` encodes.
-   - The C module holds no logic beyond marshalling between
-     `drivers/media/cec` and the control device, the orphan grace and the
-     re-attach rule; registration policy is the daemon's.
+     timing) belongs to `drivers/media/cec`, `pulse8-cec` and the adapter's
+     firmware. Neither the holder nor the daemon makes CEC decisions: no
+     address claiming, no replies, no retries. The daemon puts each transmit
+     on the bus once; `drivers/media/cec` retries.
+   - A transmit a daemon took is never sent again: when that daemon
+     disconnects, the holder fails it (`TRANSMIT_FAILED_LINE`), and a
+     restarted daemon never gets it (D51). The holder holds only transmits no
+     daemon took yet, up to the 1.5 s bound (D43). A transmit the daemon took
+     before a detected resume, or that the holder cancelled with `K`, is
+     dropped, never sent late.
+   - The holder answers `pulse8-cec`'s own commands (set-up, ping, ack mask,
+     controlled mode) from its emulated firmware state; that is emulation,
+     not a CEC decision. Registration policy is the daemon's
+     (`daemon/src/registry.rs`); the holder only keeps ports alive and
+     re-creates them.
    - A line belongs in `daemon/src/` rather than `shared/` only if it uses
      `std` or a platform API.
-   - Any change to the module ↔ daemon interface bumps the version in
-     `include/uapi/` and updates `shared/uapi.rs`, its assertions and
-     `tests/host/uapi_offsets.c`.
 9. **Testing on real hardware.**
    - Read-only probes are always fine.
-   - Writing DPCD, loading the module, starting the daemon or installing
-     packages on someone's machine needs their go-ahead.
-   - Never reboot or restart a display session to test without asking.
+   - Writing DPCD, loading kernel modules (`serport`, `pulse8-cec`),
+     starting the holder or the daemon, or installing packages on someone's
+     machine needs their go-ahead.
+   - Never reboot, suspend or restart a display session to test without
+     asking.
    - If a local, untracked `STEAM-MACHINE.md` exists, it describes the
-     primary test rig (SteamOS): how to connect, build for its kernel,
-     deploy, check and undo. Use it for anything checked on that system, and
-     never commit it or copy its contents (hosts, addresses) into tracked
-     files.
+     primary test rig (SteamOS): how to connect, build for it, deploy, check
+     and undo. Use it for anything checked on that system, and never commit
+     it or copy its contents (hosts, addresses) into tracked files.
 10. **Commit every change.** Each completed change (code, docs, tracker
     updates) is committed on its own with a message describing what changed;
     never leave finished work uncommitted.
@@ -155,47 +193,50 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
   code.
 - When behaviour, requirements or status change in a way users see, update
   the docs in the same change. Each fact has one owner and every other place
-  links to it: requirements and status in `README.md`, user steps in
+  links to it: requirements, limits and status in `README.md`, user steps in
   `docs/install.md`, internals in `docs/development.md`, agent rules here.
   `README.md` and `docs/install.md` describe the code as it is, in the
   present tense: no history, earlier builds, re-verification or protocol
-  versions (the interface name in a log line a user sees, such as
-  `interface 0.3`, is fine). `docs/development.md` may use the past for
-  design rationale ("we tried X; it failed because Y, so Z"), not as a
-  changelog. History lives in the tracker and `docs/reports/`.
+  history (a version in a line a user sees, such as `holder protocol 1.0`,
+  is fine; so is the migration from the kernel-module install, a step users
+  take). `docs/development.md` may use the past for design rationale ("we
+  tried X; it failed because Y, so Z"), not as a changelog. History lives in
+  the tracker and `docs/reports/`.
 - Name the concrete thing, never a broad label: not "the framework does the
-  protocol" but which component (`drivers/media/cec`, cecd, the adapter's
-  firmware, RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL`) does which job
-  (logical-address claiming, retransmission, ...). The same applies to
-  "the driver", "the stack", "the registers", "the state".
+  protocol" but which component (`drivers/media/cec`, `pulse8-cec`, the
+  holder, cecd, the adapter's firmware, RM's
+  `NV0073_CTRL_CMD_DP_AUXCH_CTRL`) does which job (logical-address claiming,
+  retransmission, ...). The same applies to "the driver", "the stack", "the
+  registers", "the state".
 - Reference sources:
   - NVIDIA open-gpu-kernel-modules: `src/common/sdk/nvidia/inc/`,
     `src/nvidia/generated/g_disp_objs_nvoc.c` for control flags, and
     `kernel-open/nvidia/nv.c` for the ioctl path and its PM lock.
   - Linux: `drm_dp_cec.c`, `include/drm/display/drm_dp.h`,
-    `include/media/cec.h` and `include/linux/auxiliary_bus.h`, at 5.11 for
-    the module's minimum.
+    `include/media/cec.h`, `drivers/media/cec/usb/pulse8/pulse8-cec.c`,
+    `drivers/input/serio/serport.c` and `drivers/media/cec/core/`.
+  - cecd (holo/linux-cec) for what SteamOS's CEC client does with
+    `/dev/cecN`.
   - Specs: VESA DisplayPort 1.3 §5.3.3.3.1 (CEC-Tunneling-over-AUX) and the
     HDMI 1.4b CEC spec.
 - Checks (commands and details:
   [`docs/development.md`](docs/development.md#tests)):
-  - `make test`: every host test through cargo, warnings as errors, no GPU
-    needed; includes the uapi cross-check against the C header.
-  - `make` (and `make static`, with the musl target) builds the daemon
-    warning-free; it is also the dead-code check for `shared/`.
-  - `make -C kmod [KDIR=…] W=1` builds the module warning-free against the
-    running kernel's headers and against the test rig's SteamOS headers
-    (GCC). `nm -u kmod/nvidia-dp-cec.ko | grep -i nv` finds nothing
-    (rule 5).
-  - `make vmtest`: the module on Ubuntu 5.15, Debian 6.12, the host kernel
-    and a debug kernel, no GPU needed ([`tests/vm/README.md`](tests/vm/README.md)).
+  - `pixi run check`: `make` (the daemon, warning-free; also the dead-code
+    check for `shared/`), `make test` (every host test through cargo,
+    warnings as errors, no GPU or root needed), the shellcheck lint of the
+    packaging scripts and `python3 tools/nvaux-probe.py --help`.
+  - `make static` builds the musl binary warning-free (the musl target is
+    outside pixi).
+  - `make vmtest`: the holder against the kernel's `serport` and
+    `pulse8-cec` in VMs, plus the systemd suite with the real units, no GPU
+    needed ([`tests/vm/README.md`](tests/vm/README.md)). Run it for changes
+    to the holder, `pulse8.rs`, `sys.rs` or the units.
+  - Packaging changes: in `packaging/` (a scratch copy if it writes into
+    the tree), `makepkg -f` and `namcap` on the result;
+    `packaging/steamos/install.sh --dry-run`.
   - `git grep -nP '^(?!\s*//).*(?<![\w.])(std|alloc|kernel|crate)::' -- shared/`
-    finds nothing: no `std`, `alloc`, `kernel` or `crate` paths in shared
-    code outside comments (method calls such as `.alloc::<T>()` don't
-    count).
-  - `python3 tools/nvaux-probe.py --help` must run anywhere.
-  - Packaging changes: `shellcheck` as in the development guide; in
-    `packaging/`, `makepkg -f` and `namcap`; `packaging/steamos/install.sh
-    --dry-run`.
+    finds nothing while `shared/` exists: no `std`, `alloc`, `kernel` or
+    `crate` paths in shared code outside comments (method calls such as
+    `.alloc::<T>()` don't count).
   - Integration testing uses `cec-ctl`, `cec-compliance` and, on SteamOS,
     cecd.

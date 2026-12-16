@@ -6,8 +6,9 @@ support CEC-Tunneling-over-AUX.
 The Linux kernel supports CEC over these adapters (`drm_dp_cec.c`), but only
 for display drivers that give it a `struct drm_dp_aux`, the object that
 performs DisplayPort AUX transfers: amdgpu, i915 and nouveau do, NVIDIA's
-driver does not. This project registers a standard `/dev/cecN` for each
-adapter instead. No extra hardware is needed beyond the adapter.
+driver does not. This project gives each adapter a standard `/dev/cecN`
+instead, without a kernel module of its own. No extra hardware is needed
+beyond the adapter.
 
 Every program that uses the kernel CEC API (`/dev/cecN`) then works with the
 NVIDIA driver:
@@ -22,64 +23,102 @@ NVIDIA driver:
 - **Everywhere:** `cec-ctl`, libcec and the applications built on it, such as
   Kodi.
 
-It has two parts:
+## How it works
 
-- **`nvidia-dp-cec.ko`**, a small C kernel module. It registers each adapter's
-  `/dev/cecN` with the kernel's CEC framework (`drivers/media/cec`), under an
-  auxiliary-bus parent device below the GPU, and exposes the control device
-  `/dev/nvidia-dp-cec`. When the daemon goes away, it keeps the adapters for
-  10 s (the orphan grace), so a restarted daemon takes them over with the
-  same `/dev/cecN`. It never calls the NVIDIA driver.
-- **`nvidia-dp-cecd`**, a Rust service that does everything else
-  through `/dev/nvidiactl`: it finds the GPUs and their DisplayPort displays,
-  checks each adapter for CEC tunneling, reads the TV's physical address
-  from the EDID, finds the DRM connector, asks the module to register the
-  adapter, and carries every CEC message over the DP AUX channel.
+One program, `nvidia-dp-cecd`, runs as two systemd services:
+
+- **The port holder** (`nvidia-dp-cecd hold`, `nvidia-dp-cec-holder.service`)
+  plays a Pulse-Eight USB CEC dongle on a pseudo-terminal, one per display.
+  The kernel's own `serport` line discipline and `pulse8-cec` driver take it
+  for a real dongle and register its `/dev/cecN` with the kernel's CEC
+  framework (`drivers/media/cec`). The holder never touches the GPU, and it
+  keeps every `/dev/cecN` while the daemon restarts.
+- **The daemon** (`nvidia-dp-cecd run`, `nvidia-dp-cecd.service`) does
+  everything that needs the NVIDIA driver, through `/dev/nvidiactl`: it finds
+  the GPUs and their DisplayPort displays, checks each adapter for CEC
+  tunneling, reads the TV's physical address from the EDID, asks the holder
+  for a port per CEC-capable display, and carries every CEC message between
+  the holder and the adapter over the DP AUX channel.
+
+How the parts fit together: [`docs/development.md`](docs/development.md#architecture).
 
 ## Requirements
 
 |Component|Requirement|
 |---|---|
-|Kernel|Linux 5.11 or newer with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, plus its headers. Linux 6.5 or newer for the DRM connector info that SteamOS's cecd needs; on older kernels `/dev/cecN` has no connector info, which `cec-ctl` and libcec don't need|
+|Kernel|The in-tree `pulse8-cec` driver and `serport`, as modules or built in: `CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (which selects `CONFIG_SERIO_SERPORT`). SteamOS, Arch's `linux`, CachyOS, Fedora rawhide, Debian 13 and Ubuntu 22.04 ship them as modules. Nothing is built for the kernel, so there are no kernel headers, no module signing for Secure Boot and no rebuild after a kernel update|
 |NVIDIA driver|535 or newer, open or closed kernel modules. The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
-|Build|The module builds with the kernel's own C compiler (DKMS on Arch). The daemon builds with Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds both itself, with Valve's packages|
+|systemd|Both services are systemd units. systemd 254 or newer for the daemon's growing restart delay; older versions retry every 2 s|
+|Build|Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds it itself, with Valve's packages|
 
-The daemon runs as root under a hardened systemd unit
-(`CAP_SYS_ADMIN` only), because the NVIDIA driver allows DisplayPort AUX
-access only to root.
+Both services run as root under hardened systemd units (`CAP_SYS_ADMIN`
+only): the NVIDIA driver allows DisplayPort AUX access only to root, and
+`serport` attaches only for `CAP_SYS_ADMIN`.
+
+## What you get
+
+- One `/dev/cecN` per CEC-capable display. Its adapter is named `serioN`
+  (driver `pulse8-cec`), because the kernel sees a serial dongle; in sysfs it
+  sits under `/sys/devices/serioN`, not under the GPU.
+  `sudo nvidia-dp-cecd status` lists which display each `/dev/cecN` belongs
+  to ([install guide](docs/install.md#troubleshooting)).
+- The physical address from the TV's EDID, and the daemon's log names the DRM
+  connector (`NVIDIA DP-1`) next to the `/dev/cecN`.
+- `/dev/cecN` stays across daemon restarts, crashes and updates of the daemon
+  alone. It is re-created at every system suspend, about 1.3 s after
+  wake-up, when an update changes the holder, and when the display has been
+  gone for 60 s.
+
+## Limits
+
+- **No DRM connector info** on `/dev/cecN`: `pulse8-cec` can't carry it. cecd
+  then sets the physical address itself from its own EDID lookup, which with
+  one HDMI display agrees with the daemon's. With several HDMI displays cecd
+  can pick another display's address, or none; set `physical_address` in
+  cecd's configuration until cecd handles it
+  ([pending cecd issue](docs/reports/cecd-issue-phys-addr-ambiguous.md)).
+- **One logical address** per adapter, as `pulse8-cec` registers.
+- **Monitor-all** (`cec-ctl -M`) shows other devices' traffic only when the
+  daemon runs with `run --snoop`, a debugging switch, off by default
+  ([install guide](docs/install.md#monitoring-all-cec-traffic)).
+- **cecd and permissions:** cecd runs as the desktop user, so it can open a
+  `/dev/cecN` only once udev has given the active session access to it, and
+  cecd 0.3.0 never retries a node it could not open. The holder waits for
+  seat0's active session before re-creating a node after suspend, but a node
+  created while no session is active (a holder restart during a VT switch)
+  stays unused until cecd restarts
+  ([pending cecd issue](docs/reports/cecd-issue-eacces-no-retry.md)).
+- **Logical address at suspend:** cecd re-claims its logical address on a DRM
+  property change that nvidia-drm makes at suspend entry, and that claim can
+  fail while the NVIDIA driver suspends
+  ([pending cecd issue](docs/reports/cecd-issue-la-lost-at-suspend.md)); the
+  `/dev/cecN` re-created at resume makes cecd configure it and claim again.
+- **Retries** happen in `drivers/media/cec`, not in the adapter: a message
+  nobody acknowledges goes on the bus up to 4 times, each a round trip
+  through the daemon.
+- **No CEC through DisplayPort MST hubs.**
 
 ## Status
 
-On the test rig: RTX 5060, open driver 620.85.02 with
-`NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 (kernel 7.2.15),
-Chrontel CH7218 adapter, TCL TV.
+The host tests (`make test`) cover the holder, its protocol, the emulated
+dongle and the daemon; the VM test (`make vmtest`,
+[`tests/vm/README.md`](tests/vm/README.md)) runs the holder against the
+kernel's `serport` and `pulse8-cec`, and both units under systemd. Neither
+needs a GPU. This version has not yet run on the test rig: RTX 5060, open
+driver 620.85.02 with `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8
+(kernel 7.2.15), Chrontel CH7218 adapter, TCL TV.
 
-|Area|Result|
-|---|---|
-|SteamOS install|Install over a previous version, dry run, update of `nvidia-dp-cecd` alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
-|`/dev/cec0`|Appears with the DRM connector and the TV's physical address; cecd claims its logical address|
-|CEC traffic|`cec-ctl` queries to the TV (power status, OSD name, CEC version, audio status) answer in 18–55 ms; TV standby and wake over CEC work|
-|`nvidia-dp-cecd` restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. When `nvidia-dp-cecd` stays stopped for longer than 10 s, the adapter goes, and cecd finds the new one once `nvidia-dp-cecd` starts again|
-|Unloading|`rmmod` is refused while cecd or `nvidia-dp-cecd` holds the module, and works once they stop|
-|Suspend and resume|No AUX errors at suspend entry; CEC resumes within milliseconds of wake-up|
-|Idle CPU|About 0.17 % of one core, waking on DisplayPort IRQ events|
-|Monitor-all|`cec-ctl -M` shows other devices' traffic only when it starts before the adapter is configured, or after the next TV power cycle, because of a bug in the kernel's CEC core; normal use doesn't need it. See [the install guide](docs/install.md#monitor-all-started-on-a-configured-adapter)|
-
-In VMs (`make vmtest`, no GPU): the module on Ubuntu 22.04's 5.15, Debian
-13's 6.12, CachyOS 7.3 and a mainline 7.3 debug kernel: the control device,
-registration, the orphan grace and take-over, unload while in use, and 20
-load and unload cycles with no kernel warnings.
-
-Not tested: the TV remote's keys and TV volume through Steam; HDMI replug;
-taking over an adapter whose DRM connector is not found after a daemon
-restart (VMs only); suspend through `nvidia-suspend.service`;
-`install.sh --uninstall`; the rebuild after a SteamOS update; the Arch
-package on a machine; other distributions; the closed driver; drivers
-535–550; more than one GPU; kernels below 6.5 on hardware;
+Not tested on hardware: install, update, migration from the kernel-module
+version and uninstall with `install.sh`; both units confined; daemon and
+holder restarts; suspend and resume with the resume barrier, and the TV
+wake after it; the logical address after a suspend with the TV in standby;
+round-trip times and idle CPU; the TV remote's keys and TV volume through
+Steam; HDMI replug; several HDMI displays; suspend through
+`nvidia-suspend.service`; the Arch package on a machine; other
+distributions; the closed driver; drivers 535–550; more than one GPU;
 `cec-compliance`; long-running use; adapters without DisplayPort IRQ events
-(polling); Secure Boot with enforced module signatures. Not supported: CEC
-through DisplayPort MST hubs.
+(polling).
 
 Progress, and every decision and finding with its evidence:
 [`docs/planning/implementation-tracker.md`](docs/planning/implementation-tracker.md).
@@ -101,4 +140,4 @@ path yet.
 
 ## Licence
 
-MIT, see [`LICENSE`](LICENSE). The kernel module is `Dual MIT/GPL`.
+MIT, see [`LICENSE`](LICENSE).

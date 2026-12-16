@@ -4,9 +4,21 @@ Requirements (kernel, NVIDIA driver, adapter, toolchain) are in the
 [README](../README.md#requirements). How the parts fit together, and building
 by hand: [`development.md`](development.md).
 
-Every install has the same parts: the kernel module `nvidia-dp-cec.ko`,
-loaded at boot, and `nvidia-dp-cecd.service`, which runs the daemon
-once the module's `/dev/nvidia-dp-cec` exists.
+Every install has the same parts, all from the one binary `nvidia-dp-cecd`:
+
+- `nvidia-dp-cec-holder.service`, the port holder: it loads the kernel's
+  `serport` and `pulse8-cec` modules and keeps an emulated Pulse-Eight dongle,
+  and with it a `/dev/cecN`, for each display the daemon asks for;
+- `nvidia-dp-cecd.service`, the daemon: it finds the CEC-capable displays
+  and carries their CEC traffic through the NVIDIA driver;
+- the resume barrier, a drop-in for `systemd-suspend.service`,
+  `systemd-hibernate.service`, `systemd-hybrid-sleep.service` and
+  `systemd-suspend-then-hibernate.service`: after a system sleep, logind
+  announces the resume only once cecd has opened the re-created `/dev/cecN`
+  (at most 1.5 s later), so cecd's wake request reaches the TV;
+- `nvidia-dp-cec-volume@.service`, for [TV volume](#tv-volume).
+
+Both services are enabled and start at boot.
 
 ## Check your adapter
 
@@ -30,11 +42,19 @@ GPU 0000:01:00.0 [10de:2d05]
 ```
 
 `CEC tunneling: yes` means the adapter works. The `DRM connector:` line says
-which connector shows the display, or why none was found. Without a Rust
-toolchain, `sudo python3 tools/nvaux-probe.py` prints the raw DPCD bytes
-instead: receiver capabilities (`0x0000`), sink and branch OUI/ID (`0x0400`,
+which connector shows the display, or why none was found; the daemon uses it
+only to name the display in its log. Without a Rust toolchain,
+`sudo python3 tools/nvaux-probe.py` prints the raw DPCD bytes instead:
+receiver capabilities (`0x0000`), sink and branch OUI/ID (`0x0400`,
 `0x0500`) and `0x3000`–`0x3004`; bit 0 of `0x3000` set means the adapter
 tunnels CEC.
+
+The kernel must have `serport` and `pulse8-cec`; this prints the path of each
+module, or `(builtin)`, and fails when one is missing:
+
+```bash
+modinfo -n serport pulse8-cec
+```
 
 ## SteamOS
 
@@ -56,89 +76,113 @@ the anonymous download fails: use a checkout.
 
 |Option|Effect|
 |---|---|
-|`--dry-run`|Builds nothing and changes nothing: prints the build plan (the kernel's headers package, checked on Valve's mirror), the files it would install and every change it would make. It still downloads the source|
+|`--dry-run`|Builds nothing and changes nothing: prints the build plan, the files it would install and every change it would make. It still downloads the source|
 |`--ref REF`|The source to download (only for a downloaded `install.sh`)|
 |`--user NAME`|The desktop user for [TV volume](#tv-volume); default the user running the script|
-|`--sign-key KEY --sign-cert CERT`|Sign the module (see [Secure Boot](#secure-boot))|
 |`--uninstall`|Remove everything ([Uninstalling](#uninstalling))|
 
-SteamOS has no compiler or kernel headers, replaces its root filesystem on
-every update, and keeps only an allowlist of `/etc`. The script:
+SteamOS has no compiler, replaces its root filesystem on every update, and
+keeps only an allowlist of `/etc`. The script:
 
-1. stops at once when the kernel refuses unsigned modules and there is no
-   enrolled key to sign with ([Secure Boot](#secure-boot));
-2. builds in a throwaway chroot: an overlay of the running root filesystem
-   on a tmpfs (about 2 GB of memory while it builds), into which pacman
-   installs `gcc`, `make`, `pahole`, `rust` and `rust-musl` from Valve's own
-   repositories, plus the `linux-neptune-*-headers` package of the running
-   kernel from Valve's mirror. It builds the module for the running kernel
-   and a static daemon there, signs the module when given a key, and undoes
-   every mount afterwards; nothing of the chroot reaches the disk. A failed
-   build leaves its log in `/tmp/nvidia-dp-cec-build.log`;
+1. stops at once when the running kernel lacks `serport` or `pulse8-cec`;
+2. builds the daemon in a throwaway chroot: an overlay of the running root
+   filesystem on a tmpfs, into which pacman installs `gcc`, `make`, `rust`
+   and `rust-musl` from Valve's own repositories. It builds a static binary
+   there and undoes every mount afterwards; nothing of the chroot reaches the
+   disk. A failed build leaves its log in `/tmp/nvidia-dp-cec-build.log`;
 3. installs under `/home/.nvidia-dp-cec` (root-owned; survives OS updates):
-   `modules/<kernel release>/nvidia-dp-cec.ko` (the module of one previous
-   kernel is kept, for the boot menu's previous SteamOS version),
-   `bin/nvidia-dp-cecd`, `lib/` (the install scripts), `share/` (the
-   volume drop-in template) and `version` (the installed version: the
-   downloaded ref and its commit, or the checkout's `r<commits>.<hash>`,
-   with `-dirty` for local changes);
-4. installs three units in `/etc/systemd/system`:
-   `nvidia-dp-cec-load.service` (loads the module at boot with `insmod`),
-   `nvidia-dp-cecd.service` (the daemon; only `/home/.nvidia-dp-cec`
-   of `/home` is visible to it, read-only) and
-   `nvidia-dp-cec-volume@.service` ([TV volume](#tv-volume)). It enables
-   the first two, and `nvidia-dp-cec-volume@deck.service` when
-   cec-audio-control is installed;
-5. loads the module if none is loaded. If an older build is loaded, it swaps
-   it, stopping `nvidia-dp-cecd`, cecd and cec-audio-control while it does
-   (they keep `/dev/cecN` open) and starting them again. If only
-   `nvidia-dp-cecd` changed, it restarts only `nvidia-dp-cecd`; `/dev/cecN`
-   stays and cecd notices nothing.
+   `bin/nvidia-dp-cecd`, `lib/` (the install scripts), `share/` (the volume
+   drop-in template) and `version` (the installed version: the downloaded
+   ref and its commit, or the checkout's `r<commits>.<hash>`, with `-dirty`
+   for local changes);
+4. installs in `/etc/systemd/system`, which SteamOS keeps across updates:
+   `nvidia-dp-cec-holder.service` and `nvidia-dp-cecd.service` (of `/home`
+   only `/home/.nvidia-dp-cec` is visible to them, read-only), both enabled;
+   the resume barrier's drop-in in each sleep service's `.service.d`
+   directory; and `nvidia-dp-cec-volume@.service`, with
+   `nvidia-dp-cec-volume@deck.service` enabled when cec-audio-control is
+   installed;
+5. puts the new build into service: when the holder's part of the binary
+   changed, it restarts the holder, which re-creates every `/dev/cecN` once
+   (cecd and cec-audio-control find the new ones by themselves); otherwise it
+   restarts only `nvidia-dp-cecd`, and `/dev/cecN` stays. Then it starts
+   whatever isn't running yet.
 
-It ends with `installed nvidia-dp-cec <version> for <kernel>` and the
-commands to check the result.
+It ends with `installed nvidia-dp-cec <version>` and the commands to check
+the result.
 
 **To update,** run the script again: download it again, or `git pull` in
 the checkout first.
 
-**After a SteamOS update that brings a new kernel, run the script again.**
-Until then the module does not load (`systemctl status nvidia-dp-cec-load`
-shows a failed assertion), the daemon's unit is skipped, CEC is off, and
-`nvidia-dp-cec-volume@deck` writes no WirePlumber drop-in, so the volume
-stays on the PC's HDMI output. The SteamOS update does not run the script.
+**A SteamOS update needs nothing.** Nothing is built for the kernel. A
+SteamOS kernel without `pulse8-cec` would make
+`nvidia-dp-cec-holder.service` fail at boot (`systemctl status
+nvidia-dp-cec-holder`).
 
 ## Arch Linux
 
-Needs `base-devel`, `git`, `dkms` and the headers package of every kernel
-you boot (`linux-headers`, `linux-lts-headers`, `linux-cachyos-headers`, …).
-`makepkg -s` installs the rest of the build dependencies (`rust`), and its
-`check()` runs the host tests. The package is built from the checkout's
-committed `HEAD`; uncommitted changes are left out.
+Needs `base-devel` and `git`. `makepkg -s` installs the rest of the build
+dependencies (`rust`), and its `check()` runs the host tests. The package is
+built from the checkout's committed `HEAD`; uncommitted changes are left out.
 
 ```bash
 git clone https://github.com/TedVanderfeen/nvidia-dp-cec
 cd nvidia-dp-cec/packaging
 makepkg -si
-sudo modprobe nvidia_dp_cec                                 # or reboot
 ```
 
-It builds one package, `nvidia-dp-cec`:
+It builds one package, `nvidia-dp-cec`; installing it enables and starts
+both services, and warns when the running kernel lacks `serport` or
+`pulse8-cec`.
 
 |Part|Where|
 |---|---|
-|The module's source for DKMS, which builds it for every installed kernel with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, and again on every kernel update|`/usr/src/nvidia-dp-cec-<version>/`|
-|Loading at boot|`/usr/lib/modules-load.d/nvidia-dp-cec.conf`|
 |The daemon, dynamically linked|`/usr/bin/nvidia-dp-cecd`|
-|`nvidia-dp-cecd.service`, started by a udev rule when the module creates `/dev/nvidia-dp-cec`|`/usr/lib/systemd/system/`, `/usr/lib/udev/rules.d/90-nvidia-dp-cecd.rules`|
+|`nvidia-dp-cec-holder.service`, `nvidia-dp-cecd.service`|`/usr/lib/systemd/system/`|
+|The resume barrier|`/usr/lib/systemd/system/systemd-{suspend,hibernate,hybrid-sleep,suspend-then-hibernate}.service.d/90-nvidia-dp-cec.conf`|
 |`nvidia-dp-cec-volume@.service` and its drop-in template ([TV volume](#tv-volume))|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|
-|The install scripts and the pacman hook `95-nvidia-dp-cec-swap.hook`|`/usr/lib/nvidia-dp-cec/`, `/usr/share/libalpm/hooks/`|
+|The install scripts and the pacman hook `95-nvidia-dp-cec-restart.hook`|`/usr/lib/nvidia-dp-cec/`, `/usr/share/libalpm/hooks/`|
 
-**To update,** `git pull`, then `makepkg -si`. When the module is loaded and
-the new build changed it, `95-nvidia-dp-cec-swap.hook` swaps it in place,
-stopping cecd, cec-audio-control and `nvidia-dp-cecd` while it does and
-starting them again. When only `nvidia-dp-cecd` changed, the hook restarts
-only `nvidia-dp-cecd`, and `/dev/cecN` stays. By hand:
-`sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`.
+**To update,** `git pull`, then `makepkg -si`. `95-nvidia-dp-cec-restart.hook`
+then restarts the holder when its part of the binary changed (every
+`/dev/cecN` is re-created once), else only `nvidia-dp-cecd`, and
+`/dev/cecN` stays. By hand: `sudo /usr/lib/nvidia-dp-cec/restart.sh
+if-changed`.
+
+## Replacing the kernel-module version
+
+An install of the kernel-module version (the module `nvidia_dp_cec`, tag
+`c-module-final`) is replaced in the same run that installs this one:
+
+1. cecd, cec-audio-control and `nvidia-dp-cecd` stop (they keep `/dev/cecN`
+   open, which pins the module), and the module is unloaded;
+2. SteamOS: `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`
+   are deleted. Arch: the old package's DKMS source, module builds and
+   `modules-load.d` file go with the upgrade; `dkms` and the kernel headers
+   stay installed until you remove them;
+3. the holder and the daemon start, then cecd again, and the script lists
+   each new `/dev/cecN` with its `serioN` adapter and physical address.
+
+- **SteamOS:** `bash install.sh` as above.
+- **Arch:** `git pull`, then `makepkg -si` in `packaging/`. When the module
+  isn't loaded, the upgrade prints the command that enables and starts both
+  services.
+
+A Machine Owner Key enrolled to sign the module stays enrolled. To remove
+it, give `mokutil` the certificate you enrolled (`MOK.der`, or DKMS's
+`/var/lib/dkms/mok.pub`):
+
+```bash
+sudo mokutil --delete MOK.der    # asks for a one-time password
+```
+
+Reboot; MokManager starts before the system: choose *Delete MOK*,
+*Continue*, *Yes*, enter that password, and reboot.
+
+**Going back** to the kernel-module version: uninstall this version
+([Uninstalling](#uninstalling)), then install tag `c-module-final` as that
+version's `docs/install.md` describes (SteamOS: `bash install.sh --ref
+c-module-final`).
 
 ## TV volume
 
@@ -150,10 +194,10 @@ packages elsewhere).
 
 - The drop-in fixes the PC's HDMI output at full volume and sends volume
   changes to the TV through `cec-audio-control`, which only works over CEC,
-  so it must not outlive the module. `nvidia-dp-cec-volume@USER.service`
-  writes it at boot only if `nvidia_dp_cec` is loaded, removes it otherwise
-  and when stopped, and restarts WirePlumber, which reads drop-ins only when
-  it starts.
+  so it must not outlive CEC. `nvidia-dp-cec-volume@USER.service` writes it
+  at boot only if `nvidia-dp-cec-holder.service` is enabled and the kernel
+  has `pulse8-cec`, removes it otherwise and when stopped, and restarts
+  WirePlumber, which reads drop-ins only when it starts.
 - It is system-wide, `/etc/wireplumber/wireplumber.conf.d/90-nvidia-dp-cec-volume.conf`
   (on SteamOS under `/run/wireplumber`, which SteamOS rebuilds at every
   boot).
@@ -173,226 +217,151 @@ Uninstalling stops and disables every instance, which removes the drop-in.
 
 With cecd running (SteamOS), turning the TV off with its own remote makes the
 TV broadcast `<Standby>`, and cecd suspends the PC; the controller wakes it.
-That is cecd's behaviour, not the module's. To keep the PC running when
+That is cecd's behaviour, not nvidia-dp-cec's. To keep the PC running when
 the TV goes off, turn off **Sleep when turning off the TV** in Steam's
 settings, under HDMI CEC. Steam writes it to cecd as `allow_standby`;
 without Steam (cecd alone), set `allow_standby = false` in a file under
 `~/.config/cecd/config.d/`.
 
-## Secure Boot
-
-A kernel either requires module signatures, refusing unsigned modules and
-modules signed with a key it doesn't trust, or loads unsigned modules and
-marks itself tainted (taint flag `E`). It requires them when:
-
-- `module.sig_enforce` is on (`cat /sys/module/module/parameters/sig_enforce`
-  prints `Y`): kernels built with `CONFIG_MODULE_SIG_FORCE`, booted with
-  `module.sig_enforce=1`, or with Secure Boot on and an IMA architecture
-  policy (Bazzite, Ubuntu); or
-- kernel lockdown is in `integrity` or `confidentiality` mode
-  (`cat /sys/kernel/security/lockdown`), which some kernels (Ubuntu) turn on
-  with Secure Boot.
-
-Secure Boot alone (`mokutil --sb-state`) doesn't decide it: CachyOS's and
-SteamOS's kernels load unsigned modules, tainting, with Secure Boot on. There
-the SteamOS script only notes that the unsigned module taints the kernel.
-
-When a kernel the module is built for refuses unsigned modules and there is
-no enrolled key to sign it with, the module would not load, so the SteamOS
-script and the Arch package build stop before changing anything. The key
-(and `mokutil`) is only checked in that case. With Secure Boot on, the
-message is:
-
-```text
-Secure Boot is enabled on this machine but you do not have enrolled signing keys, aborting install. Please see docs/install.md for instructions on generating and enrolling Secure Boot keys for kernel module signing.
-```
-
-With Secure Boot off (a kernel that enforces signatures by itself), it starts
-"Kernel module signing is enforced on this machine" instead.
-
-### Generating and enrolling a signing key
-
-These steps use a Machine Owner Key (MOK), which shim and MokManager load.
-Machines that boot with their own Secure Boot keys instead of shim (for
-example set up with `sbctl`) don't use the MOK list; there the key has to be
-trusted another way.
-
-1. Generate a key and a certificate (DER, which `mokutil` needs), once:
-
-   ```bash
-   openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 \
-       -subj "/CN=nvidia-dp-cec module signing/" -keyout MOK.priv -outform DER -out MOK.der
-   ```
-
-   Keep `MOK.priv` private.
-2. Enroll the certificate:
-
-   ```bash
-   sudo mokutil --import MOK.der    # asks for a one-time password
-   ```
-
-   Reboot. MokManager starts before the system: choose *Enroll MOK*,
-   *Continue*, *Yes*, enter that password, and reboot.
-3. Check that it is enrolled; the install runs the same check (without
-   `mokutil`, as on SteamOS, it looks for the certificate in the firmware's
-   MOK list, `MokListRT`, itself):
-
-   ```bash
-   mokutil --test-key MOK.der       # "MOK.der is already enrolled"
-   ```
-
-4. Point the build at the key:
-   - **SteamOS:** pass it on every install:
-     `bash install.sh --sign-key MOK.priv --sign-cert MOK.der`.
-   - **Arch:** DKMS signs the modules it builds with the key in its
-     configuration, by default its own `/var/lib/dkms/mok.key` and
-     `mok.pub`. Point it at your key:
-
-     ```bash
-     sudo install -Dm 0600 MOK.priv /etc/dkms/nvidia-dp-cec.key
-     sudo install -Dm 0644 MOK.der /etc/dkms/nvidia-dp-cec.der
-     sudo install -d /etc/dkms/framework.conf.d
-     printf 'mok_signing_key=/etc/dkms/nvidia-dp-cec.key\nmok_certificate=/etc/dkms/nvidia-dp-cec.der\n' |
-         sudo tee /etc/dkms/framework.conf.d/nvidia-dp-cec.conf
-     ```
-
-     Or enroll DKMS's own certificate instead
-     (`sudo mokutil --import /var/lib/dkms/mok.pub`). Then build and install
-     the package.
-
-On such kernels nvidia.ko and the other NVIDIA modules need a trusted
-signature too.
-
 ## Uninstalling
 
 - **SteamOS:** `bash install.sh --uninstall` (`--dry-run` shows what it
-  would do). It stops cecd, cec-audio-control and `nvidia-dp-cecd`, unloads
-  the module, disables the volume instances (removing the drop-in) and the
-  units, deletes `/home/.nvidia-dp-cec` and the units in
-  `/etc/systemd/system`, and starts cecd again.
-- **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops the daemon, disables
-  the volume instances (removing the drop-in), and DKMS removes the built
-  modules. The loaded module stays until reboot or
-  `sudo modprobe -r nvidia_dp_cec`.
+  would do). It stops and disables the volume instances (removing the
+  drop-in), `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`;
+  cecd copes), deletes the units, the resume barrier's drop-ins and
+  `/home/.nvidia-dp-cec`, and unloads `pulse8-cec` and `serport` unless
+  something else uses them. It removes a kernel-module install the same way.
+- **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops and disables the volume
+  instances (removing the drop-in) and both services; the resume barrier
+  goes with the package. `pulse8-cec` and `serport` stay loaded until reboot
+  or `sudo modprobe -r pulse8-cec serport`.
+
+A drop-in you added with `systemctl edit` stays; remove it first with
+`sudo systemctl revert nvidia-dp-cecd`.
 
 ## Troubleshooting
 
 Where to look:
 
 ```bash
-systemctl status nvidia-dp-cecd                # is the daemon running?
-journalctl -b -u nvidia-dp-cecd                # the daemon: driver, displays, adapters, errors
-journalctl -k -g nvidia_dp_cec                 # the module: daemon attached, /dev/cecN registered and unregistered
-cec-ctl -d0                                    # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
-sudo cat /sys/kernel/debug/cec/cec0/status     # drivers/media/cec's status of /dev/cec0, then the adapter chip (OUI, ID, HW and FW revision), its key and whether it is orphaned
-systemctl status nvidia-dp-cec-load            # SteamOS: loading at boot
-systemctl status 'nvidia-dp-cec-volume@*'      # TV volume drop-in
-dkms status nvidia-dp-cec                      # Arch: built for which kernels
+systemctl status nvidia-dp-cec-holder nvidia-dp-cecd   # are both running?
+sudo nvidia-dp-cecd status                             # the holder's ports: display, /dev/cecN, serioN, physical address
+journalctl -b -u nvidia-dp-cec-holder                  # the holder: ports, /dev/cecN created and gone, suspend
+journalctl -b -u nvidia-dp-cecd                        # the daemon: driver, displays, adapters, errors
+journalctl -b -u systemd-suspend -g 'resume barrier'   # the resume barrier: what it waited for, and how long
+cec-ctl -d0                                            # /dev/cec0: driver pulse8-cec, adapter serioN, physical address
+systemctl status 'nvidia-dp-cec-volume@*'              # TV volume drop-in
 ```
 
-A working start looks like this. The daemon:
+On SteamOS the binary is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`.
+
+`status` prints the running holder's protocol and build, this binary's, then
+one line per port:
 
 ```
-nvidia-dp-cecd running (NVIDIA driver 620.85.02, interface 0.3, unregister delay 5 s)
+holder protocol 1.0 build 9c41d2e07a3b5f18
+binary protocol 1.0 build 9c41d2e07a3b5f18
+0000:01:00.0/0x00000200 node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live opens 1
+```
+
+The port's key is the GPU's PCI address and RM's display id (the `DP
+display` of [probe](#check-your-adapter)); `opens` counts the other
+processes (cecd, `cec-ctl`) that have the node open. A `state` other than
+`live` means the port is re-creating its `/dev/cecN` after a suspend.
+
+A working start, among other lines. The holder:
+
+```
+holder protocol 1.0 build 9c41d2e07a3b5f18 on /run/nvidia-dp-cec/holder.sock
+the daemon connected; 0 port(s) to re-open
+0000:01:00.0/0x00000200: Pulse-Eight emulation on /dev/pts/3 (handle 1)
+0000:01:00.0/0x00000200: /dev/cec0 on serio1 (pts 3)
+```
+
+The daemon:
+
+```
+nvidia-dp-cecd running (NVIDIA driver 620.85.02, holder protocol 1.0, unregister delay 60 s)
 NVIDIA DP-1: GPU 0000:01:00.0 display 0x200, DRM card0 connector 1147
+NVIDIA DP-1: holder port new
 NVIDIA DP-1: physical address 2.0.0.0 (TCL)
+NVIDIA DP-1: /dev/cec0
 ```
 
-The module:
+Daemon lines about an adapter begin with its name (`NVIDIA DP-1:`, or
+`NVIDIA DP 0x200:` when no DRM connector shows the display); lines about its
+tunneling registers and polling begin with its GPU and display,
+`GPU 0000:01:00.0 display 0x200:` (for example `… adapter lost its CEC state,
+re-armed`). Warnings start with `warning:`, errors with `error:`. `-v` adds
+`debug:` lines (see [Debug logging](#debug-logging)).
 
-```
-nvidia_dp_cec: daemon attached (interface 0.3)
-nvidia_dp_cec: cec0: registered 0000:01:00.0/dp-0x00000200 (id 1)
-```
-
-Daemon lines about an adapter's registration begin with its name
-(`NVIDIA DP-1:`); lines about its tunneling registers and polling begin with
-its GPU and display, `GPU 0000:01:00.0 display 0x200:` (for example
-`… adapter lost its CEC state, re-armed`). Warnings start with `warning:`,
-errors with `error:`. `-v` adds `debug:` lines (see
-[Debug logging](#debug-logging)).
-
-When the daemon stops, the module logs `daemon closed the control device;
-1 adapter(s) orphaned, unregistered in 10000 ms unless re-added`; a daemon
-that starts within that time takes the adapter over (`cec0: re-attached …`),
-and the same `/dev/cecN` keeps its configuration.
+When the daemon stops, it logs `stopping; the holder keeps every /dev/cecN`
+and the holder `the daemon disconnected; keeping 1 port(s)`. A daemon that
+starts again re-opens the same port (`holder port kept; its adapter's state
+follows`), and the same `/dev/cecN` keeps its configuration. At a suspend the
+holder logs `the serio port died`, then `registering again, N ms after the
+death` and the new `/dev/cecN` after wake-up.
 
 Common failures:
 
 |Symptom|Cause and fix|
 |---|---|
-|SteamOS: `nvidia-dp-cec-load` failed its assertion|A new kernel from a SteamOS update: run the install script again|
-|The daemon's unit is inactive with `ConditionPathExists=/dev/nvidia-dp-cec` unmet|The module isn't loaded. SteamOS: `systemctl status nvidia-dp-cec-load`. Arch: `sudo modprobe nvidia_dp_cec` (udev then starts the daemon); `dkms status nvidia-dp-cec` shows whether it was built for the running kernel|
-|The module refuses to load for its signature|See [Secure Boot](#secure-boot)|
+|`nvidia-dp-cec-holder.service` fails with `modprobe: FATAL: Module pulse8-cec not found`|The running kernel lacks `pulse8-cec` (`CONFIG_USB_PULSE8_CEC`) or `serport`: boot a kernel that has them ([Requirements](../README.md#requirements))|
 |At boot the daemon logs `/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes`|Normal: the daemon started before the NVIDIA driver created its device nodes, and goes on once they appear|
-|The daemon exits with status 2 and systemd restarts it every 5 s|`error: /dev/nvidiactl: No such file or directory (os error 2)` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display`: no GPU with a display yet. `NVIDIA driver … is too old: 535 or newer is required`. `/dev/nvidia-dp-cec: … (is nvidia-dp-cec.ko loaded?)`: the module isn't loaded|
-|The kernel logs `daemon speaks interface X.Y, module speaks 0.3`, and the daemon `module rejected interface 0.3: …`|The loaded module and the daemon come from different builds. Arch: `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`, or reboot. SteamOS: run the install script again|
-|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or the daemon isn't running (`systemctl status nvidia-dp-cecd`)|
-|`/dev/cecN` without DRM connector info, so cecd ignores it|A new display waits 10 s for nvidia-drm to show its EDID, then registers without the connector and registers again once the connector appears. `probe`'s `DRM connector:` line says why none is found. Kernels before 6.5 have no `connector_id` in sysfs, so `/dev/cecN` never has connector info there|
-|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open, or `nvidia-dp-cecd` holds `/dev/nvidia-dp-cec`: stop them first (the install script and `95-nvidia-dp-cec-swap.hook` do this)|
-|No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
+|The daemon exits with status 4, and systemd restarts it after 2 s, growing to 60 s|Not ready yet. `error: /dev/nvidiactl: …` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display yet`: no GPU drives a display yet. `holder /run/nvidia-dp-cec/holder.sock: … (is nvidia-dp-cec-holder.service running?)`: the holder isn't running; see its status|
+|The daemon exits with status 2 and stays stopped|This system can't be served: `must run as root …`, `NVIDIA driver … is too old: 535 or newer is required`, `no NVIDIA GPU found`. Fix the cause, then `sudo systemctl start nvidia-dp-cecd`|
+|The daemon exits with status 3: `holder /run/nvidia-dp-cec/holder.sock: it speaks protocol X.Y, this binary …`|An older holder is still running after an update. The installers restart it; by hand: `sudo systemctl restart nvidia-dp-cec-holder` (every `/dev/cecN` is re-created once)|
+|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or a service isn't running (`systemctl status nvidia-dp-cec-holder nvidia-dp-cecd`)|
+|cecd ignores a `/dev/cecN`; its log says `Could not add device /dev/cecN: … EACCES: Permission denied`|The node was created while no session was active on seat0, so it has no access ACL for the desktop user, and cecd doesn't retry: restart cecd (`systemctl --user restart cecd` as the desktop user). See the README's [Limits](../README.md#limits)|
+|cecd sets another physical address than the daemon's, with several HDMI displays|cecd picks the address itself, because `/dev/cecN` has no DRM connector info. Set `physical_address` in cecd's configuration. See the README's [Limits](../README.md#limits)|
+|No "TV volume" in Steam|The volume instance isn't enabled, or the holder's service wasn't enabled at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
 |The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
-|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and `nvidia-dp-cecd` gives up its adapter 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
-|`cec-ctl -M` shows only messages to and from this PC|See [Monitor-all started on a configured adapter](#monitor-all-started-on-a-configured-adapter)|
+|`/dev/cecN` goes away when the TV has been off for a while, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the daemon gives up its port 60 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
+|`cec-ctl -M` shows only messages to and from this PC|See [Monitoring all CEC traffic](#monitoring-all-cec-traffic)|
+
+### Changing how the daemon runs
+
+The sections below change the daemon's command line with a drop-in that
+replaces its `ExecStart=`:
+
+```bash
+sudo systemctl edit nvidia-dp-cecd.service
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/nvidia-dp-cecd run --unregister-delay 1000
+```
+
+On SteamOS the path is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`. Then
+`sudo systemctl restart nvidia-dp-cecd`; `/dev/cecN` stays across the
+restart. `sudo systemctl revert nvidia-dp-cecd` removes the drop-in.
 
 ### Keeping `/dev/cecN` while the display is gone
 
-The daemon's `run --unregister-delay SECONDS` sets how long `/dev/cecN`
-stays registered after RM last reported its display connected: 5 by default,
-0 to unregister at the next scan, 1000 or more never to unregister (the
-meaning of `drm_dp_cec_unregister_delay` in `drm_dp_cec.c`). While the
-display is gone, `/dev/cecN` has no physical address, and the kernel's CEC
-core (`drivers/media/cec`) refuses to transmit on it until the display is
-back. The daemon's start line shows the value in use
-(`unregister delay 5 s`, or `never`).
+`run --unregister-delay SECONDS` sets how long the daemon keeps a display's
+port, and with it its `/dev/cecN`, after RM last reported the display
+connected: 60 by default, 0 to give it up at the next scan, 1000 or more (or
+`never`) never to give it up (the meaning of `drm_dp_cec_unregister_delay` in
+`drm_dp_cec.c`). While the display is gone, `/dev/cecN` has no physical
+address, and the kernel's CEC core (`drivers/media/cec`) refuses to transmit
+on it until the display is back. The daemon's start line shows the value in
+use (`unregister delay 60 s`, or `never`).
 
-- **Arch:** a drop-in for the daemon's unit:
+### Monitoring all CEC traffic
 
-  ```bash
-  sudo systemctl edit nvidia-dp-cecd.service
-  ```
-
-  ```ini
-  [Service]
-  ExecStart=
-  ExecStart=/usr/bin/nvidia-dp-cecd run --unregister-delay 1000
-  ```
-
-  Then `sudo systemctl restart nvidia-dp-cecd`; `/dev/cecN` stays
-  across the restart.
-- **SteamOS:** not configurable; the daemon always uses the 5 s default.
-
-### Monitor-all started on a configured adapter
-
-`cec-ctl -M` (monitor-all) started while the adapter is already configured,
-which is almost always (cecd claims its logical address at boot), doesn't
-switch on the adapter's snooping: it shows only messages to and from this PC
-and broadcasts, not the traffic between the TV and other devices. Snooping
-comes on only at the next time `drivers/media/cec` enables the adapter, such
-as a TV power cycle. The cause is a bug in the kernel's CEC core
-(`drivers/media/cec/core/cec-adap.c`) that affects every CEC driver with
-monitor-all; the fix is
-[on the linux-media list](https://lore.kernel.org/all/20261216-cec-monitor-all-fix-v1-1-5d41269e7a74@gmail.com/).
-
-Steam, cecd and steamos-manager don't use monitor-all, so normal use isn't
-affected. To monitor all traffic anyway, start the monitor while the adapter
-is unconfigured:
-
-1. Stop whatever holds the CEC address. SteamOS:
-   `sudo systemctl stop steamos-manager cecd`.
-2. `cec-ctl -d0 --clear`
-3. Start `cec-ctl -d0 -M` and leave it running.
-4. Start cecd, then steamos-manager (`sudo systemctl start cecd`, then
-   `sudo systemctl start steamos-manager`).
-
-Snooping then stays on until the monitor exits. Alternatively, start the
-monitor, then turn the TV off and on. Either way, other devices' traffic
-appears only while the TV is on.
+`/dev/cecN` passes on only the messages addressed to this PC and broadcasts:
+`pulse8-cec` doesn't tell the daemon when `cec-ctl -M` (monitor-all) starts,
+so the adapter keeps filtering. `run --snoop` turns on the adapter's
+snooping whenever the adapter is enabled; every message on the bus then
+reaches `cec-ctl -M`, and other programs, cecd included, still get only
+their own and broadcast messages. Other devices' traffic appears only while
+the TV is on. Use it for debugging only, and remove the drop-in afterwards.
 
 ### Debug logging
 
-For a while, run the daemon with `-v` through a drop-in (the SteamOS path is
-`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`):
+For a while, run the daemon with `-v`:
 
 ```ini
 [Service]
@@ -401,21 +370,21 @@ ExecStart=/usr/bin/nvidia-dp-cecd -v run
 ```
 
 It logs tunneling and monitor-all on and off, the logical-address mask,
-received and sent messages as hex, transmit results and DP IRQ events.
-Remove the drop-in afterwards.
+received and sent messages as hex, transmit results, DP IRQ events, and the
+RM calls per minute. Remove the drop-in afterwards.
 
 ## Other distributions
 
 A working install needs:
 
-- the module built for each kernel: Linux 5.11 or newer with
-  `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, and that kernel's headers
-  (DKMS fits);
+- a kernel with `serport` and `pulse8-cec` ([Requirements](../README.md#requirements));
 - the daemon (Rust 1.82 or newer; `make static` builds a single static
   binary that runs on any distribution);
-- `packaging/nvidia-dp-cecd.service`, with the daemon's path filled in
-  for `@DAEMON@`, started once the module is loaded.
+- `packaging/nvidia-dp-cec-holder.service` and
+  `packaging/nvidia-dp-cecd.service`, with the binary's path filled in for
+  `@DAEMON@`, both enabled;
+- `packaging/90-nvidia-dp-cec.conf`, with `@DAEMON@` filled in, as a drop-in
+  of each of the four sleep services.
 
-Only SteamOS and Arch have an install path. Other distributions, including
-the DKMS-based ones, are not supported yet. Building by hand:
+Only SteamOS and Arch have an install path. Building by hand:
 [`development.md`](development.md#building).
