@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Development environment for the everyday checks: `pixi run check` builds the daemon, runs every
+# host test and lints the packaging scripts. Outside pixi (conda-forge has no package for them):
+# the musl target for `make static` (rustup), QEMU for `make vmtest`, and makepkg/namcap for the
+# Arch package. docs/development.md lists them.
+[workspace]
+name = "nvidia-dp-cec"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+rust = ">=1.82"
+c-compiler = "*"
+make = "*"
+python = ">=3.11"
+shellcheck = ">=0.10"
+
+[tasks]
+build = "make"
+test = "make test"
+lint-shell = "shellcheck -x packaging/lib/*.sh packaging/steamos/*.sh packaging/PKGBUILD && shellcheck -s bash packaging/arch/*.install"
+probe-help = "python3 tools/nvaux-probe.py --help > /dev/null"
+check = { depends-on = ["build", "test", "lint-shell", "probe-help"] }
