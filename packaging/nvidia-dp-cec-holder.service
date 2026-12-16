@@ -13,6 +13,14 @@ Before=nvidia-dp-cecd.service
 # Starts the daemon with the holder, and again after systemd restarts a crashed holder
 # (whose restart stops the daemon through the daemon's Requires=)
 Wants=nvidia-dp-cecd.service
+# cec (the CEC core) loaded before this unit starts: systemd builds the
+# device policy for DeviceAllow=char-cec below at unit start, from the majors
+# in /proc/devices, so with "cec" not registered yet every open of /dev/cecN
+# would fail with EPERM. ExecStartPre's modprobe comes too late for that.
+# char-pts needs nothing: the pty driver is always built in
+# (CONFIG_UNIX98_PTYS is not a module)
+Wants=modprobe@cec.service
+After=modprobe@cec.service
 
 [Service]
 Type=notify
