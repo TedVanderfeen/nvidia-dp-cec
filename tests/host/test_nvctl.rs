@@ -1,10 +1,122 @@
 // SPDX-License-Identifier: MIT
-//! The helper's RM event drain (`helper/src/nvctl.rs`, design §9): DP IRQs per GPU from the
-//! event handle, a DP IRQ whose GPU is unknown naming every GPU, and hotplug.
+//! The helper's RM side (`helper/src/nvctl.rs`): the event drain (design §9: DP IRQs per GPU from
+//! the event handle, a DP IRQ whose GPU is unknown naming every GPU, hotplug) and the start-up's
+//! wait for the NVIDIA device nodes.
 
-use crate::nvctl::Drained;
+use std::cell::Cell;
+use std::io;
+
+use crate::fake::FakeHost;
+use crate::nvctl::{Drained, NodeWait, NODE_RETRY_MS, NODE_WAIT_MS};
 use crate::shared::attach::MAX_GPUS;
+use crate::shared::host::{Clock, Level};
 use crate::shared::rm::abi::{NV2080_NOTIFIERS_DP_IRQ, NV2080_NOTIFIERS_HOTPLUG};
+
+/// An `open()` that fails with `ENOENT` `missing` times, then opens, and counts its calls. The
+/// host's clock runs with the time slept between them, as a real sleep would move it.
+fn appears_after<'a>(host: &'a FakeHost, missing: u32, calls: &'a Cell<u32>) -> impl FnMut() -> io::Result<&'static str> + 'a {
+    let start = host.now_ms() - host.slept_us.get() / 1000;
+    move || {
+        host.set_now(start + host.slept_us.get() / 1000);
+        calls.set(calls.get() + 1);
+        if calls.get() <= missing {
+            Err(io::ErrorKind::NotFound.into())
+        } else {
+            Ok("node")
+        }
+    }
+}
+
+fn never_stop() -> bool {
+    false
+}
+
+#[test]
+fn a_node_that_appears_mid_wait_is_opened() {
+    let host = FakeHost::new();
+    let mut wait = NodeWait::until(NODE_WAIT_MS);
+    let calls = Cell::new(0);
+    let got = wait.open(&host, &never_stop, "/dev/nvidiactl", appears_after(&host, 3, &calls));
+    assert_eq!(got.unwrap(), "node");
+    assert_eq!(calls.get(), 4);
+    assert_eq!(host.slept_us.get(), 3 * NODE_RETRY_MS * 1000);
+    let logs = host.logs.borrow().clone();
+    assert_eq!(
+        logs,
+        [(Level::Info, "/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes".to_owned())]
+    );
+}
+
+#[test]
+fn one_budget_and_one_log_line_cover_every_node() {
+    // nvidia-modprobe creates /dev/nvidiactl, then /dev/nvidia0: both are waited for, from the
+    // same deadline, with the one line from the first.
+    let host = FakeHost::new();
+    let mut wait = NodeWait::until(NODE_WAIT_MS);
+    let calls = Cell::new(0);
+    wait.open(&host, &never_stop, "/dev/nvidiactl", appears_after(&host, 2, &calls)).unwrap();
+    let calls = Cell::new(0);
+    wait.open(&host, &never_stop, "/dev/nvidia0", appears_after(&host, 2, &calls)).unwrap();
+    assert_eq!(host.logs.borrow().len(), 1);
+    // A later node's retries count against the same deadline: 250 ms before it, one retry left.
+    host.set_now(NODE_WAIT_MS - NODE_RETRY_MS);
+    let calls = Cell::new(0);
+    let late = wait.open(&host, &never_stop, "/dev/nvidia1", appears_after(&host, 5, &calls));
+    assert_eq!(late.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn enoent_past_the_budget_fails() {
+    let host = FakeHost::new();
+    let mut wait = NodeWait::until(NODE_WAIT_MS);
+    let calls = Cell::new(0);
+    let got = wait.open(&host, &never_stop, "/dev/nvidiactl", appears_after(&host, u32::MAX, &calls));
+    assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+    // One try at the start and one per 250 ms tick up to the deadline.
+    assert_eq!(u64::from(calls.get()), NODE_WAIT_MS / NODE_RETRY_MS + 1);
+    assert_eq!(host.slept_us.get(), NODE_WAIT_MS * 1000);
+    assert_eq!(host.logs.borrow().len(), 1);
+}
+
+#[test]
+fn eperm_fails_at_once() {
+    // A cgroup device rule resolved before nvidia.ko registered its major: only a restart helps.
+    let host = FakeHost::new();
+    let mut wait = NodeWait::until(NODE_WAIT_MS);
+    let calls = Cell::new(0);
+    let got: io::Result<()> = wait.open(&host, &never_stop, "/dev/nvidiactl", || {
+        calls.set(calls.get() + 1);
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!((calls.get(), host.slept_us.get()), (1, 0));
+    assert!(host.logs.borrow().is_empty());
+}
+
+#[test]
+fn a_stop_during_the_wait_ends_it() {
+    let host = FakeHost::new();
+    let mut wait = NodeWait::until(NODE_WAIT_MS);
+    let calls = Cell::new(0);
+    // SIGTERM arrives during the second tick.
+    let stop = || calls.get() >= 2;
+    let got = wait.open(&host, &stop, "/dev/nvidiactl", appears_after(&host, u32::MAX, &calls));
+    assert_eq!(got.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(host.slept_us.get(), NODE_RETRY_MS * 1000);
+}
+
+#[test]
+fn without_a_budget_a_missing_node_fails_at_once() {
+    let host = FakeHost::new();
+    let mut wait = NodeWait::NONE;
+    let calls = Cell::new(0);
+    let got = wait.open(&host, &never_stop, "/dev/nvidiactl", appears_after(&host, 1, &calls));
+    assert_eq!(got.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!((calls.get(), host.slept_us.get()), (1, 0));
+    assert!(host.logs.borrow().is_empty());
+}
 
 fn targets(d: &Drained) -> Vec<usize> {
     d.dp_irq_targets().collect()

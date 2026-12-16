@@ -11,20 +11,22 @@
 //! - **System resume:** `CLOCK_MONOTONIC` stops during suspend, `CLOCK_BOOTTIME` does not. When
 //!   their difference grew by at least [`sys::RESUME_GAP_MS`] since the last wake, the engine
 //!   rescans, probes again and polls at once ([`Signals::resume`]).
+//! - **Start-up:** the NVIDIA device nodes may not exist yet at boot (nvidia-modprobe creates
+//!   them); the helper waits up to [`NODE_WAIT_MS`] in all for them ([`NodeWait`]).
 //! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle, then the control device
 //!   closes; the module keeps the adapters for `NVDPCEC_ORPHAN_GRACE_MS` and hands them to a
-//!   restarted helper.
+//!   restarted helper. A stop during start-up exits at once.
 //!
 //! Exit codes: 0 after SIGINT/SIGTERM; 1 when the control device fails (the module went away:
-//! systemd decides); 2 when the helper can't start (not root, no RM, no usable GPU, no control
-//! device), which systemd's restart covers while the driver comes up.
+//! systemd decides); 2 when the helper can't start (not root, no RM or its nodes still missing
+//! after the wait, no usable GPU, no control device), which systemd's restart covers.
 
 use std::io::ErrorKind;
 
 use crate::ctl_dev::{self, CtlDevice, CtlRegistrar, READ_BATCH};
 use crate::discover;
 use crate::host::UserHost;
-use crate::nvctl::IoctlRm;
+use crate::nvctl::{IoctlRm, NodeWait, NODE_WAIT_MS};
 use crate::port::HelperPort;
 use crate::registry::DisplayRegistry;
 use crate::shared::engine::{Engine, Signals};
@@ -77,8 +79,17 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     if !require_root(host) {
         return 2;
     }
-    let Ok(rm) = IoctlRm::open(host, true) else {
-        return 2;
+    // Before the wait for the device nodes, so that a stop ends it.
+    if let Err(e) = sys::on_terminate() {
+        host.log(Level::Err, format_args!("sigaction: {e}"));
+        return 1;
+    }
+    let stopped = || {
+        host.log(Level::Info, format_args!("stopped during start-up"));
+        0
+    };
+    let Ok(rm) = IoctlRm::open(host, true, NodeWait::until(host.now_ms() + NODE_WAIT_MS)) else {
+        return if sys::terminated() { stopped() } else { 2 };
     };
     let session = boxed_session(rm);
     let mut engine = boxed_engine::<IoctlRm>();
@@ -86,6 +97,9 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     // restarts while the driver comes up don't churn the control device. `IoctlRm` lists GPUs
     // once at open, so none can appear later.
     if engine.attach_gpus(&session, host) == 0 {
+        if sys::terminated() {
+            return stopped();
+        }
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
         return 2;
     }
@@ -94,10 +108,6 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     };
     let delay = discover::unregister_delay_ms(unregister_delay_s);
     let mut registry = Box::new(DisplayRegistry::new(CtlRegistrar::new(dev), delay));
-    if let Err(e) = sys::on_terminate() {
-        host.log(Level::Err, format_args!("sigaction: {e}"));
-        return 1;
-    }
     let delay = match delay {
         Some(ms) => format!("{} s", ms / 1000),
         None => "never".to_owned(),

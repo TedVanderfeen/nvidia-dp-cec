@@ -10,19 +10,25 @@
 //! 590.48.01 and 620.85.02 (tracker F3, D15). `NVOS64_PARAMETERS` gained `paramsSize` in
 //! 535.43.02, so 535 is the minimum driver branch ([`MIN_DRIVER_MAJOR`]).
 //! Layouts are LP64 (x86_64, aarch64); every struct has a size assertion.
+//!
+//! The service starts while nvidia-modprobe may still be creating the device nodes
+//! (`/dev/nvidiactl`, then each `/dev/nvidiaN`): with a [`NodeWait`] budget, every node the RM
+//! set-up opens is retried while it doesn't exist yet ([`NodeWait::open`]).
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
 
 use crate::cmd::Card;
-use crate::host::log;
+use crate::host::{log, UserHost};
 use crate::shared::attach::MAX_GPUS;
 use crate::shared::host::{Host, Level, PciAddr};
 use crate::shared::rm::abi::{Nvos00Params, Nvos54Params, Nvos64Params, RmParams, NV_OK};
 use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
 use crate::shared::uapi::{ioc, IOC_READ, IOC_WRITE};
+use crate::sys;
 use crate::version::driver_version;
 
 /// The oldest driver branch whose ioctl ABI matches (module documentation).
@@ -30,6 +36,77 @@ pub(crate) const MIN_DRIVER_MAJOR: u32 = 535;
 
 /// What [`RmCall::control`] returns when the ioctl itself failed (the errno is logged).
 const RM_STATUS_CALL_FAILED: u32 = 0xffff_ffff;
+
+/// How long the service waits for the NVIDIA device nodes at start-up, in all ([`NodeWait`]).
+pub(crate) const NODE_WAIT_MS: u64 = 30_000;
+/// How often a missing node is tried again.
+pub(crate) const NODE_RETRY_MS: u64 = 250;
+
+/// The start-up's wait for device nodes that don't exist yet: one deadline for every node, and
+/// one log line when the waiting starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeWait {
+    /// Retry a missing node until this time (the host's clock); None: never wait.
+    until: Option<u64>,
+    /// The "waiting" line was logged.
+    announced: bool,
+}
+
+impl NodeWait {
+    /// No waiting: a missing node fails at once (the read-only and debug commands).
+    pub(crate) const NONE: NodeWait = NodeWait { until: None, announced: false };
+
+    /// Wait for missing nodes until `until` ms on the host's clock.
+    pub(crate) const fn until(until: u64) -> Self {
+        NodeWait { until: Some(until), announced: false }
+    }
+
+    /// `open()` of the node at `path`, tried again every [`NODE_RETRY_MS`] while it fails with
+    /// `ENOENT` and the deadline has not passed. Any other error (`EPERM` from a cgroup device
+    /// rule made before nvidia.ko registered its major: systemd's restart makes a new one) and
+    /// `ENOENT` past the deadline come back at once. A stop request (`stop`) between tries comes
+    /// back as `ErrorKind::Interrupted`.
+    pub(crate) fn open<T, H: Host>(
+        &mut self,
+        host: &H,
+        stop: &dyn Fn() -> bool,
+        path: &str,
+        mut open: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            match open() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let now = host.now_ms();
+                    let Some(until) = self.until.filter(|&t| now < t) else {
+                        return Err(e);
+                    };
+                    if stop() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if !self.announced {
+                        self.announced = true;
+                        host.log(
+                            Level::Info,
+                            format_args!(
+                                "{path} does not exist yet; waiting up to {} s for the NVIDIA driver's device nodes",
+                                (until - now).div_ceil(1000)
+                            ),
+                        );
+                    }
+                    host.sleep_us((NODE_RETRY_MS * 1000) as u32);
+                }
+                res => return res,
+            }
+        }
+    }
+}
+
+/// Logs a failed open of `path`, unless a stop request ended it.
+fn open_failed(path: &str, e: &io::Error) {
+    if e.kind() != io::ErrorKind::Interrupted {
+        log(Level::Err, format_args!("{path}: {e}"));
+    }
+}
 
 // src/nvidia/arch/nvalloc/unix/include/nv-ioctl-numbers.h
 const NV_IOCTL_MAGIC: u8 = b'F';
@@ -260,6 +337,9 @@ pub(crate) struct IoctlRm {
     minors: Vec<u32>,
     /// `NV_ESC_ALLOC_OS_EVENT` succeeded: event objects can name the fd.
     events: bool,
+    /// The clock of the start-up's wait for device nodes, and that wait (`open_gpu` uses it too).
+    host: UserHost,
+    wait: Cell<NodeWait>,
 }
 
 /// One opened GPU: its `/dev/nvidiaN`, registered with the control fd, which carries its calls.
@@ -269,10 +349,12 @@ pub(crate) struct NvGpu {
 }
 
 impl IoctlRm {
-    /// Opens the RM (module documentation); `events`: also set up OS events (`run`). Failures
-    /// are logged.
-    pub(crate) fn open<H: Host>(host: &H, events: bool) -> Result<Self, ()> {
-        let (version, major) = read_driver_version(host)?;
+    /// Opens the RM (module documentation); `events`: also set up OS events (`run`). Missing
+    /// device nodes are waited for as `wait` says, here and in [`RmClient::open_gpu`]; a SIGINT or
+    /// SIGTERM ends the wait. Failures are logged, except a stop.
+    pub(crate) fn open(host: &UserHost, events: bool, wait: NodeWait) -> Result<Self, ()> {
+        let mut wait = wait;
+        let (version, major) = read_driver_version(host, &mut wait)?;
         if major < MIN_DRIVER_MAJOR {
             host.log(
                 Level::Err,
@@ -280,9 +362,10 @@ impl IoctlRm {
             );
             return Err(());
         }
-        let ctl = OpenOptions::new().read(true).write(true).open("/dev/nvidiactl").map_err(|e| {
-            host.log(Level::Err, format_args!("/dev/nvidiactl: {e}"));
-        })?;
+        const CTL: &str = "/dev/nvidiactl";
+        let ctl = wait
+            .open(host, &sys::terminated, CTL, || OpenOptions::new().read(true).write(true).open(CTL))
+            .map_err(|e| open_failed(CTL, &e))?;
         let fd = ctl.as_raw_fd();
 
         let mut ver = NvIoctlRmApiVersion {
@@ -343,7 +426,17 @@ impl IoctlRm {
             host.log(Level::Err, format_args!("RM client alloc failed (status {:#x})", client.status));
             return Err(());
         }
-        let mut rm = IoctlRm { ctl, h_client: client.h_object_new, version, major, cards, minors, events: false };
+        let mut rm = IoctlRm {
+            ctl,
+            h_client: client.h_object_new,
+            version,
+            major,
+            cards,
+            minors,
+            events: false,
+            host: *host,
+            wait: Cell::new(wait),
+        };
         if events {
             rm.events = rm.alloc_os_event(host);
         }
@@ -451,14 +544,19 @@ impl Drained {
     }
 }
 
-/// The driver version from the first line of `/proc/driver/nvidia/version`; failures logged.
-fn read_driver_version<H: Host>(host: &H) -> Result<(String, u32), ()> {
+/// The driver version from the first line of `/proc/driver/nvidia/version`, waited for as `wait`
+/// says; failures logged, except a stop.
+fn read_driver_version(host: &UserHost, wait: &mut NodeWait) -> Result<(String, u32), ()> {
     const PATH: &str = "/proc/driver/nvidia/version";
     let mut line = String::new();
-    let read = File::open(PATH).and_then(|f| BufReader::new(f).read_line(&mut line));
-    if let Err(e) = read {
-        host.log(Level::Err, format_args!("cannot read {PATH} (is the NVIDIA driver loaded?): {e}"));
-        return Err(());
+    let read = wait.open(host, &sys::terminated, PATH, || File::open(PATH)).and_then(|f| BufReader::new(f).read_line(&mut line));
+    match read {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(()),
+        Err(e) => {
+            host.log(Level::Err, format_args!("cannot read {PATH} (is the NVIDIA driver loaded?): {e}"));
+            return Err(());
+        }
     }
     match driver_version(&line) {
         Some((v, major)) if v.len() < NV_RM_API_VERSION_STRING_LENGTH => Ok((v.to_owned(), major)),
@@ -528,8 +626,11 @@ impl RmClient for IoctlRm {
         };
         let path = format!("/dev/nvidia{}", self.minors[i]);
         let errno = |e: &io::Error| -e.raw_os_error().unwrap_or(5);
-        let dev = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| {
-            log(Level::Err, format_args!("{path}: {e}"));
+        let mut wait = self.wait.get();
+        let dev = wait.open(&self.host, &sys::terminated, &path, || OpenOptions::new().read(true).write(true).open(&path));
+        self.wait.set(wait);
+        let dev = dev.map_err(|e| {
+            open_failed(&path, &e);
             errno(&e)
         })?;
         let mut reg = NvIoctlRegisterFd { ctl_fd: self.ctl.as_raw_fd() };

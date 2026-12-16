@@ -39,7 +39,8 @@ pub(crate) fn log(level: Level, msg: fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr().lock(), "{prefix}{msg}");
 }
 
-/// `Clock` + `Host` of the helper.
+/// `Clock` + `Host` of the helper. A copy shares the clock.
+#[derive(Clone, Copy)]
 pub(crate) struct UserHost {
     t0: Instant,
 }

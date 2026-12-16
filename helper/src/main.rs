@@ -41,7 +41,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use host::UserHost;
-use nvctl::IoctlRm;
+use nvctl::{IoctlRm, NodeWait};
 use shared::attach::GpuWatch;
 use shared::aux;
 use shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
@@ -158,7 +158,7 @@ fn open_session(host: &UserHost) -> Option<Box<Session<IoctlRm>>> {
     if !run::require_root(host) {
         return None;
     }
-    let session = run::boxed_session(IoctlRm::open(host, false).ok()?);
+    let session = run::boxed_session(IoctlRm::open(host, false, NodeWait::NONE).ok()?);
     session.attach(&mut GpuWatch::new(), host);
     if session.gpus().is_empty() {
         host.log(Level::Err, format_args!("no usable NVIDIA GPU with a display"));
