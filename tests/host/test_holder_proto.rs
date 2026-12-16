@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The holder protocol (`daemon/src/holder_proto.rs`, design
 //! `docs/reports/serio-cec-design.md` §2.4, §10.1): every kind both ways, the wire layout,
 //! partial reads at every byte boundary, bad `len`, unknown kinds, malformed payloads, the

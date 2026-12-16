@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The bodies of the `probe` and `test-tx` commands over any [`RmClient`]: the same `Session`,
 //! `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the

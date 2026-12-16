@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The holder's build id (design `docs/reports/serio-cec-design.md` Decision 4): a 64-bit
 //! FNV-1a hash of the holder's source files, each with its name and length, exported to the
 //! crate as `HOLDER_BUILD_ID` (16 lowercase hex digits). `holder.rs` sends it in its hello reply

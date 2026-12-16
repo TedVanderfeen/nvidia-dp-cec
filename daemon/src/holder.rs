@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The port holder, `nvidia-dp-cecd hold`, and its two one-shot clients, `resume-barrier` and
 //! `status` (design `docs/reports/serio-cec-design.md` §2.2–2.5, §3, §4; implemented in §12

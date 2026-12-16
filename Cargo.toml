@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Cargo workspace: the daemon (daemon/) and the host test crate (tests/host). No dependencies, so
 # `--locked --offline` always works.
 [workspace]

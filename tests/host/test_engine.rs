@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! End-to-end runs of the shared engine (`shared/engine.rs`) against `FakeRm` and `FakePort`
 //! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the IRQ
 //! filter per display and per GPU, system resume, block-off, poll-error counting, and the end of

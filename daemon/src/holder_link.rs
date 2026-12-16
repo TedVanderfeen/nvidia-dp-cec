@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The daemon's end of the holder protocol (design `docs/reports/serio-cec-design.md` §2.4,
 //! §3.3, §4): [`HolderLink`], the connection, and [`HolderRegistrar`], the display registry's

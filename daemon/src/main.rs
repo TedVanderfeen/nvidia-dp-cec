@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `nvidia-dp-cecd`: CEC over DisplayPort for the NVIDIA driver, without a kernel module (design
 //! `docs/reports/serio-cec-design.md`). One binary, two processes, plus read-only and debug

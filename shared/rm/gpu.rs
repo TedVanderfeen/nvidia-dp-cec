@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! One GPU with a display, over any [`RmClient`]: its RM objects, display discovery, the RM
 //! EDID cache and the AUX channel ([`GpuAux`]). Set up and owned by

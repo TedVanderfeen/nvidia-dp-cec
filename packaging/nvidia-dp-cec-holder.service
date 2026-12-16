@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # nvidia-dp-cec-holder: keeps one emulated Pulse-Eight CEC dongle per display that
 # nvidia-dp-cecd asks for. Each is a pty with the serport line discipline, so the in-tree
 # pulse8-cec driver registers its /dev/cecN. It makes no GPU access: nvidia-dp-cecd carries the

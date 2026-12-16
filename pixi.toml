@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Development environment for the everyday checks: `pixi run check` builds the daemon, runs every
 # host test and lints the packaging scripts. Outside pixi (conda-forge has no package for them):
 # the musl target for `make static` (rustup), QEMU for `make vmtest`, and makepkg/namcap for the

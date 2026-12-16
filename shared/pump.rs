@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Scheduling policy of the tunneling pump (tracker D17, F16), as a plain
 //! state machine: no clock, no allocation, no I/O. The caller feeds it a

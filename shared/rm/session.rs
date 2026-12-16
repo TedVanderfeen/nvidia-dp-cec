@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The RM session: an [`RmClient`] and the GPUs set up on it so far ([`Gpu`]), published in an
 //! append-only [`GpuList`] so that readers (the kernel's CEC callbacks) need no lock while the

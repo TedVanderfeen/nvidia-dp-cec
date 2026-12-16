@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # nvidia-dp-cec: after an install or upgrade, put the new build into service
 # without a reboot (design docs/reports/serio-cec-design.md §8.3, §8.5).
 # restart.sh if-changed restarts nvidia-dp-cec-holder only when its unit

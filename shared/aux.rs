@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Native DisplayPort AUX reads and writes of any length.
 //!

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # shellcheck shell=bash disable=SC2034 # globals for the scripts that source this file
 #
 # Shared by the install logic of both systems (sourced; bash): lib/restart.sh,

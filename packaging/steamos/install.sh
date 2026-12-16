@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Install, update or remove nvidia-dp-cec on SteamOS (design
 # docs/reports/serio-cec-design.md §8.2). Run it as the desktop user (deck),

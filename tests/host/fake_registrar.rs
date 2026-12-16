@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Fake `Registrar`: records every effect of registration in order, answers the DRM connector
 //! lookup from a table, and fails registrations on request.
 

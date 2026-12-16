@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The pump's timing rules (`shared/pump.rs`, tracker D17; review E3a, E4a, E4b), the run after a
 //! system resume, and the IRQ log per GPU (design §5.2, §9).
 

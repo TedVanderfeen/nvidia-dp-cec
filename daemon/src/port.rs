@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! [`DaemonPort`]: the engine's [`CecPort`] over the daemon's display registry, whose
 //! [`HolderRegistrar`] registers the adapters as the holder's ports, plus what the holder sends

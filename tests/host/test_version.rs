@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The driver version in `/proc/driver/nvidia/version` (`daemon/src/version.rs`). The system
 //! control ids its major selects (F64) are `test_rm_gpu.rs`'s.
 

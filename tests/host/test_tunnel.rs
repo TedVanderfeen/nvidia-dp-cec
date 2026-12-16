@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! CEC tunneling register access (`shared/tunnel.rs`), the F13 control
 //! sequence and the discovery probe.
 

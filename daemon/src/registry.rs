@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The daemon's display registration (serio design `docs/reports/serio-cec-design.md` §2.6, R1,
 //! R4): [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the daemon's

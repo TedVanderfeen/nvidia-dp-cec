@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The daemon's `probe` and `test-tx` (`daemon/src/cmd.rs`) against `FakeRm`: `probe` prints
 //! each display's DRM connector or why there is none, and `test-tx` restores
 //! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.

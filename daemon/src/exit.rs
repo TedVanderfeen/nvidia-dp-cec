@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Exit codes of `nvidia-dp-cecd run` (design `docs/reports/serio-cec-design.md` §7.3); the unit
 //! restarts on 1 and 4 (`RestartPreventExitStatus=2 3`). Only constants: the host tests include

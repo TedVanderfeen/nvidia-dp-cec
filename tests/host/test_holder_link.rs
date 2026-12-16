@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The daemon's end of the holder protocol (`daemon/src/holder_link.rs`, design §10.1 "Daemon
 //! side") over a socket pair whose other end plays the holder: the hello and its exit codes
 //! (§7.3), handles (R5), a `K` before or while a transmit is taken (R7), `U gen` only after an RM

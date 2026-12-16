@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Adapter names, the holder's port key, physical addresses and the unregister debounce of the
 //! display registration.
 

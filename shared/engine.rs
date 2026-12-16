@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The shared engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
 //! DisplayPort displays, probes them for CEC tunnelling, reports what it found and polls the

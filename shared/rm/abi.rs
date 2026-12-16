@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! NVIDIA Resource Manager ABI of the RM calls (tracker F3, F17, AGENTS.md rule 4), which the
 //! daemon makes through the `/dev/nvidiactl` ioctls. Until tag `rust-kmod-final` the kernel

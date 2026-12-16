@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `run`: the daemon's service (design `docs/reports/serio-cec-design.md` §2, §3.3, §4, §7.3).
 //! One thread polls the holder's socket and the RM event fd, hands what the holder sends to the

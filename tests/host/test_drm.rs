@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The sysfs DRM connector lookup (`daemon/src/drm.rs`, design §2.3) over temporary
 //! `/sys/class/drm` trees: the match, with and without `connector_id` (Linux 6.5), and each
 //! `Lookup` reason.

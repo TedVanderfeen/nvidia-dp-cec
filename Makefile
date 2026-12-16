@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The Rust daemon and every host test, through cargo (design docs/reports/oo-design-76859d7.md
 # §8.2). The workspace has no dependencies, so --locked --offline always works. There is no
 # kernel part.

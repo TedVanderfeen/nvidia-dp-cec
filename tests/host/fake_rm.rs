@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Fake RM client: a scripted model of the RM objects and controls the shared RM code uses
 //! (`shared/rm`), behind `RmClient`/`RmCall`. It checks the call-path contract of design §7.1:
 //! one RM call at a time (a nested call panics), RM-chosen handles, statuses as RM's, freeing an

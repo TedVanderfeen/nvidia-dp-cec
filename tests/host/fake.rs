@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Fake DPCD behind a scripted AUX backend. `DP_CEC_TUNNELING_IRQ_FLAGS` is
 //! write-1-to-clear. Panics on any transaction that breaks AGENTS.md rules 1-2.
 //! Also [`FakeHost`], the platform services of the shared code.

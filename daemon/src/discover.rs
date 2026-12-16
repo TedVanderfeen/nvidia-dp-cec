@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Adapter bookkeeping of the daemon's display registration: the adapter name (for logs) and the
 //! holder's port key, the physical address, and when an adapter whose display went away is

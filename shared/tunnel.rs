@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! CEC-Tunneling-over-AUX register access (mirroring Linux
 //! `drivers/gpu/drm/display/drm_dp_cec.c`), the F13 control sequence, and the

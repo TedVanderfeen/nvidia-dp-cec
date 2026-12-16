@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! What the engine's display scan remembers per GPU (review E2b, E2d).
 
 use crate::shared::scan::*;

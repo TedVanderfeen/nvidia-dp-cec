@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164 # makepkg: its variables, set -e
 # Maintainer: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
 #
@@ -29,7 +29,7 @@ pkgrel=1
 pkgdesc='HDMI-CEC for NVIDIA GPUs through DisplayPort to HDMI adapters'
 arch=(x86_64)
 url='https://github.com/TedVanderfeen/nvidia-dp-cec'
-license=('GPL-2.0-only OR MIT' 'MIT')
+license=('GPL-2.0-or-later')
 # libgcc_s.so.1 (the unwinder Rust's std links) is in libgcc since Arch
 # split gcc-libs; bash runs the install logic; kmod's modprobe and modinfo
 # load the modules (the holder unit) and check for them (the scriptlet)

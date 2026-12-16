@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The WirePlumber drop-in for TV volume over HDMI-CEC (tracker F48), for
 # SteamOS's cec-audio-control. The instance names the desktop user whose
 # cec-audio-control socket WirePlumber uses:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The emulated Pulse-Eight dongle (design `docs/reports/serio-cec-design.md` §2.2, §2.3, §2.5,
 //! §2.6; implemented in §12 step 3, ported from the prototype's `proto_serio.rs`): what the

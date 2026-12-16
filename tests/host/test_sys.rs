@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! `daemon/src/sys.rs`: the daemon's `EINTR` rule at stop and its resume detection (design §5.2),
 //! and the holder's platform calls that run unprivileged (serio design §2.2, §2.5, §7.1): the
 //! pty, `poll` over N fds, threads with signals blocked, inotify and `sd_notify`. The `serport`

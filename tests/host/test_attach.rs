@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Which GPUs the session sets up as RM attaches them, and the waiting notes (tracker D21, boot
 //! ordering): `Session::attach` (`shared/rm/session.rs`) with its `GpuWatch`
 //! (`shared/attach.rs`), over `FakeRm`.

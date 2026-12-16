@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 # VM test of the port holder (docs/reports/serio-cec-design.md §10.2); see README.md.
 #

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The FFI the standard library lacks (design `docs/reports/oo-design-76859d7.md` §8.3, Decision
 //! 2 = A: no external crates; `docs/reports/serio-cec-design.md` §2.6 for the holder's part). The

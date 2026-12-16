@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Usage: restart.sh [--dry-run] save-units | if-changed | unload-module | start-cecd
 #

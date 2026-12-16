@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # nvidia-dp-cec scriptlet (design docs/reports/serio-cec-design.md §8.1). The
 # units start at boot (WantedBy=multi-user.target), enabled here.
 # 95-nvidia-dp-cec-restart.hook restarts a changed holder or daemon after an

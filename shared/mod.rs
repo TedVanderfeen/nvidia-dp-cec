@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The daemon's core logic, unit-tested on the host (`tests/host/`, `make test`). It keeps the
 //! rules it had while the kernel module shared it, for one release (design

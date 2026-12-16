@@ -146,4 +146,6 @@ path yet.
 
 ## Licence
 
-MIT, see [`LICENSE`](LICENSE).
+GPL-2.0-or-later, see [`LICENSE`](LICENSE). The RM declarations mirror
+NVIDIA's open-gpu-kernel-modules headers, which are MIT-licensed (noted where
+they are declared).

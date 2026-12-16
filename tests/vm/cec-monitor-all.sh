@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Before/after VM test of cec-monitor-all.patch, a fix for the CEC core (upstream bug B1:
 # monitor-all opened on an already enabled adapter never reaches the driver, and closing it

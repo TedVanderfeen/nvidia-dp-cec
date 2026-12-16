@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The emulated Pulse-Eight dongle (`daemon/src/pulse8.rs`, design
 //! `docs/reports/serio-cec-design.md` §2.2, §2.3, §10.1): the command sequences of the
 //! prototype's Round 2 rig log replayed byte for byte, framing and escapes both ways, one result

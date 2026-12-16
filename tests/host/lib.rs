@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Host unit tests for `shared/` and the daemon's `discover.rs`, `registry.rs`,
 //! `drm.rs`, `version.rs` and `cmd.rs`, included with `#[path]`, plus the
 //! pure parts of `sys.rs` and `nvctl.rs` (the rest of those two, and `host.rs`

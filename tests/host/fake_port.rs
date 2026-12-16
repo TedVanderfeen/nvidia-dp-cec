@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Two `CecPort`s for the engine tests:
 //! - [`FakePort`] records what the engine reports and hands out adapter ids by a policy the test
 //!   sets, with a `RefCell<AdapterIo>` per id (as the daemon's `HAdapter` keeps it). Unlike the

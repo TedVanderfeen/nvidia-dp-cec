@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! What the engine's display scan remembers per GPU between
 //! scans (review E2b, E2d), so that steady-state scans cost no AUX traffic and

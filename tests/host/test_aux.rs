@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! AUX chunking, partial replies, DEFER/timeout retries and the rule-1 write
 //! window (`shared/aux.rs`) against the fake DPCD.
 

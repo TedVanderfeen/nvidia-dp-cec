@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The holder protocol, both ends (design `docs/reports/serio-cec-design.md` §2.4; implemented in
 //! §12 step 3): the holder (`holder.rs`) and the daemon's `HolderLink` (`holder_link.rs`) speak

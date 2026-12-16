@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The DRM connector that shows a display, found through sysfs (design
 //! `docs/reports/userspace-only-option.md` §2.3, the pre-D18 C helper's `src/drm.c`): the cards

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The daemon's RM side (`daemon/src/nvctl.rs`): the event drain (design §9: DP IRQs per GPU from
 //! the event handle, a DP IRQ whose GPU is unknown naming every GPU, hotplug) and the start-up's
 //! wait for the NVIDIA device nodes.

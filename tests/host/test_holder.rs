@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The port holder's state core (`daemon/src/holder.rs`, design
 //! `docs/reports/serio-cec-design.md` §2–3, §10.1), driven with a recording `PortIo`, the clock
 //! in ms, encoded socket messages and Pulse-Eight command bytes: the hello, handles and `F`

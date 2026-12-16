@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The daemon's display registry against the fake registrar: registration in the scan that finds
 //! a display, with or without its DRM connector and never again for one (R1), naming, physical
 //! address, fresh ids per registration, the GPU index each registration carries, a failed

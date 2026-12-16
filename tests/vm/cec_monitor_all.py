@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Probes of upstream CEC core bug B1 (tests/vm/cec-monitor-all.sh) on drm_dp_cec.c.
 
 Runs as root inside a throwaway VM. dp-cec-fake (tests/vm/dp-cec-fake/) runs the kernel's

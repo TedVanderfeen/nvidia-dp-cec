@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0 OR MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Which GPUs the engine sets up as RM attaches them, and what to log while it waits for them
 //! (tracker D21, boot ordering).

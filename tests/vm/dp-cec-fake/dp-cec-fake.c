@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * dp-cec-fake: test module for tests/vm, never shipped. It drives the kernel's
  * own DisplayPort CEC-Tunneling-over-AUX code (drivers/gpu/drm/display/

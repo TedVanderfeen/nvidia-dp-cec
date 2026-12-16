@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 """VM test of the port holder (design docs/reports/serio-cec-design.md §10.2).
 
 Runs as root inside a throwaway VM (tests/vm/run.sh) with no GPU. The real `nvidia-dp-cecd hold`

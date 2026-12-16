@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! NVIDIA RM through `/dev/nvidiactl`: [`IoctlRm`], the daemon's [`RmClient`], whose
 //! calls are `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE` ioctls (NVOS54/64/00, `shared::rm::abi`), plus the

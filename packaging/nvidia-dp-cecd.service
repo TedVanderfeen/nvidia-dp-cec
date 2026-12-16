@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-2.0-or-later
 # nvidia-dp-cecd: finds the NVIDIA GPUs' DisplayPort displays behind a
 # CEC-capable DP-to-HDMI adapter, asks nvidia-dp-cec-holder.service for an
 # emulated Pulse-Eight dongle per display (whose /dev/cecN the in-tree

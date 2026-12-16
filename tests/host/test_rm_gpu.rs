@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The shared RM logic (`shared/rm/gpu.rs`, `shared/rm/session.rs`) over `FakeRm`: GPU set-up as
 //! RM attaches GPUs, the SLI share, set-up and event-arming failures, the GPU an event handle
 //! names (design §9), teardown, display

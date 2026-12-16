@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The CEC physical address from the EDID (`shared/edid.rs`).
 
 use crate::shared::edid::*;

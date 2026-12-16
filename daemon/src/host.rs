@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The daemon's platform services (`shared::host`): the monotonic clock since start,
 //! `thread::sleep`, and stderr logging: `error: `, `warning: `, no prefix for information,
