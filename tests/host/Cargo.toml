@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Host unit tests of the daemon's Rust: shared/ (core only, decision E) and daemon/src/ files
-# without I/O.
+# Host unit tests of the daemon's Rust: daemon/src/ files, included by #[path] (lib.rs), without
+# the I/O that needs a GPU or root.
 # Run: make test, or cargo test --workspace from the repository root.
 [package]
 name = "host-tests"
 version = "0.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-# The kernel's minimum rustc for 6.17 (scripts/min-tool-version.sh): shared/ must build with it.
-rust-version = "1.78"
+# It builds the daemon's sources: one MSRV for the workspace (../Cargo.toml).
+rust-version.workspace = true
 publish = false
 
 [lib]

@@ -2,7 +2,7 @@
 
 //! `run`: the daemon's service (design `docs/reports/serio-cec-design.md` §2, §3.3, §4, §7.3).
 //! One thread polls the holder's socket and the RM event fd, hands what the holder sends to the
-//! shared engine ([`DaemonPort::holder_events`]) and runs the engine when its delay is up. The
+//! engine ([`DaemonPort::holder_events`]) and runs the engine when its delay is up. The
 //! engine scans, probes and polls the adapters; it reports the displays to the daemon's display
 //! registry, which opens a holder port for each ([`HolderRegistrar`]).
 //!
@@ -37,14 +37,13 @@ use crate::discover;
 use crate::exit;
 use crate::holder_link::{HolderLink, HolderRegistrar, HELLO_TIMEOUT};
 use crate::holder_proto::{SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
-use crate::host::UserHost;
+use crate::engine::{Engine, Signals};
+use crate::host::{Clock, Host, Level, UserHost};
 use crate::nvctl::{self, IoctlRm, NodeWait, OpenError, RmCalls, NODE_WAIT_MS};
 use crate::port::DaemonPort;
 use crate::registry::DisplayRegistry;
-use crate::shared::engine::{Engine, Signals};
-use crate::shared::host::{Clock, Host, Level};
-use crate::shared::rm::session::Session;
-use crate::shared::rm::RmClient;
+use crate::rm::session::Session;
+use crate::rm::RmClient;
 use crate::sys::{self, PollFd};
 
 /// How often `-v` logs the RM calls.

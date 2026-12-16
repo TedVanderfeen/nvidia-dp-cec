@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The pump's timing rules (`shared/pump.rs`, tracker D17; review E3a, E4a, E4b), the run after a
+//! The pump's timing rules (`daemon/src/pump.rs`, tracker D17; review E3a, E4a, E4b), the run after a
 //! system resume, and the IRQ log per GPU (design §5.2, §9).
 
-use crate::shared::pump::*;
+use crate::pump::*;
 
 const IDLE: Activity = Activity { any_enabled: false, tx_since: None, written: 0 };
 const ON: Activity = Activity { any_enabled: true, tx_since: None, written: 0 };

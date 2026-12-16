@@ -7,9 +7,9 @@
 use crate::fake_registrar::{connector, registry, registry_with_delay, Effect, FakeRegistrar};
 use crate::discover::{Lookup, UNREGISTER_DELAY_MS};
 use crate::registry::DisplayRegistry;
-use crate::shared::edid::EDID_BLOCK;
-use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
-use crate::shared::host::{Level, PciAddr};
+use crate::edid::EDID_BLOCK;
+use crate::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
+use crate::host::{Level, PciAddr};
 
 type Registry = DisplayRegistry<FakeRegistrar>;
 

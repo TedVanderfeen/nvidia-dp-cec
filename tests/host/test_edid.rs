@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The CEC physical address from the EDID (`shared/edid.rs`).
+//! The CEC physical address from the EDID (`daemon/src/edid.rs`).
 
-use crate::shared::edid::*;
+use crate::edid::*;
 
 fn base_block(e: &mut [u8], ext_count: u8) {
     e[..EDID_BLOCK].fill(0);

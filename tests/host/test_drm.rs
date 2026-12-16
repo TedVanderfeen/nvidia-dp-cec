@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discover::{name_str, Lookup};
 use crate::drm::find_connector;
-use crate::shared::host::PciAddr;
+use crate::host::PciAddr;
 
 const GPU1: PciAddr = PciAddr { domain: 0, bus: 1, devfn: 0 };
 const GPU2: PciAddr = PciAddr { domain: 0, bus: 2, devfn: 0 };

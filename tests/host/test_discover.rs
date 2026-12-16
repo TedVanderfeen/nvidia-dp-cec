@@ -3,9 +3,9 @@
 //! display registration.
 
 use crate::discover::*;
-use crate::shared::edid::EDID_BLOCK;
-use crate::shared::engine::DisplayFacts;
-use crate::shared::host::PciAddr;
+use crate::edid::EDID_BLOCK;
+use crate::engine::DisplayFacts;
+use crate::host::PciAddr;
 
 const DELAY: Option<u64> = Some(UNREGISTER_DELAY_MS);
 

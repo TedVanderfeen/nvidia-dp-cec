@@ -9,10 +9,10 @@
 
 use super::abi::{self, RmParams, SystemCtrl, NV_OK};
 use super::{EventKind, RmCall, RmClient};
-use super::super::aux::{AuxBackend, AuxReply};
-use super::super::dpcd;
-use super::super::host::{Clock, Host, Level, PciAddr};
-use super::super::scan::GpuDisplays;
+use crate::aux::{AuxBackend, AuxReply};
+use crate::dpcd;
+use crate::host::{Clock, Host, Level, PciAddr};
+use crate::scan::GpuDisplays;
 
 /// One GPU with a display. `index` is its position in `Session::gpus`, the `gpu` of its events.
 pub(crate) struct Gpu<R: RmClient> {
@@ -141,7 +141,7 @@ impl<R: RmClient> Gpu<R> {
     /// cached connect state, then the output resource of each, keeping SOR with protocol DP A/B.
     /// `GET_CONNECT_STATE` runs every call; `GET_SUPPORTED`
     /// and the `OR_GET_INFO`s come from `cache` while it holds them for this connect mask
-    /// (`shared::scan`, E2d). Failed controls are logged through `host`; Err: the RM status of
+    /// (`crate::scan`, E2d). Failed controls are logged through `host`; Err: the RM status of
     /// a failed `GET_SUPPORTED` or `GET_CONNECT_STATE`.
     pub(crate) fn connected_dp_displays<H: Host>(&self, cache: &mut GpuDisplays, host: &H) -> Result<u32, u32> {
         let supported = match cache.supported() {

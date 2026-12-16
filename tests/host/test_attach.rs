@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Which GPUs the session sets up as RM attaches them, and the waiting notes (tracker D21, boot
-//! ordering): `Session::attach` (`shared/rm/session.rs`) with its `GpuWatch`
-//! (`shared/attach.rs`), over `FakeRm`.
+//! ordering): `Session::attach` (`daemon/src/rm/session.rs`) with its `GpuWatch`
+//! (`daemon/src/attach.rs`), over `FakeRm`.
 
 use crate::fake::FakeHost;
 use crate::fake_rm::{Call, FakeGpu, FakeRm};
-use crate::shared::attach::{GpuWatch, Note, MAX_GPUS};
-use crate::shared::rm::abi::NV_ERR_TIMEOUT;
-use crate::shared::rm::session::Session;
+use crate::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::rm::abi::NV_ERR_TIMEOUT;
+use crate::rm::session::Session;
 
 /// A boot: the GPUs exist, none is attached yet.
 struct Boot {

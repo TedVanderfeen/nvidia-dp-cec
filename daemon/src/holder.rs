@@ -77,9 +77,8 @@ use crate::holder_proto::{
     decode, read_frame_until, BarrierOutcome, Dir, Frame, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, TxStatus,
     MAX_LEN, PTY_CAP, SOCKET_CAP, SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR,
 };
-use crate::host::log;
+use crate::host::{log, Level, PhysAddr};
 use crate::pulse8::{self, rx_frames, Event, Firmware, PaWorker, Parser};
-use crate::shared::host::{Level, PhysAddr};
 use crate::sys::{self, Inotify, PollFd, Pty, Watch};
 
 /// This holder's build id, from `daemon/build.rs` (Decision 4).

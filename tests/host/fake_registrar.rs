@@ -8,8 +8,8 @@ use std::fmt::Write;
 
 use crate::discover::{Connector, Lookup, NAME_LEN, UNREGISTER_DELAY_MS};
 use crate::registry::{DisplayRegistry, Registrar};
-use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts};
-use crate::shared::host::{Level, PciAddr};
+use crate::engine::{AdapterId, AdapterIo, DisplayFacts};
+use crate::host::{Level, PciAddr};
 
 /// A registered fake adapter: its id, a serial number unique per registration (so that a
 /// re-registration is told apart from the first one), and its tunnelling state, fresh per

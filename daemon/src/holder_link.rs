@@ -42,11 +42,10 @@ use crate::holder_proto::{
     decode, read_frame_until, Dir, InBuf, Msg, OutBuf, ProtoError, ReadError, Role, TxStatus, SOCKET_CAP,
     VERSION_MAJOR, VERSION_MINOR,
 };
-use crate::host::log;
+use crate::engine::{AdapterId, AdapterIo, DisplayFacts, MAX_ADAPTERS};
+use crate::host::{log, Level, PciAddr};
 use crate::registry::Registrar;
-use crate::shared::engine::{AdapterId, AdapterIo, DisplayFacts, MAX_ADAPTERS};
-use crate::shared::host::{Level, PciAddr};
-use crate::shared::tunnel::{TX_NACK, TX_OK};
+use crate::tunnel::{TX_NACK, TX_OK};
 
 /// How long the holder has to answer the hello.
 pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(2);

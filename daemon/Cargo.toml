@@ -10,8 +10,7 @@ name = "nvidia-dp-cecd"
 version = "0.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-# Box::new_uninit (design §7.3).
-rust-version = "1.82"
+rust-version.workspace = true
 publish = false
 
 [[bin]]

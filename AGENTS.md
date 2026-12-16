@@ -41,7 +41,7 @@ invariants:
     the engine (scan, pump, tunneling), and display registration (which
     display gets a port, its physical address, the unregister delay; the DRM
     connector only names it in the log, D47). "RM" names only NVIDIA's
-    Resource Manager API (`shared/rm/`, `daemon/src/nvctl.rs`).
+    Resource Manager API (`daemon/src/rm/`, `daemon/src/nvctl.rs`).
 - **The holder protocol** (`daemon/src/holder_proto.rs`, both ends) is
   protocol 1.0 on `/run/nvidia-dp-cec/holder.sock`: little-endian, framed,
   bounded buffers, a hello with role and version. The holder outlives daemon
@@ -51,19 +51,18 @@ invariants:
   installer restart the holder. The hello's leading bytes never change.
 - **The holder's build id** (`daemon/build.rs`, D42) hashes every file
   `hold` is built from: `main.rs`, `holder.rs`, `holder_proto.rs`,
-  `pulse8.rs`, `sys.rs`, `host.rs`, `exit.rs`, `shared/host.rs` and both
-  `Cargo.toml`. Installers restart the holder (re-creating every
+  `pulse8.rs`, `sys.rs`, `host.rs`, `exit.rs` and both `Cargo.toml`.
+  Installers restart the holder (re-creating every
   `/dev/cecN`) only when it, the protocol major or the holder's unit
   changed. Keep holder code in those files, keep daemon-only code out of
   them except `main.rs`'s dispatch and `sys.rs`, and add a file to
   `HOLDER_SOURCES` when `hold` starts using it.
 - **One implementation per behaviour** (D23):
   - AUX, tunneling, EDID, pump, scan, RM display logic and the engine live
-    once in `shared/`, which the daemon and the host tests include by
-    `#[path]`. It keeps its `core`-only rules until it is folded into the
-    daemon crate after the merge (D31, D46):
-    [`docs/development.md`](docs/development.md#the-shared-engine).
-  - What needs `std` or the platform lives in `daemon/src/`.
+    once in `daemon/src/`, which the host tests include by `#[path]`
+    ([`docs/development.md`](docs/development.md#the-engine)). The daemon
+    stays a binary crate, so `#![deny(dead_code)]` catches every unused
+    item.
   - A trait only where there are two real implementations (real/test
     fake).
 
@@ -74,14 +73,13 @@ invariants:
 |Kernel|`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC` (y or m; it selects `CONFIG_SERIO_SERPORT`). The version floor is Ubuntu 22.04's 5.15, the oldest kernel `make vmtest` runs (design §9.1)|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
 |systemd|254 for the daemon unit's `RestartSteps=`/`RestartMaxDelaySec=` (older versions skip them and retry every 2 s); Ubuntu 22.04's 249 is the oldest the units target|
-|Toolchain|Rust 1.82 (`daemon/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31) until the fold (D46)|
+|Toolchain|Rust 1.82 (the workspace's `rust-version`, `Cargo.toml`, for both crates)|
 
 ## Layout
 
 |Path|Contents|
 |---|---|
-|`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, FFI|
-|`shared/`|`core`-only Rust used by the daemon and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan|
+|`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, engine, RM display logic, AUX/tunneling/EDID/pump/scan, FFI|
 |`tests/host/`|The one host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`make vmtest`) and the CEC core fix's before/after test|
 |`packaging/`|The two units and the resume barrier drop-in, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
@@ -108,8 +106,8 @@ in tag `c-module-final`. File-level detail:
 4. **RM ABI comes from the headers of the driver it runs against.**
    - Every RM struct and control ID we declare cites its source header and
      the driver tags it was checked against, and is guarded by a size
-     assertion. The RM ABI lives in `shared/rm/abi.rs`, the ioctl-only ABI
-     in `daemon/src/nvctl.rs`.
+     assertion. The RM ABI lives in `daemon/src/rm/abi.rs`, the ioctl-only
+     ABI in `daemon/src/nvctl.rs`.
    - When adding a driver branch, diff the headers; do not guess.
      Branch-dependent ids and layouts are selected by the running driver's
      major (F17: the `NVOS21`/`NVOS64` alloc change in 575; F64:
@@ -173,8 +171,6 @@ in tag `c-module-final`. File-level detail:
      not a CEC decision. Registration policy is the daemon's
      (`daemon/src/registry.rs`); the holder only keeps ports alive and
      re-creates them.
-   - A line belongs in `daemon/src/` rather than `shared/` only if it uses
-     `std` or a platform API.
 9. **Testing on real hardware.**
    - Read-only probes are always fine.
    - Writing DPCD, loading kernel modules (`serport`, `pulse8-cec`),
@@ -227,7 +223,7 @@ in tag `c-module-final`. File-level detail:
 - Checks (commands and details:
   [`docs/development.md`](docs/development.md#tests)):
   - `pixi run check`: `make` (the daemon, warning-free; also the dead-code
-    check for `shared/`), `make test` (every host test through cargo,
+    check), `make test` (every host test through cargo,
     warnings as errors, no GPU or root needed), the shellcheck lint of the
     packaging scripts and `python3 tools/nvaux-probe.py --help`.
   - `make static` builds the musl binary warning-free (the musl target is
@@ -239,9 +235,5 @@ in tag `c-module-final`. File-level detail:
   - Packaging changes: in `packaging/` (a scratch copy if it writes into
     the tree), `makepkg -f` and `namcap` on the result;
     `packaging/steamos/install.sh --dry-run`.
-  - `git grep -nP '^(?!\s*//).*(?<![\w.])(std|alloc|kernel|crate)::' -- shared/`
-    finds nothing while `shared/` exists: no `std`, `alloc`, `kernel` or
-    `crate` paths in shared code outside comments (method calls such as
-    `.alloc::<T>()` don't count).
   - Integration testing uses `cec-ctl`, `cec-compliance` and, on SteamOS,
     cecd.

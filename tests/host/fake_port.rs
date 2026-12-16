@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use crate::fake_registrar::FakeRegistrar;
 use crate::registry::DisplayRegistry;
-use crate::shared::engine::{AdapterId, AdapterIo, CecPort, DisplayFacts};
-use crate::shared::host::PciAddr;
+use crate::engine::{AdapterId, AdapterIo, CecPort, DisplayFacts};
+use crate::host::PciAddr;
 
 /// One report, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The shared RM logic (`shared/rm/gpu.rs`, `shared/rm/session.rs`) over `FakeRm`: GPU set-up as
+//! The RM logic (`daemon/src/rm/gpu.rs`, `daemon/src/rm/session.rs`) over `FakeRm`: GPU set-up as
 //! RM attaches GPUs, the SLI share, set-up and event-arming failures, the GPU an event handle
 //! names (design §9), teardown, display
 //! discovery with its RM-call counts per scan (E2d), the RM EDID cache (F10), the AUX packing
@@ -7,14 +7,14 @@
 
 use crate::fake::FakeHost;
 use crate::fake_rm::*;
-use crate::shared::attach::{GpuWatch, Note};
-use crate::shared::aux::{self, AuxBackend};
-use crate::shared::dpcd::{DP_CEC_TUNNELING_CAPABILITY, DP_CEC_TUNNELING_CONTROL};
-use crate::shared::host::{Level, PciAddr};
-use crate::shared::rm::abi::*;
-use crate::shared::rm::session::Session;
-use crate::shared::rm::{parse_major, RmClient};
-use crate::shared::scan::GpuDisplays;
+use crate::attach::{GpuWatch, Note};
+use crate::aux::{self, AuxBackend};
+use crate::dpcd::{DP_CEC_TUNNELING_CAPABILITY, DP_CEC_TUNNELING_CONTROL};
+use crate::host::{Level, PciAddr};
+use crate::rm::abi::*;
+use crate::rm::session::Session;
+use crate::rm::{parse_major, RmClient};
+use crate::scan::GpuDisplays;
 
 /// The system control ids from 555 and before it, as the headers define them (the fake's table).
 const NEW_SUPPORTED: u32 = system_ctrl_ids(555).0;
@@ -185,7 +185,7 @@ fn a_stop_during_open_gpu_logs_nothing_and_tries_no_further_gpu() {
     let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
     rm.with(|s| {
         s.open_refused.push(0x100);
-        s.open_refused_with = -crate::shared::rm::EINTR;
+        s.open_refused_with = -crate::rm::EINTR;
     });
     let s = rm.session();
     let att = s.attach(&mut GpuWatch::new(), &host);
@@ -268,7 +268,7 @@ fn event_arming_failures_leave_that_event_unarmed() {
     // The client has no event object for GPU 0's DP IRQ.
     let host = FakeHost::new();
     let rm = one_gpu(620, vec![]);
-    rm.with(|s| s.no_events.push((0, crate::shared::rm::EventKind::DpIrq)));
+    rm.with(|s| s.no_events.push((0, crate::rm::EventKind::DpIrq)));
     let s = attached(&rm, &host);
     assert_eq!(s.gpus()[0].events_armed(), (false, true));
     assert!(host.logs.borrow().is_empty());
@@ -301,7 +301,7 @@ fn event_arming_failures_leave_that_event_unarmed() {
 fn event_handles_name_their_gpu() {
     let host = FakeHost::new();
     let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
-    rm.with(|s| s.no_events.push((1, crate::shared::rm::EventKind::Hotplug)));
+    rm.with(|s| s.no_events.push((1, crate::rm::EventKind::Hotplug)));
     let s = attached(&rm, &host);
     // The fake's event data is (GPU index << 8 | notifier): every armed event object's handle
     // names the GPU it was allocated for.

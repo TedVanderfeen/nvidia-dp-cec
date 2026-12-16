@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fake DPCD behind a scripted AUX backend. `DP_CEC_TUNNELING_IRQ_FLAGS` is
 //! write-1-to-clear. Panics on any transaction that breaks AGENTS.md rules 1-2.
-//! Also [`FakeHost`], the platform services of the shared code.
+//! Also [`FakeHost`], the platform services (`daemon/src/host.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::shared::aux::{AuxBackend, AuxReply};
-use crate::shared::rm::abi::{
+use crate::aux::{AuxBackend, AuxReply};
+use crate::rm::abi::{
     NV0073_CTRL_DP_AUXCH_REPLYTYPE_ACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV_OK,
 };
-use crate::shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
-use crate::shared::host::{Clock, Host, Level};
+use crate::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
+use crate::host::{Clock, Host, Level};
 
 pub(crate) const MEM_SIZE: usize = 0x4000;
 /// AGENTS.md rule 2: at most 16 data bytes per transaction. A literal, not the production

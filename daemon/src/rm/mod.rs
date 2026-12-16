@@ -22,7 +22,7 @@ pub(crate) mod abi;
 pub(crate) mod gpu;
 pub(crate) mod session;
 
-use super::attach::MAX_GPUS;
+use crate::attach::MAX_GPUS;
 use abi::RmParams;
 
 /// One RM call path. Daemon: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00).

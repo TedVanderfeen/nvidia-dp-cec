@@ -16,9 +16,9 @@ use crate::holder_proto::{
     decode, Dir, InBuf, Msg, OutBuf, Role, TxStatus, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::registry::Registrar;
-use crate::shared::engine::{AdapterId, DisplayFacts};
-use crate::shared::host::PciAddr;
-use crate::shared::tunnel::{TX_ERROR, TX_NACK, TX_OK};
+use crate::engine::{AdapterId, DisplayFacts};
+use crate::host::PciAddr;
+use crate::tunnel::{TX_ERROR, TX_NACK, TX_OK};
 
 const T: Duration = Duration::from_secs(5);
 

@@ -332,7 +332,7 @@ send.
   SteamOS, the scriptlet's `pre_upgrade` on Arch). The build id is
   `daemon/build.rs`'s 64-bit FNV-1a hash of every file `hold` is built from:
   `main.rs` (the dispatch), `holder.rs`, `holder_proto.rs`, `pulse8.rs`,
-  `sys.rs`, `host.rs`, `exit.rs`, `shared/host.rs`, the crate's
+  `sys.rs`, `host.rs`, `exit.rs`, the crate's
   `Cargo.toml` and the workspace's (the release profile);
   `nvidia-dp-cecd status` prints the running holder's and the binary's:
 
@@ -346,11 +346,13 @@ send.
 ### The daemon
 
 `daemon/` is a cargo crate, `nvidia-dp-cecd`: stable Rust (1.82 or newer,
-its `rust-version`), edition 2021, no dependencies.
+the workspace's `rust-version`), edition 2021, no dependencies. The holder,
+the daemon and the engine ([below](#the-engine)) are one binary crate; the
+host tests include its files by `#[path]`.
 
 |File|Contents|
 |---|---|
-|`main.rs`|The command line ([below](#commands)); `#![deny(dead_code)]` over the whole crate, `shared/` included|
+|`main.rs`|The command line ([below](#commands)); `#![deny(dead_code)]` over the whole crate|
 |`exit.rs`|`run`'s exit codes ([below](#commands)); included by the host tests too|
 |`holder.rs`|The port holder ([above](#the-holder)) and its one-shot clients, `resume-barrier` and `status`|
 |`holder_proto.rs`|The holder protocol, both ends ([above](#the-holder-protocol)), and the bounded outbound buffer|
@@ -364,7 +366,7 @@ its `rust-version`), edition 2021, no dependencies.
 |`nvctl.rs`|`/dev/nvidiactl` and `/dev/nvidiaN`, `IoctlRm` (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`), the ioctl-only RM ABI, RM events on a file descriptor and which GPU each one is for; the wait for the device nodes; the RM call counter; refuses drivers older than 535|
 |`cmd.rs`|`probe` and `test-tx`, over any `RmClient`|
 |`sys.rs`|The FFI `std` lacks, the crate's only `extern "C"` block, with layouts checked for glibc and musl: for the daemon `ioctl` with its `EINTR` rule, `poll`, `sigaction`, `geteuid`, `getrusage`, `clock_gettime`; for the holder the pty, `TIOCSETD`, `SPIOCSTYPE`, `poll` over N fds, threads with signals blocked, inotify, `CEC_ADAP_S_PHYS_ADDR` and `sd_notify` (one datagram to `$NOTIFY_SOCKET`, no libsystemd)|
-|`host.rs`|Clock, sleep and stderr logging (`error: `, `warning: `, `debug: ` prefixes)|
+|`host.rs`|`Clock`, `Host`, stderr logging (`error: `, `warning: `, `debug: ` prefixes), `PciAddr`, `PhysAddr`|
 |`version.rs`|The driver version from `/proc/driver/nvidia/version`|
 |`build.rs`|The holder's build id ([Restarts and upgrades](#restarts-and-upgrades))|
 
@@ -434,10 +436,9 @@ the majors differ. The other commands: 0 success, 1 failure while running
 (`test-tx`: the TV didn't answer), 2 can't start or bad usage. System errors
 carry Rust's ` (os error N)` suffix; AUX errors print the `strerror` text.
 
-### The shared engine
+### The engine
 
-`shared/` is one tree of `core`-only Rust that the daemon and the host tests
-include as source (`#[path = "../../shared/mod.rs"] mod shared;`):
+The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 
 |File|Contents|
 |---|---|
@@ -448,7 +449,6 @@ include as source (`#[path = "../../shared/mod.rs"] mod shared;`):
 |`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll that also checks the tunneling control and mask, a 5 s rescan, a 2 s transmit timeout, the per-GPU IRQ filter and coalescing, the resume reset|
 |`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
 |`attach.rs`|Which of the GPUs RM lists (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`) to set up, each tried once, and what to log while none has a display|
-|`host.rs`|`Clock`, `Host` (logging), `PciAddr`, `PhysAddr`|
 |`rm/`|`RmCall`, `RmClient`, the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs)|
 |`engine.rs`|`Engine`: one run of scan, pump and adapter I/O; `adapter_request`/`adapter_release` for the CEC side; `Signals`, the inputs from the event loop|
 
@@ -473,18 +473,8 @@ and a test fake:
 |`CecPort`|`DaemonPort` (`daemon/src/port.rs`), `FakePort`|
 |`Registrar`|`HolderRegistrar` (`daemon/src/holder_link.rs`), `FakeRegistrar`|
 
-Shared code is generic, not `dyn`: the daemon instantiates the engine once.
+The engine is generic, not `dyn`: the daemon instantiates it once.
 
-`shared/` keeps the rules it had while a Rust kernel module compiled it
-(D31) until it is folded into the daemon crate, as its own step after this
-design is merged (D46). Until then:
-
-- `core` only: no `std`, `alloc` or `kernel::`. Items are `pub(crate)`.
-  Modules refer to each other through `super::`, never `crate::`, so they
-  compile under any crate root. No file is named after a built-in crate
-  (`core.rs`, `alloc.rs`, `std.rs`, `kernel.rs`, `test.rs`).
-- Nothing newer than rustc 1.78 (the `rust-version` of `tests/host`): no
-  inline `const` blocks, `&raw` or `unsafe extern`.
 - The daemon build is the dead-code check: an item the daemon doesn't use
   fails `make`.
 - Large types (`Engine` about 15 KiB, `Session` about 3 KiB) are built in
@@ -527,7 +517,6 @@ branch they are used with. The hard rules behind this are in
 |Path|Contents|
 |---|---|
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([above](#the-daemon))|
-|`shared/`|The engine and the RM, AUX and tunneling logic of the daemon ([above](#the-shared-engine))|
 |`tests/host/`|The host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`make vmtest`) and the before/after test of a CEC core fix (`cec-monitor-all.sh`, kept until the fix is upstream)|
 |`packaging/`|The units and the resume barrier, `PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/` ([packaging](#packaging))|
@@ -594,8 +583,8 @@ make test
 ```
 
 `RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline`, no GPU and
-no root needed. `tests/host/` is the one test crate. It includes `shared/`
-and the daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
+no root needed. `tests/host/` is the one test crate. It includes the
+daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
 over a socket pair, and the parts of `sys.rs` and `nvctl.rs` that run
 unprivileged), and the fakes live only there: `fake.rs` (a DPCD that enforces
 rule 1 and the 16-byte limit, and `Host`), `fake_rm.rs` (RM that panics on a
@@ -776,7 +765,7 @@ follows `HEAD`.
   a kernel CEC core bug in monitor-all for drivers with
   `adap_monitor_all_enable`, and its fix.
 - [`reports/oo-design-76859d7.md`](reports/oo-design-76859d7.md): the design
-  of the shared engine (D23).
+  of the engine's one implementation (D23).
 - [`reports/review-75bd5f9.md`](reports/review-75bd5f9.md): the review whose
   follow-ups the tracker lists.
 - [`AGENTS.md`](../AGENTS.md): the rules for AI agents, including the hard

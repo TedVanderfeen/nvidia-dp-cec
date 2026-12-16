@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The DPCD register map (`shared/dpcd.rs`) against Linux `include/drm/display/drm_dp.h`
+//! The DPCD register map (`daemon/src/dpcd.rs`) against Linux `include/drm/display/drm_dp.h`
 //! (checked at 6.18). The fake DPCD and every other test address registers by these names, so
 //! only this test sees a wrong value.
 
-use crate::shared::dpcd::*;
+use crate::dpcd::*;
 
 #[test]
 fn cec_tunneling_registers_match_drm_dp_h() {

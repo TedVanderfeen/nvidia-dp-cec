@@ -5,7 +5,7 @@
 //! Names and values as in Linux `include/drm/display/drm_dp.h`; the CEC
 //! tunneling block follows VESA DP 1.3 §5.3.3.3.1. Only `0x3000`–`0x30FF` is
 //! ever written (AGENTS.md rule 1; [`writable`] is the one test of it, which
-//! [`super::aux::write`] and the RM transaction both apply).
+//! [`crate::aux::write`] and the RM transaction both apply).
 
 pub(crate) const DP_DPCD_REV: u32 = 0x00000;
 pub(crate) const DP_DOWNSTREAMPORT_PRESENT: u32 = 0x00005;

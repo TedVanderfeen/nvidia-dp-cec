@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! NVIDIA RM through `/dev/nvidiactl`: [`IoctlRm`], the daemon's [`RmClient`], whose
-//! calls are `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE` ioctls (NVOS54/64/00, `shared::rm::abi`), plus the
+//! calls are `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE` ioctls (NVOS54/64/00, `crate::rm::abi`), plus the
 //! ioctl-only ABI: card info, the RM API version check, GPU attach, `/dev/nvidiaN` registration
 //! and OS events (AGENTS.md rule 4).
 //!
@@ -28,14 +28,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::cmd::Card;
 use crate::exit;
-use crate::host::{log, UserHost};
-use crate::shared::attach::MAX_GPUS;
-use crate::shared::host::{Host, Level, PciAddr};
-use crate::shared::rm::abi::{
+use crate::attach::MAX_GPUS;
+use crate::host::{log, Host, Level, PciAddr, UserHost};
+use crate::rm::abi::{
     Nvos00Params, Nvos54Params, Nvos64Params, RmParams, SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL,
     NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2, NV_OK,
 };
-use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient, EINTR};
+use crate::rm::{EventKind, EventTarget, RmCall, RmClient, EINTR};
 use crate::sys;
 use crate::version::driver_version;
 

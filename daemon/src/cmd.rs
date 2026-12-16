@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The bodies of the `probe` and `test-tx` commands over any [`RmClient`]: the same `Session`,
-//! `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the
-//! loops are daemon code. Uses only `crate::shared`, `crate::discover` and `std`: the host tests
-//! run these against `FakeRm` (design §3.1; no GPU needed).
+//! `Gpu`, `GpuAux` and `crate::tunnel` the engine uses; only the printing and the loops are
+//! added. No I/O of its own beyond the output: the host tests run these against `FakeRm`
+//! (design §3.1; no GPU needed).
 
 use std::io::{self, Write};
 
+use crate::aux::{self, AuxError};
 use crate::discover::{name_str, Connector, Lookup};
-use crate::shared::aux::{self, AuxError};
-use crate::shared::dpcd::*;
-use crate::shared::edid;
-use crate::shared::host::{Host, Level, PciAddr, PhysAddr};
-use crate::shared::rm::abi::{Nv0073CtrlSpecificGetEdidV2Params, RmParams};
-use crate::shared::rm::gpu::Gpu;
-use crate::shared::rm::session::Session;
-use crate::shared::rm::RmClient;
-use crate::shared::scan::{GpuDisplays, DISPLAY_BITS};
-use crate::shared::tunnel::{self, Probe, TxResult, CEC_LOG_ADDR_BROADCAST};
+use crate::dpcd::*;
+use crate::edid;
+use crate::host::{Host, Level, PciAddr, PhysAddr};
+use crate::rm::abi::{Nv0073CtrlSpecificGetEdidV2Params, RmParams};
+use crate::rm::gpu::Gpu;
+use crate::rm::session::Session;
+use crate::rm::RmClient;
+use crate::scan::{GpuDisplays, DISPLAY_BITS};
+use crate::tunnel::{self, Probe, TxResult, CEC_LOG_ADDR_BROADCAST};
 
 /// One GPU the driver lists, usable or not (the daemon: `NV_ESC_CARD_INFO`).
 #[derive(Clone, Copy, Debug)]

@@ -17,16 +17,15 @@ use std::cell::{Cell, RefMut};
 
 use crate::discover::{name_str, PHYS_ADDR_INVALID};
 use crate::holder_link::{Event, HAdapter, HolderRegistrar};
-use crate::host::UserHost;
-use crate::nvctl::{self, IoctlRm};
-use crate::registry::DisplayRegistry;
-use crate::shared::engine::{
+use crate::engine::{
     adapter_release, adapter_request, adapter_transmit, AdapterId, AdapterIo, CecPort, DisplayFacts, Request, Signals,
 };
-use crate::shared::host::{Host, Level};
-use crate::shared::rm::session::Session;
-use crate::shared::tunnel::{CEC_LOG_ADDR_BROADCAST, TX_ERROR};
+use crate::host::{Host, Level, UserHost};
+use crate::nvctl::{self, IoctlRm};
+use crate::registry::DisplayRegistry;
+use crate::rm::session::Session;
 use crate::sys;
+use crate::tunnel::{CEC_LOG_ADDR_BROADCAST, TX_ERROR};
 
 /// Why a transmit was not sent after its TX buffer was written.
 #[derive(Clone, Copy, PartialEq, Eq)]

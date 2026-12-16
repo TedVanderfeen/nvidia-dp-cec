@@ -21,18 +21,31 @@
 //! answers. The other commands: 0 success, 1 failure while running (or `test-tx`: the TV did not
 //! answer), 2 cannot start or bad usage.
 //!
-//! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
-//! source. The daemon is the only user of `shared/`, so an unused item, in `shared/` or in the
-//! daemon's own files, is an error in every daemon build (`make`, `make static`).
+//! Modules, besides those of the commands above:
+//!
+//! - DisplayPort and CEC tunnelling: [`dpcd`] (the register map and the rule-1 write window),
+//!   [`aux`] (chunked AUX reads and writes with retries), [`tunnel`] (the tunnelling registers
+//!   and the per-display probe), [`edid`] (the physical address).
+//! - The engine ([`engine`]): the pump run, the scan and the adapter requests, with its timing
+//!   ([`pump`]), what the scan remembers between scans ([`scan`]) and which GPUs are set up
+//!   ([`attach`]).
+//! - RM ([`rm`]): the call paths, the ABI, one GPU and the session; the ioctls are [`nvctl`]'s.
+//! - Platform: [`host`] (clock, logging, address types), [`sys`] (the FFI `std` lacks).
+//!
+//! The host tests include these files by `#[path]` (`tests/host/lib.rs`); the daemon is a
+//! binary crate only, so an unused item anywhere in `daemon/src/` is an error in every daemon
+//! build (`make`, `make static`).
 
 #![deny(dead_code)]
 
-#[path = "../../shared/mod.rs"]
-mod shared;
-
+mod attach;
+mod aux;
 mod cmd;
 mod discover;
+mod dpcd;
 mod drm;
+mod edid;
+mod engine;
 mod exit;
 mod holder;
 mod holder_link;
@@ -41,9 +54,13 @@ mod host;
 mod nvctl;
 mod port;
 mod pulse8;
+mod pump;
 mod registry;
+mod rm;
 mod run;
+mod scan;
 mod sys;
+mod tunnel;
 mod version;
 
 use std::io::{self, Write};
@@ -51,13 +68,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use host::UserHost;
+use attach::GpuWatch;
+use dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
+use host::{Host, Level, UserHost};
 use nvctl::{IoctlRm, NodeWait};
-use shared::attach::GpuWatch;
-use shared::aux;
-use shared::dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
-use shared::host::{Host, Level};
-use shared::rm::session::Session;
+use rm::session::Session;
 
 const USAGE: &str = "\
 Usage: nvidia-dp-cecd [-v] [COMMAND]

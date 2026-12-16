@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::discover::{Connector, Lookup};
-use crate::shared::host::PciAddr;
+use crate::host::PciAddr;
 
 /// Where the kernel lists DRM cards and connectors.
 pub(crate) const SYSFS_DRM: &str = "/sys/class/drm";

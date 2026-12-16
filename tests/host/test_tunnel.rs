@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! CEC tunneling register access (`shared/tunnel.rs`), the F13 control
+//! CEC tunneling register access (`daemon/src/tunnel.rs`), the F13 control
 //! sequence and the discovery probe.
 
 use crate::fake::*;
-use crate::shared::aux::{AuxError, MAX_REPLY_TIMEOUTS, MAX_RETRIES};
-use crate::shared::dpcd::*;
-use crate::shared::rm::abi::{NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, NV_OK};
-use crate::shared::tunnel::*;
+use crate::aux::{AuxError, MAX_REPLY_TIMEOUTS, MAX_RETRIES};
+use crate::dpcd::*;
+use crate::rm::abi::{NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT, NV_OK};
+use crate::tunnel::*;
 
 const CTL: u32 = DP_CEC_TUNNELING_CONTROL;
 const FLAGS: u32 = DP_CEC_TUNNELING_IRQ_FLAGS;

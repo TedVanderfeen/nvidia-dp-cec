@@ -36,9 +36,9 @@
 use std::io;
 
 use super::discover::{self, name_str, Connector, Lookup, Slot, NAME_LEN, PHYS_ADDR_INVALID};
-use crate::shared::edid;
-use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
-use crate::shared::host::{Level, PciAddr, PhysAddr};
+use crate::edid;
+use crate::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
+use crate::host::{Level, PciAddr, PhysAddr};
 
 /// The effects of registration. Daemon: `HolderRegistrar` (daemon/src/holder_link.rs). Tests:
 /// FakeRegistrar.

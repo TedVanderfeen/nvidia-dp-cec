@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! End-to-end runs of the shared engine (`shared/engine.rs`) against `FakeRm` and `FakePort`
+//! End-to-end runs of the engine (`daemon/src/engine.rs`) against `FakeRm` and `FakePort`
 //! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the IRQ
 //! filter per display and per GPU, system resume, block-off, poll-error counting, and the end of
 //! an adapter's registration. The `registry_*` tests report into the daemon's real display
@@ -14,17 +14,17 @@ use crate::fake_registrar::{connector, registry, Effect, FakeRegistrar};
 use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
 use crate::discover::UNREGISTER_DELAY_MS;
 use crate::registry::DisplayRegistry;
-use crate::shared::aux::AuxError;
-use crate::shared::dpcd::*;
-use crate::shared::engine::{
+use crate::aux::AuxError;
+use crate::dpcd::*;
+use crate::engine::{
     adapter_release, adapter_request, adapter_transmit, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals,
 };
-use crate::shared::host::{Level, PciAddr};
-use crate::shared::pump::{ACTIVE_MS, IDLE_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
-use crate::shared::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
-use crate::shared::rm::session::Session;
-use crate::shared::rm::EventKind;
-use crate::shared::tunnel::{TX_ERROR, TX_OK};
+use crate::host::{Level, PciAddr};
+use crate::pump::{ACTIVE_MS, IDLE_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
+use crate::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
+use crate::rm::session::Session;
+use crate::rm::EventKind;
+use crate::tunnel::{TX_ERROR, TX_OK};
 
 const TV: u32 = 0x0100;
 const TV2: u32 = 0x0200;

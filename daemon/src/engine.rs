@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The shared engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
+//! The engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
 //! DisplayPort displays, probes them for CEC tunnelling, reports what it found and polls the
 //! adapters the display registry registered for them, plus the inbound requests of the CEC
 //! framework. The daemon runs it.
@@ -19,7 +19,7 @@
 //!
 //! # Scan (review E2b, E2d)
 //!
-//! Per GPU that owns its displays: the connected DP displays (cached, [`super::scan`]), RM's
+//! Per GPU that owns its displays: the connected DP displays (cached, [`crate::scan`]), RM's
 //! cached EDID of each, and a DPCD probe only when [`GpuDisplays::needs_probe`] says so. The EDID
 //! is not read while [`GpuDisplays::edid_unchanged`] holds (the GPU's hotplug notification works
 //! and nothing changed since the display's probe) and either the display has no CEC tunnelling,
@@ -48,16 +48,16 @@ use core::ops::DerefMut;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use super::attach::{GpuWatch, Note, MAX_GPUS};
-use super::aux::AuxError;
-use super::host::{Clock, Host, Level, PciAddr};
-use super::pump::{self, Activity, AdapterClock, AdapterIrq, IrqLog, Pump, Verdict};
-use super::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
-use super::rm::gpu::Gpu;
-use super::rm::session::Session;
-use super::rm::RmClient;
-use super::scan::{self, GpuDisplays};
-use super::tunnel::{self, BlockOff, BlockReads, Control, Probe, TX_ERROR};
+use crate::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::aux::AuxError;
+use crate::host::{Clock, Host, Level, PciAddr};
+use crate::pump::{self, Activity, AdapterClock, AdapterIrq, IrqLog, Pump, Verdict};
+use crate::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
+use crate::rm::gpu::Gpu;
+use crate::rm::session::Session;
+use crate::rm::RmClient;
+use crate::scan::{self, GpuDisplays};
+use crate::tunnel::{self, BlockOff, BlockReads, Control, Probe, TX_ERROR};
 
 /// Most CEC-capable displays the engine follows at once, and the display registry tracks
 /// (`daemon/src/registry.rs`).
@@ -259,7 +259,7 @@ struct Entry {
 pub(crate) struct Engine<R: RmClient> {
     pump: Pump,
     watch: GpuWatch,
-    /// What the scan knows per GPU index ([`super::scan`]).
+    /// What the scan knows per GPU index ([`crate::scan`]).
     gpus: [GpuDisplays; MAX_GPUS],
     slots: [Option<Entry>; MAX_ADAPTERS],
     /// The scan's EDID buffer (review E2e).

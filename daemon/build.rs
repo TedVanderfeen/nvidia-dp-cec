@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// What `hold` is built from, relative to this crate: the command line that dispatches to it,
 /// every module it reaches, and the manifests (the workspace's holds the release profile). A
 /// change in any of them changes the id.
-const HOLDER_SOURCES: [&str; 10] = [
+const HOLDER_SOURCES: [&str; 9] = [
     "src/main.rs",
     "src/holder.rs",
     "src/holder_proto.rs",
@@ -20,7 +20,6 @@ const HOLDER_SOURCES: [&str; 10] = [
     "src/sys.rs",
     "src/host.rs",
     "src/exit.rs",
-    "../shared/host.rs",
     "Cargo.toml",
     "../Cargo.toml",
 ];

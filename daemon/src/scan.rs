@@ -11,7 +11,7 @@
 //!   different connect mask re-queries all of them.
 //!   This makes no claim about MST: whatever changes a display's OR info is
 //!   assumed to come with one of the two, and then everything is re-queried.
-//! - Which displays were probed ([`super::tunnel::probe`], CEC-capable or
+//! - Which displays were probed ([`crate::tunnel::probe`], CEC-capable or
 //!   not), each with a hash of the EDID RM had cached at the time. A display
 //!   is probed again when it is new, after a hotplug notification, a resume, a
 //!   rescan the daemon asks for ([`GpuDisplays::forget`]) or a connect mask

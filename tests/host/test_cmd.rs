@@ -9,10 +9,10 @@ use crate::cmd::{probe, test_tx, Card};
 use crate::discover::{Connector, Lookup};
 use crate::fake::{FakeHost, NACK};
 use crate::fake_rm::{FakeDisplay, FakeGpu, FakeRm, OR_PROTOCOL_TMDS_A};
-use crate::shared::attach::GpuWatch;
-use crate::shared::dpcd::*;
-use crate::shared::host::{Level, PciAddr};
-use crate::shared::rm::session::Session;
+use crate::attach::GpuWatch;
+use crate::dpcd::*;
+use crate::host::{Level, PciAddr};
+use crate::rm::session::Session;
 
 const TV: u32 = 0x0100;
 const BAD: u32 = 0x0200;

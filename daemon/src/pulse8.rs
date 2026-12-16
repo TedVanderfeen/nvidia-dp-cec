@@ -35,8 +35,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::holder_proto::TxStatus;
-use crate::host::log;
-use crate::shared::host::{Level, PhysAddr};
+use crate::host::{log, Level, PhysAddr};
 use crate::sys;
 
 // The wire format, as facts of the Pulse-Eight protocol; reference: the in-tree driver,

@@ -8,9 +8,9 @@ use std::io;
 
 use crate::fake::FakeHost;
 use crate::nvctl::{Drained, NodeWait, NODE_RETRY_MS, NODE_WAIT_MS};
-use crate::shared::attach::MAX_GPUS;
-use crate::shared::host::{Clock, Level};
-use crate::shared::rm::abi::{NV2080_NOTIFIERS_DP_IRQ, NV2080_NOTIFIERS_HOTPLUG};
+use crate::attach::MAX_GPUS;
+use crate::host::{Clock, Level};
+use crate::rm::abi::{NV2080_NOTIFIERS_DP_IRQ, NV2080_NOTIFIERS_HOTPLUG};
 
 /// An `open()` that fails with `ENOENT` `missing` times, then opens, and counts its calls. The
 /// host's clock runs with the time slept between them, as a real sleep would move it.
@@ -166,7 +166,7 @@ fn other_notifiers_are_ignored() {
 #[test]
 fn rm_calls_are_counted_by_kind_with_the_running_branchs_connect_state_id() {
     use crate::nvctl::{call_kind, RmCalls};
-    use crate::shared::rm::abi::{SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
+    use crate::rm::abi::{SystemCtrl, NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
     for major in [550, 620] {
         let ctrl = SystemCtrl::for_major(major);
         let other_branch = SystemCtrl::for_major(if major < 555 { 620 } else { 550 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What the engine's display scan remembers per GPU (review E2b, E2d).
 
-use crate::shared::scan::*;
+use crate::scan::*;
 
 const TV: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00 tv";
 const MONITOR: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00 monitor";

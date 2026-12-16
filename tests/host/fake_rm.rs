@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Fake RM client: a scripted model of the RM objects and controls the shared RM code uses
-//! (`shared/rm`), behind `RmClient`/`RmCall`. It checks the call-path contract of design §7.1:
+//! Fake RM client: a scripted model of the RM objects and controls the daemon's RM code uses
+//! (`daemon/src/rm`), behind `RmClient`/`RmCall`. It checks the call-path contract of design §7.1:
 //! one RM call at a time (a nested call panics), RM-chosen handles, statuses as RM's, freeing an
 //! object frees its children and freeing the client frees everything. AUX transactions go to the
 //! display's DPCD fake ([`Fake`]), which panics on transactions that break AGENTS.md rules 1-2;
@@ -13,7 +13,7 @@
 //! unknown control. (Before 555, `0x730108` is in fact `GET_SCANLINE`, which RM would run; the
 //! tests assert that the other branch's ids are never sent.)
 //!
-//! Where RM's behaviour is visible to the shared code, the fake follows NVIDIA's sources
+//! Where RM's behaviour is visible to the daemon's code, the fake follows NVIDIA's sources
 //! (open-gpu-kernel-modules 620.85.02): `NV01_FREE` ignores `hObjectParent` (`entry_points.c`
 //! `_nv01FreeWithSecInfo`); a client may allocate a second `NV01_DEVICE_0` for an instance it
 //! already has (`device.c`, refused only under vGPU); `SET_NOTIFICATION` needs an event object
@@ -27,11 +27,11 @@ use std::mem::{size_of, MaybeUninit};
 use std::rc::Rc;
 
 use crate::fake::Fake;
-use crate::shared::attach::MAX_GPUS;
-use crate::shared::aux::AuxBackend;
-use crate::shared::rm::abi::*;
-use crate::shared::rm::session::Session;
-use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
+use crate::attach::MAX_GPUS;
+use crate::aux::AuxBackend;
+use crate::rm::abi::*;
+use crate::rm::session::Session;
+use crate::rm::{EventKind, EventTarget, RmCall, RmClient};
 
 /// The fake client's handle.
 pub(crate) const H_CLIENT: u32 = 0xc1d0_0001;

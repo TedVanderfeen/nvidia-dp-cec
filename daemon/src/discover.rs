@@ -10,8 +10,8 @@
 
 use core::fmt::{self, Write};
 
-use crate::shared::edid;
-use crate::shared::engine::DisplayFacts;
+use crate::edid;
+use crate::engine::DisplayFacts;
 
 /// Size of an adapter name buffer, NUL included.
 pub(crate) const NAME_LEN: usize = 32;

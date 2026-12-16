@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! AUX chunking, partial replies, DEFER/timeout retries and the rule-1 write
-//! window (`shared/aux.rs`) against the fake DPCD.
+//! window (`daemon/src/aux.rs`) against the fake DPCD.
 
 use crate::fake::*;
-use crate::shared::aux::*;
-use crate::shared::rm::abi::{
+use crate::aux::*;
+use crate::rm::abi::{
     NV0073_CTRL_DP_AUXCH_REPLYTYPE_DEFER, NV0073_CTRL_DP_AUXCH_REPLYTYPE_NACK, NV0073_CTRL_DP_AUXCH_REPLYTYPE_TIMEOUT,
     NV_ERR_TIMEOUT, NV_ERR_TIMEOUT_RETRY, NV_OK,
 };

@@ -34,7 +34,7 @@
 //!   with DP IRQ events), per adapter only once its state has been stable for
 //!   [`STATE_CHECK_MS`] (the CH7218 can read back stale values right after a
 //!   write). A due check also polls (and counts as the safety poll): the check
-//!   rides on the poll's block read ([`super::tunnel::service`]), so idle
+//!   rides on the poll's block read ([`crate::tunnel::service`]), so idle
 //!   adapters cost one AUX read per [`IDLE_CHECK_MS`].
 //! - Rescan (connected displays, EDID) every [`RESCAN_MS`], at once after
 //!   [`Pump::request_scan`], or sooner if [`Pump::scan_by`] asks.
@@ -77,7 +77,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
-use super::attach::MAX_GPUS;
+use crate::attach::MAX_GPUS;
 
 /// Poll interval while a transmit is pending, or without DP IRQ events.
 pub(crate) const POLL_MS: u64 = 20;
@@ -101,7 +101,7 @@ pub(crate) const IRQ_COALESCE_MS: u64 = 2;
 /// Consecutive unannounced adapter events before falling back to [`POLL_MS`].
 pub(crate) const IRQ_MAX_MISSES: u32 = 3;
 /// Re-arm check interval while active or without DP IRQ events
-/// ([`super::tunnel::ensure_state`]).
+/// ([`crate::tunnel::ensure_state`]).
 pub(crate) const STATE_CHECK_MS: u64 = 1000;
 /// Rescan interval (hotplug, EDID changes).
 pub(crate) const RESCAN_MS: u64 = 5000;
@@ -126,7 +126,7 @@ pub(crate) struct Activity {
 pub(crate) struct Due {
     /// Rescan displays.
     pub(crate) scan: bool,
-    /// [`super::tunnel::service`] the enabled adapters [`Pump::polls`] picks,
+    /// [`crate::tunnel::service`] the enabled adapters [`Pump::polls`] picks,
     /// then call [`Pump::polled`].
     pub(crate) poll: bool,
     /// Compare the state of every polled adapter whose
@@ -362,7 +362,7 @@ impl Pump {
     }
 
     /// Report the poll [`Pump::begin`] asked for. `found`: some adapter had an
-    /// event ([`super::tunnel::Event::any`]). `misrouted`: from
+    /// event ([`crate::tunnel::Event::any`]). `misrouted`: from
     /// [`Pump::adapter_polled`]. `irq_since`: an IRQ arrived after `begin` (it
     /// raced the poll, so it was just late).
     pub(crate) fn polled(&mut self, found: bool, misrouted: bool, irq_since: bool) -> Verdict {

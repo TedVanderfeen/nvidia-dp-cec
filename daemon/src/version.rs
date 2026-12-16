@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The driver version in `/proc/driver/nvidia/version`.
-//! Uses only `crate::shared` and `std`: the host tests include this file (design §3.1).
+//! Uses only `crate::rm` and `std`: the host tests include this file (design §3.1).
 
-use crate::shared::rm::parse_major;
+use crate::rm::parse_major;
 
 /// The first whitespace-separated token of `text` of the form `N.N[.N…]` (digits and dots, a digit
 /// first, not ending in a dot), with its major: `620.85.02` and 620 from `NVRM version: NVIDIA

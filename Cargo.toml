@@ -5,6 +5,11 @@
 resolver = "2"
 members = ["daemon", "tests/host"]
 
+# One MSRV for both crates: the host tests build the daemon's sources. Box::new_uninit
+# (daemon/src/run.rs, design §7.3).
+[workspace.package]
+rust-version = "1.82"
+
 [workspace.lints.rust]
 unreachable_pub = "warn"
 rust_2018_idioms = "warn"

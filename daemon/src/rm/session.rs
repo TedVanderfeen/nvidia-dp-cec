@@ -4,7 +4,7 @@
 //! append-only [`GpuList`] so that readers (the kernel's CEC callbacks) need no lock while the
 //! scan appends.
 //!
-//! GPU set-up ([`Session::attach`], `shared::attach`, D21): for every GPU id the client newly
+//! GPU set-up ([`Session::attach`], `crate::attach`, D21): for every GPU id the client newly
 //! lists, `GET_ID_INFO_V2` and `GET_PCI_INFO` on the client, `open_gpu`, then on the GPU's own
 //! call path a device (shared with an earlier GPU of the same RM device under SLI), a display
 //! common object (a refusal means no display: the GPU is closed and not used), a subdevice, and
@@ -20,8 +20,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::abi::{self, RmParams, SystemCtrl, NV_OK};
 use super::gpu::{Gpu, GpuInfo};
 use super::RmClient;
-use super::super::attach::{GpuWatch, Note, MAX_GPUS};
-use super::super::host::{Host, Level, PciAddr};
+use crate::attach::{GpuWatch, Note, MAX_GPUS};
+use crate::host::{Host, Level, PciAddr};
 
 /// What one [`Session::attach`] did.
 pub(crate) struct Attach {

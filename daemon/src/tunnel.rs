@@ -35,8 +35,8 @@
 //! refused when the adapter replies NACK, RM returns a failing status, or the
 //! DEFER or reply-TIMEOUT retries run out.
 
-use super::aux::{self, AuxBackend, AuxError};
-use super::dpcd::*;
+use crate::aux::{self, AuxBackend, AuxError};
+use crate::dpcd::*;
 
 /// The engine's transmit results, as [`TxResult::status`] gives them to `CecPort::tx_done`: the
 /// frame was acknowledged.
@@ -102,7 +102,7 @@ impl Event {
     }
 
     /// The adapter had something to report, so it should have raised an IRQ
-    /// (input to [`super::pump::Pump::polled`]).
+    /// (input to [`crate::pump::Pump::polled`]).
     pub(crate) fn any(&self) -> bool {
         self.rx_len != 0 || self.rx_overflow || self.tx != TxResult::None
     }
@@ -300,9 +300,9 @@ pub(crate) struct Serviced {
 /// [`poll`], and with `check` its state compared with `c` and re-armed as
 /// [`ensure_state`] does (F11, F13), from one block read (module
 /// documentation). `check` is the pump's state check cadence
-/// ([`super::pump::STATE_CHECK_MS`], [`super::pump::IDLE_CHECK_MS`] while
+/// ([`crate::pump::STATE_CHECK_MS`], [`crate::pump::IDLE_CHECK_MS`] while
 /// idle) and the stale-readback guard
-/// ([`super::pump::AdapterClock::check_due`]) together.
+/// ([`crate::pump::AdapterClock::check_due`]) together.
 pub(crate) fn service<B: AuxBackend + ?Sized>(
     b: &mut B,
     block: &mut BlockReads,
