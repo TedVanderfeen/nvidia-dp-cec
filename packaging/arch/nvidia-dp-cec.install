@@ -2,19 +2,11 @@
 # nvidia-dp-cec scriptlet (docs/development.md, "Packaging"). The
 # units start at boot (WantedBy=multi-user.target), enabled here.
 # 95-nvidia-dp-cec-restart.hook restarts a changed holder or daemon after an
-# upgrade (its binary or, against pre_upgrade's copy, its unit), and replaces
-# a loaded nvidia-dp-cec.ko of the C-module package (post_install and
-# post_upgrade run before it).
+# upgrade (its binary or, against pre_upgrade's copy, its unit).
 
 _units() {
 	echo nvidia-dp-cec-holder.service nvidia-dp-cecd.service
 }
-
-# The first package version without the kernel module (serport step 7,
-# 0a02b2f, the 122nd commit): every C-module package is older. "r122" sorts
-# before r122.0a02b2f (vercmp: the digit after it makes that newer) and
-# after r121.*.
-_first_serport=r122
 
 # A running systemd (not a chroot)
 _booted() {
@@ -35,32 +27,24 @@ _volume_hint() {
 	echo "      sudo systemctl enable --now nvidia-dp-cec-volume@USER.service"
 }
 
-_enable_start() {
+post_install() {
+	_kernel_check
 	# shellcheck disable=SC2046 # two unit names
 	systemctl enable $(_units)
-	# with a loaded nvidia-dp-cec.ko the hook starts them once it is unloaded
-	if _booted && [ ! -d /sys/module/nvidia_dp_cec ]; then
+	if _booted; then
 		# shellcheck disable=SC2046
 		systemctl start $(_units) ||
 			echo "==> WARNING: could not start them: see journalctl -u nvidia-dp-cec-holder -u nvidia-dp-cecd"
 	fi
-}
-
-post_install() {
-	_kernel_check
-	_enable_start
 	_volume_hint
 }
 
 # The installed units and drop-ins before the upgrade, for the hook's
 # restart.sh if-changed (what its save-units does; the installed restart.sh
-# is still the old package's). A copy no hook has read yet stays. None from
-# the C-module package: post_upgrade starts these units (or the hook does,
-# after unloading its module), so the hook must not restart them as
-# changed; its binary-replaced check still restarts a daemon left running.
+# is still the old package's). A copy no hook has read yet stays.
 pre_upgrade() {
 	local d=/run/nvidia-dp-cec-units u=/usr/lib/systemd/system f
-	_booted && [ ! -e $d ] && [ "$(vercmp "$2" $_first_serport)" -ge 0 ] || return 0
+	_booted && [ ! -e $d ] || return 0
 	mkdir -m 0700 $d
 	for f in nvidia-dp-cec-holder.service nvidia-dp-cecd.service nvidia-dp-cec-volume@.service \
 		systemd-suspend.service.d/90-nvidia-dp-cec.conf \
@@ -71,13 +55,10 @@ pre_upgrade() {
 	done
 }
 
+# Never re-enables units the user disabled
 post_upgrade() {
 	_kernel_check
-	if [ "$(vercmp "$2" $_first_serport)" -lt 0 ]; then
-		# from the C-module package, its module loaded or not (DKMS may have
-		# failed for this kernel): these replace it
-		_enable_start
-	elif ! systemctl is-enabled -q nvidia-dp-cec-holder.service 2>/dev/null; then
+	if ! systemctl is-enabled -q nvidia-dp-cec-holder.service 2>/dev/null; then
 		echo "==> nvidia-dp-cec-holder.service is not enabled. To run nvidia-dp-cec:"
 		echo "      sudo systemctl enable --now nvidia-dp-cec-holder.service nvidia-dp-cecd.service"
 	fi

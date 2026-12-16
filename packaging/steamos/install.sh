@@ -37,14 +37,9 @@
 #   holder's, the holder restarts and every /dev/cecN is re-created once;
 #   otherwise, when the daemon's unit or the binary changed, only
 #   nvidia-dp-cecd restarts, and /dev/cecN stays.
-# - Migration: an install of the C module (nvidia-dp-cec-load.service,
-#   /home/.nvidia-dp-cec/modules) is replaced in the same run: cecd,
-#   cec-audio-control and nvidia-dp-cecd stop, the module is unloaded and its
-#   load unit and modules deleted; then the new units start, cecd starts
-#   again, and the new /dev/cecN are listed.
 # --uninstall stops and removes all of it: the units, the drop-ins, the TV
-# volume drop-in and /home/.nvidia-dp-cec (and a C-module install), then
-# unloads pulse8-cec and serport unless in use.
+# volume drop-in and /home/.nvidia-dp-cec, then unloads pulse8-cec and
+# serport unless in use.
 # --dry-run builds nothing and changes nothing: it prints the build plan,
 # the files and every change it would make (it does download the source).
 set -euo pipefail
@@ -58,9 +53,9 @@ DEFAULT_REF=main
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
 
 # in_tree DIR: DIR is packaging/steamos of a source tree this installer
-# builds (also an older tree, such as the C module's, for --ref)
+# builds: one with the port holder's unit
 in_tree() {
-	[ -f "$1/build.sh" ] && [ -f "$1/../lib/common.sh" ]
+	[ -f "$1/build.sh" ] && [ -f "$1/../lib/common.sh" ] && [ -f "$1/../nvidia-dp-cec-holder.service" ]
 }
 
 # fetch_and_run ARGS...: download the source of --ref and run its installer
@@ -101,7 +96,7 @@ fetch_and_run() {
 	fi
 	rm -f "$tmp/src.tar.gz"
 	if ! in_tree "$tmp/src/packaging/steamos"; then
-		printf '%s: error: %s has no installer that builds from source (packaging/steamos/build.sh); it is older than this install.sh\n' "$PROG" "$ref" >&2
+		printf '%s: error: %s is older than this install.sh (it lacks packaging/steamos/build.sh or packaging/nvidia-dp-cec-holder.service)\n' "$PROG" "$ref" >&2
 		exit 1
 	fi
 	NVDPCEC_VERSION="$ref${commit:+ (${commit:0:12})}" bash "$tmp/src/packaging/steamos/install.sh" "${args[@]}" || status=$?
@@ -121,9 +116,6 @@ DIR=$STEAMOS_DIR
 UNITS=/etc/systemd/system
 UNINSTALL=0
 DESKTOP_USER=
-# Set once a dry run has shown the module unload: the dry if-changed then
-# shows the migration's second half without the unload again
-DRY_UNLOADED=
 
 while [ $# -gt 0 ]; do
 	n=2
@@ -182,27 +174,20 @@ lib_run() {
 	shift
 	if [ "$DRY_RUN" = 1 ]; then
 		say "would run as root: lib/${script##*/} $*"
-		NVDPCEC_DRY_UNLOADED=$DRY_UNLOADED NVDPCEC_DRY_UNITS=$STAGE$UNITS "$script" --dry-run "$@"
+		NVDPCEC_DRY_UNITS=$STAGE$UNITS "$script" --dry-run "$@"
 	else
 		priv "$script" "$@"
 	fi
 }
 
 # check_kernel: stop when the running kernel lacks serport or pulse8-cec:
-# the holder could not start, and a C-module install would be replaced by
-# one that doesn't work
+# the holder could not start
 check_kernel() {
 	local msg
 	kernel_has_modules && return 0
 	msg="kernel $(uname -r) has no serport or pulse8-cec module (CONFIG_SERIO_SERPORT, CONFIG_USB_PULSE8_CEC)"
 	[ "$DRY_RUN" = 1 ] || die "$msg"
 	say "warning: $msg: a real run stops here"
-}
-
-# legacy_install: the C-module install is (partly) there: its module is
-# loaded, or its load unit or modules exist (§8.5)
-legacy_install() {
-	[ -d /sys/module/$LEGACY_MODNAME ] || [ -e "$UNITS/$LEGACY_LOAD_UNIT" ] || [ -d "$DIR/modules" ]
 }
 
 # build: packaging/steamos/build.sh as root into $WORK/out; a dry run prints
@@ -300,28 +285,14 @@ EOF
 }
 
 install_all() {
-	local f volume_unit='' legacy=0
+	local f volume_unit=''
 	check_kernel
 	need_root
 	build
 	stage
 	LIB=$STAGE$DIR/lib
 	need_root
-	# 1. a C-module install (§8.5): stop cecd, cec-audio-control and
-	#    nvidia-dp-cecd, which keep the module pinned, unload it, and delete
-	#    its load unit and modules
-	if legacy_install; then
-		legacy=1
-		say "replacing the C-module install (nvidia-dp-cec.ko, $LEGACY_LOAD_UNIT)"
-		lib_run restart.sh unload-module
-		DRY_UNLOADED=1
-		if [ -e "$UNITS/$LEGACY_LOAD_UNIT" ]; then
-			priv systemctl disable "$LEGACY_LOAD_UNIT"
-			remove "$UNITS/$LEGACY_LOAD_UNIT"
-		fi
-		remove "$DIR/modules"
-	fi
-	# 2. the files, each replaced by a rename (the units' old copy kept for
+	# 1. the files, each replaced by a rename (the units' old copy kept for
 	#    restart.sh if-changed); what an older layout had in bin, lib and
 	#    share and this one hasn't goes
 	lib_run restart.sh save-units
@@ -329,10 +300,10 @@ install_all() {
 	replace_files "$STAGE$DIR" "$DIR"
 	remove_stale "$STAGE$DIR" "$DIR" bin lib share
 	replace_files "$STAGE$UNITS" "$UNITS"
-	# 3. the units: holder and daemon always
+	# 2. the units: holder and daemon always
 	priv systemctl daemon-reload
 	priv systemctl enable "$HOLDER_UNIT" "$DAEMON_UNIT"
-	# 4. TV volume (F48): one instance, for the desktop user
+	# 3. TV volume (F48): one instance, for the desktop user
 	if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
 		say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"
 		lib_run volume.sh disable-all
@@ -348,37 +319,26 @@ install_all() {
 		done
 		priv systemctl enable "$volume_unit"
 	fi
-	# 5. restart a holder or daemon whose binary changed; after the
-	#    migration, start the new units, the TV volume and cecd, and list the
-	#    new /dev/cecN. Then start what is not running yet (a no-op for what
-	#    is).
+	# 4. restart a holder or daemon whose binary changed, then start what is
+	#    not running yet (a no-op for what is)
 	[ "$DRY_RUN" = 0 ] || say "dry run: no binary is replaced, so this shows only the restarts the changed units cause"
 	lib_run restart.sh if-changed
 	priv systemctl start "$HOLDER_UNIT" "$DAEMON_UNIT" ${volume_unit:+"$volume_unit"} ||
 		say "warning: could not start $HOLDER_UNIT $DAEMON_UNIT ${volume_unit}: see journalctl -u $HOLDER_UNIT -u $DAEMON_UNIT"
-	if [ "$legacy" = 1 ]; then
-		say "a Machine Owner Key enrolled for the module stays enrolled: docs/install.md says how to delete it (mokutil --delete)"
-	fi
 	finish "installed $NAME $VERSION"
 	[ "$DRY_RUN" = 1 ] || print_checks
 }
 
 uninstall_all() {
-	local f svc units=() files=() legacy=0
-	# this tree's lib: unload-module, disable-all and start-cecd need no
-	# installed layout
+	local f svc units=() files=()
+	# this tree's lib: disable-all needs no installed layout
 	LIB=$PACKAGING/lib
 	need_root
-	if legacy_install; then
-		legacy=1
-		lib_run restart.sh unload-module
-		DRY_UNLOADED=1
-	fi
 	lib_run volume.sh disable-all
 	# the volume template's instances went with disable-all; systemctl
 	# refuses to stop a template. Stopping the holder removes every
 	# /dev/cecN; cecd copes.
-	for f in "$UNITS/$DAEMON_UNIT" "$UNITS/$HOLDER_UNIT" "$UNITS/$LEGACY_LOAD_UNIT" "$UNITS/nvidia-dp-cec-volume@.service"; do
+	for f in "$UNITS/$DAEMON_UNIT" "$UNITS/$HOLDER_UNIT" "$UNITS/nvidia-dp-cec-volume@.service"; do
 		[ -e "$f" ] || continue
 		files+=("$f")
 		case $f in
@@ -401,7 +361,6 @@ uninstall_all() {
 	priv systemctl daemon-reload
 	priv modprobe -r pulse8-cec serport ||
 		say "pulse8-cec or serport stays loaded (in use, or not loaded) until reboot"
-	[ "$legacy" = 0 ] || lib_run restart.sh start-cecd
 	finish "removed $NAME"
 }
 

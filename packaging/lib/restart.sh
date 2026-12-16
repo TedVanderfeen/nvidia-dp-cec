@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Usage: restart.sh [--dry-run] save-units | if-changed | unload-module | start-cecd
+# Usage: restart.sh [--dry-run] save-units | if-changed
 #
 # Puts a newly installed nvidia-dp-cecd into service without a reboot, the
-# one owner of every holder, daemon and module restart after an install
+# one owner of every holder and daemon restart after an install
 # (docs/development.md, "Restarts and upgrades"). Runs as root;
 # --dry-run prints what it would do.
 #  save-units     before the files are replaced (packaging/steamos/install.sh;
@@ -26,18 +26,7 @@
 #                   binary was replaced: restart only nvidia-dp-cecd;
 #                   /dev/cecN stays.
 #                 A changed volume template restarts its running instances.
-#                 A loaded nvidia-dp-cec.ko (the C-module install) is
-#                 unloaded first (unload-module). After an unload, by this run
-#                 or an earlier one, it starts the holder, the daemon, the
-#                 enabled TV volume instances and cecd where it was stopped,
-#                 and lists the new /dev/cecN. Does nothing without systemd.
-#  unload-module  the C-module install's part of the migration: stop
-#                 nvidia-dp-cecd, cecd and cec-audio-control (they keep
-#                 /dev/cecN open, which pins the module, F21), unload
-#                 nvidia-dp-cec.ko and stop SteamOS's load unit. Remembers
-#                 whose cecd it stopped, for if-changed or start-cecd
-#  start-cecd     start cecd where unload-module stopped it
-#                 (packaging/steamos/install.sh --uninstall)
+#                 Does nothing without systemd.
 set -euo pipefail
 
 PROG=nvidia-dp-cec-restart
@@ -45,13 +34,6 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # shellcheck source=packaging/lib/common.sh
 . "$LIB/common.sh"
 
-# Written by unload-module: the migration's second half is pending; the
-# users whose cecd it stopped, one per line (a separate run on SteamOS:
-# install.sh copies the new files in between). A dry run writes nothing:
-# install.sh sets NVDPCEC_DRY_UNLOADED for the dry if-changed instead.
-STATE=/run/nvidia-dp-cec-migration
-# Set by unload-module in this run
-UNLOADED=0
 # Written by save-units or the Arch scriptlet's pre_upgrade, read and
 # deleted by if-changed: the installed units and drop-ins (unit_files) as
 # they were before the files were replaced, at their paths below UNITDIR; a
@@ -60,83 +42,6 @@ UNLOADED=0
 UNITS_BEFORE=/run/nvidia-dp-cec-units
 # Set by if-changed: the unit_files that changed, one per line
 CHANGED=
-
-# unload_module: stop nvidia-dp-cecd and the CEC users, then rmmod, retrying
-# while cecd (D-Bus activated) might come back in between
-unload_module() {
-	local i holders
-	UNLOADED=1
-	if [ ! -d /sys/module/$LEGACY_MODNAME ]; then
-		say "$LEGACY_MODNAME is not loaded"
-		stop_load_unit
-		save_state
-		return 0
-	fi
-	say "unloading $LEGACY_MODNAME (the C-module install)"
-	if systemctl is-active -q "$DAEMON_UNIT" 2>/dev/null; then
-		run systemctl stop "$DAEMON_UNIT"
-	fi
-	for i in 1 2 3 4 5 6 7 8 9 10; do
-		stop_cec_users
-		if [ "$DRY_RUN" = 1 ]; then
-			run rmmod $LEGACY_MODNAME
-		elif rmmod $LEGACY_MODNAME 2>/dev/null; then
-			say "unloaded $LEGACY_MODNAME"
-		else
-			[ "$i" = 10 ] || sleep 1
-			continue
-		fi
-		stop_load_unit
-		save_state
-		return 0
-	done
-	start_cec_users
-	holders=$({ find /proc/[0-9]*/fd \( -lname '/dev/cec*' -o -lname /dev/nvidia-dp-cec \) 2>/dev/null || true; } |
-		cut -d/ -f3 | sort -u |
-		while read -r pid; do printf ' %s(%s)' "$pid" "$(cat "/proc/$pid/comm" 2>/dev/null)"; done)
-	die "rmmod $LEGACY_MODNAME failed. Processes with /dev/cecN or /dev/nvidia-dp-cec open:${holders:- none visible (run as root to see all)}"
-}
-
-# stop_load_unit: SteamOS's load unit of the C module (its ExecStop rmmod
-# finds nothing to do)
-stop_load_unit() {
-	if systemctl is-active -q "$LEGACY_LOAD_UNIT" 2>/dev/null; then
-		run systemctl stop "$LEGACY_LOAD_UNIT"
-	fi
-}
-
-save_state() {
-	if [ "$DRY_RUN" = 1 ]; then
-		say "would remember in $STATE whose cecd to start again: ${CEC_STOPPED_USERS[*]:-none}"
-		return 0
-	fi
-	printf '%s\n' "${CEC_STOPPED_USERS[@]}" >>"$STATE"
-}
-
-load_cec_users() {
-	local u
-	if [ ! -e "$STATE" ]; then
-		if [ "$DRY_RUN" = 1 ]; then
-			# a dry unload records nothing: list whose cecd a real one stops
-			for u in $(session_users); do
-				if user_systemctl "$u" is-active -q cecd.service 2>/dev/null; then
-					CEC_STOPPED_USERS+=("$u")
-				fi
-			done
-		fi
-		return 0
-	fi
-	while read -r u; do
-		if [ -n "$u" ] && ! printf '%s\n' "${CEC_STOPPED_USERS[@]}" | grep -qx "$u"; then
-			CEC_STOPPED_USERS+=("$u")
-		fi
-	done < <(sort -u "$STATE")
-	run rm -f "$STATE"
-}
-
-migration_pending() {
-	[ "$UNLOADED" = 1 ] || [ -e "$STATE" ] || [ -n "${NVDPCEC_DRY_UNLOADED-}" ]
-}
 
 # exe_replaced UNIT: the binary UNIT's main process runs is no longer the
 # installed one
@@ -242,75 +147,11 @@ volume_instances() {
 	done | sort -u
 }
 
-# serio_nodes: "/dev/cecN serioM" for every CEC adapter on a serio port (the
-# holder's: pulse8-cec registers it with the port as parent). CEC is a bus,
-# not a class (cec-core.c: cec_bus_type), and the node has no device link:
-# /sys/bus/cec/devices/cecN links to the node's directory, inside its
-# parent's (/sys/devices/serioM/cecN).
-serio_nodes() {
-	local d dev parent
-	for d in /sys/bus/cec/devices/cec*; do
-		[ -e "$d" ] || continue
-		dev=$(readlink -f "$d")
-		parent=${dev%/*}
-		case ${parent##*/} in
-		serio*) echo "/dev/${d##*/} ${parent##*/}" ;;
-		esac
-	done
-}
-
-# report_nodes: the new /dev/cecN with their adapter and physical address,
-# once the daemon's first scan has asked for them (up to 10 s; none without
-# a CEC-capable display)
-report_nodes() {
-	local i nodes='' node serio pa
-	if [ "$DRY_RUN" = 1 ]; then
-		say "would list the new /dev/cecN with their serioN adapter and physical address"
-		return 0
-	fi
-	for i in $(seq 20); do
-		nodes=$(serio_nodes)
-		[ -z "$nodes" ] || break
-		[ "$i" = 20 ] || sleep 0.5
-	done
-	if [ -z "$nodes" ]; then
-		say "no /dev/cecN after 10 s (no CEC-capable display found yet): see journalctl -u $DAEMON_UNIT"
-		return 0
-	fi
-	while read -r node serio; do
-		pa=''
-		if command -v cec-ctl >/dev/null; then
-			pa=$(cec-ctl -d "$node" 2>/dev/null | sed -n 's/^[[:space:]]*Physical Address[[:space:]]*:[[:space:]]*//p' | head -n 1)
-		fi
-		say "$node: adapter $serio, physical address ${pa:-unknown (cec-ctl -d $node)}"
-	done <<<"$nodes"
-}
-
-# finish_migration: start what replaces the C-module install, and what
-# unload-module stopped
-finish_migration() {
-	local unit
-	load_cec_users
-	say "starting $HOLDER_UNIT and $DAEMON_UNIT"
-	run systemctl start "$HOLDER_UNIT" "$DAEMON_UNIT" ||
-		say "warning: could not start them: see journalctl -u $HOLDER_UNIT -u $DAEMON_UNIT"
-	# rewrites the drop-in now that CEC comes from the holder; a plain start
-	# is a no-op if active
-	for unit in $(volume_instances); do
-		run systemctl restart "$unit" || say "warning: could not restart $unit"
-	done
-	start_cec_users
-	report_nodes
-}
-
 if_changed() {
 	local reason='' unit
 	[ -d /run/systemd/system ] || return 0
 	need_layout
 	CHANGED=$(changed_units)
-	if [ -d /sys/module/$LEGACY_MODNAME ] && [ -z "${NVDPCEC_DRY_UNLOADED-}" ]; then
-		unload_module
-	fi
 	[ -z "$CHANGED" ] || say "changed units and drop-ins: ${CHANGED//$'\n'/ }"
 	reload_if_needed
 	if unit_changed "$HOLDER_UNIT"; then
@@ -326,8 +167,7 @@ if_changed() {
 		say "restarting $DAEMON_UNIT: its binary was replaced${reason:+ ($reason)}"
 		run systemctl try-restart "$DAEMON_UNIT"
 	fi
-	# finish_migration restarts them anyway
-	if unit_changed nvidia-dp-cec-volume@.service && ! migration_pending; then
+	if unit_changed nvidia-dp-cec-volume@.service; then
 		for unit in $(volume_instances); do
 			say "restarting $unit if running: its unit changed"
 			run systemctl try-restart "$unit" || say "warning: could not restart $unit"
@@ -336,15 +176,12 @@ if_changed() {
 	if [ -e "$UNITS_BEFORE" ]; then
 		run rm -rf "$UNITS_BEFORE"
 	fi
-	if migration_pending; then
-		finish_migration
-	fi
 }
 
 while [ $# -gt 0 ]; do
 	case $1 in
 	--dry-run) DRY_RUN=1 ;;
-	save-units | if-changed | unload-module | start-cecd) break ;;
+	save-units | if-changed) break ;;
 	-h | --help) usage && exit 0 ;;
 	*) usage >&2 && exit 2 ;;
 	esac
@@ -353,10 +190,5 @@ done
 case ${1-} in
 save-units) save_units ;;
 if-changed) if_changed ;;
-unload-module) unload_module ;;
-start-cecd)
-	load_cec_users
-	start_cec_users
-	;;
 *) usage >&2 && exit 2 ;;
 esac

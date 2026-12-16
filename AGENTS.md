@@ -84,8 +84,8 @@ invariants:
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation|
 
-The C module of the previous design (`kmod/`, `include/uapi/`) exists only
-in tag `c-module-final`. File-level detail:
+The C module of the previous design (`kmod/`, `include/uapi/`) is only in
+git history. File-level detail:
 [`docs/development.md`](docs/development.md#layout).
 
 ## Hard rules
@@ -196,8 +196,7 @@ in tag `c-module-final`. File-level detail:
   `README.md` and `docs/install.md` describe the code as it is, in the
   present tense: no history, earlier builds, re-verification or protocol
   history (a version in a line a user sees, such as `holder protocol 1.0`,
-  is fine; so is the migration from the kernel-module install, a step users
-  take). `docs/development.md` may use the past for design rationale ("we
+  is fine). `docs/development.md` may use the past for design rationale ("we
   tried X; it failed because Y, so Z"), not as a changelog. History lives in
   local notes and git history.
 - Name the concrete thing, never a broad label: not "the framework does the

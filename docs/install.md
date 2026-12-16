@@ -149,42 +149,6 @@ then restarts the holder when its unit or its part of the binary changed
 unit or the binary changed, and `/dev/cecN` stays. By hand: `sudo
 /usr/lib/nvidia-dp-cec/restart.sh if-changed`.
 
-## Replacing the kernel-module version
-
-An install of the kernel-module version (the module `nvidia_dp_cec`, tag
-`c-module-final`) is replaced in the same run that installs this one:
-
-1. cecd, cec-audio-control and `nvidia-dp-cecd` stop (they keep `/dev/cecN`
-   open, which pins the module), and the module is unloaded;
-2. SteamOS: `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`
-   are deleted. Arch: the old package's DKMS source, module builds and
-   `modules-load.d` file go with the upgrade; `dkms` and the kernel headers
-   stay installed until you remove them;
-3. the holder and the daemon start, then cecd again, and the script lists
-   each new `/dev/cecN` with its `serioN` adapter and physical address.
-
-- **SteamOS:** `bash install.sh` as above.
-- **Arch:** `git pull`, then `makepkg -si` in `packaging/`. The upgrade
-  enables both services whether or not the module is loaded (DKMS may have
-  failed for the running kernel) and starts them, after unloading a loaded
-  module.
-
-A Machine Owner Key enrolled to sign the module stays enrolled. To remove
-it, give `mokutil` the certificate you enrolled (`MOK.der`, or DKMS's
-`/var/lib/dkms/mok.pub`):
-
-```bash
-sudo mokutil --delete MOK.der    # asks for a one-time password
-```
-
-Reboot; MokManager starts before the system: choose *Delete MOK*,
-*Continue*, *Yes*, enter that password, and reboot.
-
-**Going back** to the kernel-module version: uninstall this version
-([Uninstalling](#uninstalling)), then install tag `c-module-final` as that
-version's `docs/install.md` describes (SteamOS: `bash install.sh --ref
-c-module-final`).
-
 ## TV volume
 
 SteamOS's WirePlumber profile sends HDMI volume changes to `cec-audio-control`
@@ -231,7 +195,7 @@ without Steam (cecd alone), set `allow_standby = false` in a file under
   drop-in), `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`;
   cecd copes), deletes the units, the resume barrier's drop-ins and
   `/home/.nvidia-dp-cec`, and unloads `pulse8-cec` and `serport` unless
-  something else uses them. It removes a kernel-module install the same way.
+  something else uses them.
 - **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops and disables the volume
   instances (removing the drop-in) and both services; the resume barrier
   goes with the package. `pulse8-cec` and `serport` stay loaded until reboot

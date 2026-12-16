@@ -107,17 +107,16 @@ kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 
 On the test rig (RTX 5060, open driver 620.85.02 with
 `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 with kernel 7.2.15,
-Chrontel CH7218 adapter, TCL TV) it passed: migration from the
-kernel-module version, uninstall and re-install with `install.sh`, and an
-in-place upgrade; both units confined with no denials; starting at boot,
-with cecd claiming its logical address on the new `/dev/cec0`; daemon
-restarts and a daemon-only upgrade on the same `/dev/cec0`; holder
-restarts; suspends with the resume barrier and the TV wake sent after
-each, and the logical address back after a suspend with the TV in
-standby; Steam's "Sleep when turning off the TV" and the wake that
-follows; the TV remote's keys and TV volume; an HDMI replug at the adapter,
-with the logical address back without restarting cecd; an idle cost of 24
-RM calls per minute with the TV in standby; no kernel warning.
+Chrontel CH7218 adapter, TCL TV) it passed: uninstall and re-install with
+`install.sh`, and an in-place upgrade; both units confined with no
+denials; starting at boot, with cecd claiming its logical address on the
+new `/dev/cec0`; daemon restarts and a daemon-only upgrade on the same
+`/dev/cec0`; holder restarts; suspends with the resume barrier and the TV
+wake sent after each, and the logical address back after a suspend with
+the TV in standby; Steam's "Sleep when turning off the TV" and the wake
+that follows; the TV remote's keys and TV volume; an HDMI replug at the
+adapter, with the logical address back without restarting cecd; an idle
+cost of 24 RM calls per minute with the TV in standby; no kernel warning.
 
 Not tested on hardware: round-trip times; several HDMI displays; suspend
 through `nvidia-suspend.service`; the Arch package on a machine; other

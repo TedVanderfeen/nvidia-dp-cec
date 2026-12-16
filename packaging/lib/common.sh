@@ -16,10 +16,6 @@ BARRIER_CONF=90-nvidia-dp-cec.conf
 SLEEP_SERVICES=(systemd-suspend.service systemd-hibernate.service
 	systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service)
 WP_CONF=90-nvidia-dp-cec-volume.conf
-# The C-module install that the migration replaces: its module and
-# SteamOS's unit that loaded it
-LEGACY_MODNAME=nvidia_dp_cec
-LEGACY_LOAD_UNIT=nvidia-dp-cec-load.service
 # SteamOS's cec-audio-control (Valve, holo repository): TV volume over CEC
 CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 
@@ -33,8 +29,7 @@ LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
 DAEMON='@DAEMON@'
 UNITDIR='@UNITDIR@'
-# SteamOS: the persistent tree (daemon, this library, the volume template;
-# the C-module install also kept its modules here)
+# SteamOS: the persistent tree (daemon, this library, the volume template)
 STEAMOS_DIR=/home/.nvidia-dp-cec
 
 DRY_RUN=0
@@ -141,35 +136,6 @@ user_systemctl() {
 # CONFIG_USB_PULSE8_CEC)
 kernel_has_modules() {
 	modinfo -n "${KERNEL_MODULES[@]}" >/dev/null 2>&1
-}
-
-# stop_cec_users: stop what keeps /dev/cecN open (F21), cecd and the
-# socket-activated cec-audio-control in each user session. Adds the users
-# whose cecd ran to CEC_STOPPED_USERS.
-CEC_STOPPED_USERS=()
-stop_cec_users() {
-	local u unit
-	for u in $(session_users); do
-		for unit in cecd.service cec-audio-control.service; do
-			user_systemctl "$u" is-active -q "$unit" 2>/dev/null || continue
-			if [ "$unit" = cecd.service ] && ! printf '%s\n' "${CEC_STOPPED_USERS[@]}" | grep -qx "$u"; then
-				CEC_STOPPED_USERS+=("$u")
-			fi
-			say "stopping $unit of $u"
-			run user_systemctl "$u" stop "$unit" || true
-		done
-	done
-}
-
-# start_cec_users: start cecd again where stop_cec_users stopped it (it is
-# also D-Bus activated, so steamos-manager would start it on its next call
-# anyway)
-start_cec_users() {
-	local u
-	for u in "${CEC_STOPPED_USERS[@]}"; do
-		say "starting cecd of $u"
-		run user_systemctl "$u" start cecd.service || say "warning: could not start cecd for $u"
-	done
 }
 
 # restart_wireplumber [USER]: pick up an added or removed drop-in, in USER's

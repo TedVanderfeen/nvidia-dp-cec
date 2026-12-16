@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! NVIDIA Resource Manager ABI of the RM calls (F3, F17, AGENTS.md rule 4), which the
-//! daemon makes through the `/dev/nvidiactl` ioctls. Until tag `rust-kmod-final` the kernel
-//! module's in-kernel ops used it too.
+//! daemon makes through the `/dev/nvidiactl` ioctls. The earlier kernel module's in-kernel ops
+//! used it too.
 //!
 //! Declarations mirror NVIDIA open-gpu-kernel-modules (MIT); paths are relative to that tree.
 //! The daemon's ioctl-only ABI (`NV_ESC_*`, card info, OS events) is in the daemon.
@@ -10,7 +10,7 @@
 //! Verified tags. At each, a C probe compiled against that tag's own headers printed
 //! `sizeof`/`offsetof` of every struct and field below and the value of every constant, and the
 //! output was diffed:
-//! - in-kernel path (until `rust-kmod-final`): the first and last tag of every allowed branch,
+//! - in-kernel path (the earlier kernel module): the first and last tag of every allowed branch,
 //!   565.57.01 … 621.73.04 (F28);
 //! - ioctl path: 535.247.01 … 620.85.02 (F3), plus 535.43.02, 535.309.01, 550.40.07,
 //!   550.163.01, 560.28.03 and 560.35.03.

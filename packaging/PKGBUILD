@@ -62,8 +62,7 @@ package() {
 	for f in nvidia-dp-cec-holder.service nvidia-dp-cecd.service; do
 		sed "s|@DAEMON@|$daemon|g" "packaging/$f" | install -Dm 0644 /dev/stdin "$pkgdir$units/$f"
 	done
-	# the resume barrier (no modules-load.d file: the holder unit loads the
-	# modules)
+	# the resume barrier
 	for svc in systemd-suspend systemd-hibernate systemd-hybrid-sleep systemd-suspend-then-hibernate; do
 		sed "s|@DAEMON@|$daemon|g" packaging/90-nvidia-dp-cec.conf |
 			install -Dm 0644 /dev/stdin "$pkgdir$units/$svc.service.d/90-nvidia-dp-cec.conf"
