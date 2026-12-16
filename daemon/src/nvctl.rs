@@ -600,10 +600,13 @@ impl IoctlRm {
                 return seen;
             }
             let gpu = gpu_of(ev.h_object);
-            if gpu.is_none() && ev.notify_index == EventKind::DpIrq.notify_index() {
+            if gpu.is_none() {
                 log(
                     Level::Debug,
-                    format_args!("DP IRQ event for unknown RM object {:#x}: polling every GPU", ev.h_object),
+                    format_args!(
+                        "event {} for unknown RM object {:#x}: counted for every GPU",
+                        ev.notify_index, ev.h_object
+                    ),
                 );
             }
             seen.add(ev.notify_index, gpu);
@@ -621,32 +624,46 @@ pub(crate) struct Drained {
     pub(crate) dp_irq_gpus: u32,
     /// A DP IRQ whose GPU is unknown (no GPU index for its handle): it names every GPU.
     pub(crate) dp_irq_unknown: bool,
-    pub(crate) hotplug: bool,
+    /// The GPUs (one bit per GPU index) that had a hotplug event.
+    pub(crate) hotplug_gpus: u32,
+    /// A hotplug event whose GPU is unknown: it names every GPU.
+    pub(crate) hotplug_unknown: bool,
 }
 
 const _: () = assert!(MAX_GPUS <= u32::BITS as usize);
 
+/// GPU indices for `Signals`, lowest first: each GPU in `gpus`, then `usize::MAX` (every GPU)
+/// when `unknown`.
+fn targets(gpus: u32, unknown: bool) -> impl Iterator<Item = usize> {
+    (0..MAX_GPUS).filter(move |&g| gpus & (1 << g) != 0).chain(unknown.then_some(usize::MAX))
+}
+
 impl Drained {
     /// One event: RM posts the notifier index the event object was allocated with (`os.c`
-    /// `osNotifyEvent`); `gpu` is the GPU index its handle names, if any. A DP IRQ is never
-    /// dropped: without a GPU it counts for every GPU.
+    /// `osNotifyEvent`); `gpu` is the GPU index its handle names, if any. No event is dropped:
+    /// without a GPU it counts for every GPU.
     pub(crate) fn add(&mut self, notify_index: u32, gpu: Option<usize>) {
-        if notify_index == EventKind::DpIrq.notify_index() {
-            match gpu.filter(|&g| g < MAX_GPUS) {
-                Some(g) => self.dp_irq_gpus |= 1 << g,
-                None => self.dp_irq_unknown = true,
-            }
+        let (gpus, unknown) = if notify_index == EventKind::DpIrq.notify_index() {
+            (&mut self.dp_irq_gpus, &mut self.dp_irq_unknown)
         } else if notify_index == EventKind::Hotplug.notify_index() {
-            self.hotplug = true;
+            (&mut self.hotplug_gpus, &mut self.hotplug_unknown)
+        } else {
+            return;
+        };
+        match gpu.filter(|&g| g < MAX_GPUS) {
+            Some(g) => *gpus |= 1 << g,
+            None => *unknown = true,
         }
     }
 
-    /// The GPU indices for `Signals::dp_irq`, lowest first: each GPU that had a DP IRQ, then
-    /// `usize::MAX` (every GPU) for a DP IRQ whose GPU is unknown.
-    pub(crate) fn dp_irq_targets(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..MAX_GPUS)
-            .filter(|&g| self.dp_irq_gpus & (1 << g) != 0)
-            .chain(self.dp_irq_unknown.then_some(usize::MAX))
+    /// The GPU indices for `Signals::dp_irq` ([`targets`]).
+    pub(crate) fn dp_irq_targets(&self) -> impl Iterator<Item = usize> {
+        targets(self.dp_irq_gpus, self.dp_irq_unknown)
+    }
+
+    /// The GPU indices for `Signals::hotplug` ([`targets`]).
+    pub(crate) fn hotplug_targets(&self) -> impl Iterator<Item = usize> {
+        targets(self.hotplug_gpus, self.hotplug_unknown)
     }
 }
 

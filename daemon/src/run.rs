@@ -246,11 +246,14 @@ fn serve(
                 // OS events name no display (F16): the IRQ names every adapter of its GPU.
                 run_at = run_at.min(sig.dp_irq(gpu, now));
             }
-            if ev.hotplug {
+            for gpu in ev.hotplug_targets() {
                 if host.log_enabled(Level::Debug) {
-                    host.log(Level::Debug, format_args!("display hotplug"));
+                    match session.gpus().get(gpu) {
+                        Some(g) => host.log(Level::Debug, format_args!("hotplug event on GPU {} (index {gpu})", g.pci())),
+                        None => host.log(Level::Debug, format_args!("hotplug event on an unknown GPU")),
+                    }
                 }
-                sig.hotplug();
+                sig.hotplug(gpu);
                 run_at = now;
             }
         }

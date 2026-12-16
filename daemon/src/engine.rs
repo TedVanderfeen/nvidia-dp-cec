@@ -193,9 +193,16 @@ pub(crate) trait CecPort {
 pub(crate) struct Signals {
     /// GPUs (one bit per index) with a DP IRQ the polls have not taken yet.
     irq_gpus: u32,
-    hotplug: bool,
+    /// GPUs (one bit per index) with an RM hotplug event.
+    hotplug_gpus: u32,
     rescan: bool,
     resumed: bool,
+}
+
+/// The bit of GPU index `gpu`; every bit for an index beyond them (`usize::MAX`: an RM event whose
+/// GPU is unknown).
+fn gpu_bits(gpu: usize) -> u32 {
+    u32::try_from(gpu).ok().and_then(|g| 1u32.checked_shl(g)).unwrap_or(u32::MAX)
 }
 
 impl Signals {
@@ -208,16 +215,18 @@ impl Signals {
     /// name the GPU by their handle but no display (F16). `gpu = usize::MAX` (or any index beyond
     /// the GPUs): every adapter of every GPU (an event whose GPU is unknown).
     pub(crate) fn dp_irq(&mut self, gpu: usize, now: u64) -> u64 {
-        self.irq_gpus |= u32::try_from(gpu).ok().and_then(|g| 1u32.checked_shl(g)).unwrap_or(u32::MAX);
+        self.irq_gpus |= gpu_bits(gpu);
         now + pump::IRQ_COALESCE_MS
     }
 
-    /// RM's hotplug notification: a display was connected or disconnected. The caller runs the
-    /// engine at once, which rescans, reads every EDID and probes every display again, polls and
-    /// checks every enabled adapter (an adapter that lost its state raises no DP IRQ), and counts
-    /// the notification as working ([`GpuDisplays::hotplug`]).
-    pub(crate) fn hotplug(&mut self) {
-        self.hotplug = true;
+    /// RM's hotplug notification of GPU index `gpu` (`usize::MAX`: an event whose GPU is unknown,
+    /// every GPU): a display was connected or disconnected. The caller runs the engine at once,
+    /// which rescans, reads every EDID and probes every display again, polls and checks every
+    /// enabled adapter (an adapter that lost its state raises no DP IRQ), and counts the
+    /// notification as working for that GPU only ([`GpuDisplays::hotplug`]; the other GPUs
+    /// [`GpuDisplays::forget`]).
+    pub(crate) fn hotplug(&mut self, gpu: usize) {
+        self.hotplug_gpus |= gpu_bits(gpu);
     }
 
     /// The daemon wants a fresh look at the displays (a holder port died): as
@@ -402,16 +411,16 @@ impl<R: RmClient> Engine<R> {
     pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &mut Signals, cec: &mut C, host: &H) -> u64 {
         let now = host.now_ms();
         let resumed = core::mem::take(&mut sig.resumed);
-        let hotplug = core::mem::take(&mut sig.hotplug);
+        let hotplug = core::mem::take(&mut sig.hotplug_gpus);
         let rescan = core::mem::take(&mut sig.rescan);
-        if hotplug | resumed {
+        if hotplug != 0 || resumed {
             // An adapter that lost its state raises no DP IRQ: check them all at once.
             self.pump.check_now();
         }
-        if hotplug | rescan | resumed {
+        if hotplug != 0 || rescan || resumed {
             self.pump.request_scan();
-            for g in self.gpus.iter_mut() {
-                if hotplug {
+            for (gi, g) in self.gpus.iter_mut().enumerate() {
+                if hotplug & gpu_bits(gi) != 0 {
                     g.hotplug();
                 } else {
                     g.forget();

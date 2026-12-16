@@ -7,7 +7,8 @@
 //! - The connected DP displays: `GET_SUPPORTED` and the `OR_GET_INFO` of each
 //!   connected display are kept for the connect mask they were computed for;
 //!   `GET_CONNECT_STATE` (RM's cached state, no DDC) runs every scan. A
-//!   hotplug notification (of any GPU: the caller forgets every GPU) or a
+//!   hotplug notification (of any GPU: the caller forgets every GPU, and
+//!   counts it as a notification only for its own GPU) or a
 //!   different connect mask re-queries all of them.
 //!   This makes no claim about MST: whatever changes a display's OR info is
 //!   assumed to come with one of the two, and then everything is re-queried.
@@ -114,7 +115,7 @@ impl GpuDisplays {
         self.hotplug
     }
 
-    /// An RM hotplug notification (of any GPU): as [`GpuDisplays::forget`];
+    /// An RM hotplug notification of this GPU: as [`GpuDisplays::forget`];
     /// the notification works, so the connect changes it didn't announce (it
     /// may come just after a scan read the change) start counting again from
     /// zero, and a change the next scan reads is no miss.

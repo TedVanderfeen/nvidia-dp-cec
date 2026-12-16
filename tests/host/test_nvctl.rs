@@ -132,11 +132,25 @@ fn dp_irqs_name_their_gpus_once_each_lowest_first() {
         d.add(NV2080_NOTIFIERS_DP_IRQ, Some(gpu));
     }
     assert_eq!(targets(&d), [0, 2, MAX_GPUS - 1]);
-    assert!(!d.dp_irq_unknown && !d.hotplug);
+    assert!(!d.dp_irq_unknown && d.hotplug_targets().next().is_none());
     // A hotplug is no DP IRQ, whatever GPU it names.
     d.add(NV2080_NOTIFIERS_HOTPLUG, Some(1));
-    assert!(d.hotplug);
+    assert_eq!(d.hotplug_targets().collect::<Vec<_>>(), [1]);
     assert_eq!(targets(&d), [0, 2, MAX_GPUS - 1]);
+}
+
+#[test]
+fn hotplugs_name_their_gpus_and_an_unknown_one_every_gpu() {
+    // Per GPU, so one GPU's events don't vouch for another's (the engine's GpuDisplays).
+    let mut d = Drained::default();
+    for gpu in [3, 1, 3] {
+        d.add(NV2080_NOTIFIERS_HOTPLUG, Some(gpu));
+    }
+    assert_eq!(d.hotplug_targets().collect::<Vec<_>>(), [1, 3]);
+    d.add(NV2080_NOTIFIERS_HOTPLUG, None);
+    d.add(NV2080_NOTIFIERS_HOTPLUG, Some(MAX_GPUS));
+    assert_eq!(d.hotplug_targets().collect::<Vec<_>>(), [1, 3, usize::MAX]);
+    assert!(targets(&d).is_empty());
 }
 
 #[test]
@@ -149,10 +163,6 @@ fn a_dp_irq_of_an_unknown_gpu_is_kept_for_every_gpu() {
     let mut d = Drained::default();
     d.add(NV2080_NOTIFIERS_DP_IRQ, Some(MAX_GPUS));
     assert_eq!(targets(&d), [usize::MAX]);
-    // A hotplug of an unknown GPU is still a hotplug.
-    let mut d = Drained::default();
-    d.add(NV2080_NOTIFIERS_HOTPLUG, None);
-    assert_eq!((d.hotplug, targets(&d)), (true, vec![]));
 }
 
 #[test]

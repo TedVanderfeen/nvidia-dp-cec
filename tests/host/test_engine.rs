@@ -231,7 +231,7 @@ fn hotplug_rescans_at_once_and_probes_again() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     let reads = r.dpcd(TV, |f| f.reads.len());
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10);
     assert_eq!(r.port.seen().len(), 2);
     assert!(matches!(r.take_reports()[..], [_, _, Report::DisplaySeen { now: 10, .. }, Report::ScanDone { now: 10, .. }]));
@@ -543,12 +543,12 @@ fn a_lone_poll_failure_before_the_display_goes_logs_no_warning() {
     r.run_at(10);
     // RM's hotplug event: the scan finds the display gone, then the framework disables it
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(300);
     let _ = r.request(TV, Request::Enable(false));
     // back and re-enabled
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10 + C);
     r.enable(TV);
     fail_once_then_recover(&mut r, 10 + 2 * C);
@@ -565,10 +565,10 @@ fn the_scan_dropping_the_display_ends_the_run_of_poll_errors() {
     r.run_at(10);
     // gone and back within the unregister delay, with tunnelling left enabled
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10 + C);
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10 + 2 * C);
     assert_eq!(logs_with(&r.host, "polling recovered"), Vec::<String>::new());
     fail_once_then_recover(&mut r, 10 + 3 * C);
@@ -698,7 +698,7 @@ fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     // Unplugged: the adapter is still serviced during the unregister delay (by a poll between
     // the scans that find it missing: an IRQ's).
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     let gone = 1_000;
     r.run_registry(&mut reg, gone);
     let calls = r.dpcd(TV, |f| f.calls);
@@ -707,7 +707,7 @@ fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert_eq!(effects(&mut reg), []);
     // The first scan after the delay unregisters it, without idle, and the engine stops polling.
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     let t = gone + UNREGISTER_DELAY_MS + 100;
     r.run_registry(&mut reg, t);
     assert!(matches!(&effects(&mut reg)[..], [Effect::Unregister { serial: 1, idle: false, .. }]));
@@ -721,7 +721,7 @@ fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
 
     // Plugged in again: probed again and registered under a fresh id.
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_registry(&mut reg, t + 4 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert!(matches!(&effects(&mut reg)[..], [Effect::Register { id, serial: 2, .. }] if id.0.get() == 2));
@@ -738,7 +738,7 @@ fn registry_late_connector_keeps_the_adapter_the_engine_services() {
     r.registry_request(&reg, 1, Request::LogAddrMask(1 << 4)).unwrap();
 
     reg.registrar_mut().set_connector(PCI, TV_EDID, Ok(connector(0, "DP-1")));
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     let t = RESCAN_MS;
     r.run_registry(&mut reg, t);
     assert_eq!(effects(&mut reg), []);
@@ -762,7 +762,7 @@ fn a_display_the_scan_finds_missing_is_not_polled_in_that_run() {
     r.enable(TV);
     r.run_at(10); // the first poll of an enabled adapter
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     // The hotplug's run scans, polls and checks at once: the scan's GPU listed its displays
     // without TV, so TV's AUX, which fails while it is gone, is left alone. So does every run
     // whose scan finds it missing; the checks come with the rescans (both every 5 s).
@@ -785,7 +785,7 @@ fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
     r.run_at(10);
     // The display list can't be read: TV is not reported, but not known to be gone either.
     r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     let calls = r.dpcd(TV, |f| f.calls);
     r.run_at(20);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
@@ -833,7 +833,7 @@ fn with_hotplug_events_unchanged_displays_have_no_edid_read() {
     assert_eq!(edid_reads(&r), 2);
     assert_eq!(reported_edids(&mut r), [None, None, None]);
     // a hotplug event: read again
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(3 * RESCAN_MS + 10);
     assert_eq!(edid_reads(&r), 4);
     assert_eq!(reported_edids(&mut r), [Some(TV_EDID.to_vec())]);
@@ -932,7 +932,7 @@ fn scans_ahead_of_hotplug_events_keep_them_trusted() {
     // Each change is scanned a few ms before RM's notification arrives.
     let mut r = Rig::new(vec![cec_display(TV), monitor(MONITOR)]);
     r.run();
-    two_connect_changes(&mut r, Signals::hotplug);
+    two_connect_changes(&mut r, |s| s.hotplug(0));
     assert!(!r.host.logged(Level::Warn, NO_HOTPLUG_EVENT));
     // the next periodic scan reads no EDID
     let reads = edid_reads(&r);
@@ -953,6 +953,60 @@ fn a_rescan_the_daemon_asks_for_is_no_hotplug_event() {
     r.run();
     two_connect_changes(&mut r, Signals::rescan);
     assert!(r.host.logged(Level::Warn, NO_HOTPLUG_EVENT));
+}
+
+/// Two GPUs, each with a CEC display, GPU 1 with a monitor too.
+fn two_gpus() -> Rig {
+    let mut g0 = FakeGpu::new(0xa00, 0, BUS);
+    g0.displays = vec![cec_display(TV)];
+    let mut g1 = FakeGpu::new(0xb00, 1, 0x02);
+    g1.displays = vec![cec_display(TV), monitor(MONITOR)];
+    Rig::with_rm(FakeRm::new(620, vec![g0, g1]))
+}
+
+#[test]
+fn one_gpus_hotplug_events_dont_vouch_for_another_gpus() {
+    // GPU 1's monitor changes twice, each read by a periodic scan, and only GPU 0's hotplug
+    // events arrive (each a few ms after the scan): GPU 1's events don't work.
+    let mut r = two_gpus();
+    r.run();
+    let mut t = RESCAN_MS;
+    for connected in [false, true] {
+        r.rm.with(|s| s.gpus[1].displays[1].connected = connected);
+        assert_eq!(r.run_at(t), RESCAN_MS, "a periodic scan at {t}");
+        r.sig.hotplug(0);
+        r.run_at(t + 10);
+        t += 10 + RESCAN_MS;
+    }
+    assert!(r.host.logged(
+        Level::Warn,
+        "GPU 0000:02:00.0: displays were connected or disconnected without a hotplug event"
+    ));
+    assert!(!r.host.logged(Level::Warn, "GPU 0000:01:00.0: displays were"));
+    // the next periodic scan reads GPU 1's EDIDs (TV and monitor) and not GPU 0's
+    let reads = edid_reads(&r);
+    r.run_at(t);
+    assert_eq!(edid_reads(&r), reads + 2);
+}
+
+#[test]
+fn a_hotplug_event_of_an_unknown_gpu_counts_for_every_gpu() {
+    let mut r = two_gpus();
+    r.run();
+    let reads = edid_reads(&r);
+    r.sig.hotplug(usize::MAX);
+    r.run_at(10);
+    assert_eq!(edid_reads(&r), reads + 3);
+    // as a notification on both: a connect change it follows is no miss, on either GPU
+    let mut t = RESCAN_MS;
+    for connected in [false, true] {
+        r.rm.with(|s| s.gpus[1].displays[1].connected = connected);
+        r.run_at(t);
+        r.sig.hotplug(usize::MAX);
+        r.run_at(t + 10);
+        t += 10 + RESCAN_MS;
+    }
+    assert!(!r.host.logged(Level::Warn, NO_HOTPLUG_EVENT));
 }
 
 /// Runs the engine from `from` as the daemon's loop does, at each time it asks for, through
@@ -1019,7 +1073,7 @@ fn checks_stay_five_seconds_apart_and_a_hotplug_event_checks_at_once() {
     // The adapter lost its state, which raises no DP IRQ: RM's hotplug event (an HPD bounce)
     // has it re-armed at once.
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     assert_eq!(r.run_at(t + 200), C);
     assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
@@ -1032,7 +1086,7 @@ fn a_gone_display_is_serviced_until_its_adapter_goes() {
     r.enable(TV);
     r.take_reports();
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10);
     assert_eq!(r.take_reports(), [Report::ScanDone { now: 10, rescan_by: None }]);
     // still serviced while the module keeps the adapter (its unregister delay), by the polls
@@ -1053,7 +1107,7 @@ fn a_gone_display_is_serviced_until_its_adapter_goes() {
     // plugged in again: probed and reported again
     r.take_reports();
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
-    r.sig.hotplug();
+    r.sig.hotplug(0);
     r.run_at(10 + 3 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert!(matches!(r.take_reports()[0], Report::DisplaySeen { id: Some(_), .. }));
