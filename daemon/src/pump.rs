@@ -20,13 +20,10 @@
 //!   at the idle time, if that is sooner), so a transmit that opens one still
 //!   polls nothing before [`POLL_MS`]. Without DP IRQ events the pump is never
 //!   idle.
-//! - IRQ filter (review E4a): a poll that only an IRQ asked for covers the
-//!   adapters whose display the IRQ named (every adapter of the named GPU for
-//!   display id 0, every adapter of every GPU for an unknown GPU; none for an
-//!   id no adapter has), see [`Pump::polls`] and [`IrqLog::record`]. The id mapping is
-//!   unverified on hardware (F25), so a safety poll that finds events nobody
-//!   announced on an adapter the filter skipped turns the filter off for good,
-//!   instead of counting a miss ([`Verdict::FilterOff`]).
+//! - A poll that only an IRQ asked for ([`Due::irq_only`]) covers the
+//!   adapters of the GPUs the IRQs named: RM's OS events name the GPU by
+//!   their event object's handle but no display (F16), and an event whose
+//!   handle names no GPU names every GPU (the engine's `Signals::dp_irq`).
 //! - Events unavailable, or [`IRQ_MAX_MISSES`] safety polls in a row found
 //!   adapter events no IRQ announced: poll every [`POLL_MS`] while any adapter
 //!   is enabled. There is no way back to event mode.
@@ -48,21 +45,19 @@
 //!
 //! ```ignore
 //! let act = Activity { any_enabled, tx_since, written };  // over all adapters
-//! let due = pump.begin(now, act, irq_log.pending());
+//! let due = pump.begin(now, act, irq_gpus != 0);
 //! if due.scan { /* rescan displays */ }
-//! let irq = irq_log.take();                      // only in a run that polls
-//! let (mut found, mut misrouted) = (false, false);
+//! let irqs = take(&mut irq_gpus);                // only in a run that polls
+//! let mut found = false;
 //! for a in enabled adapters {
-//!     let signalled = irq.names(a);
-//!     if pump.polls(due, signalled, &mut a.irq) {
+//!     if due.poll && (!due.irq_only || irqs names a's GPU) {
 //!         let ev = tunnel::service(aux, &mut a.block, &a.ctl, due.check && a.clock.check_due(now));
 //!         /* deliver ev.rx(); if a.clock.tx_since().is_some() and ev.tx != None: a.clock.tx_end(), tx_done */
-//!         misrouted |= pump.adapter_polled(signalled, ev.any(), &mut a.irq);
 //!         found |= ev.any();
 //!     }
 //!     if a.clock.tx_expired(now) { a.clock.tx_end(); /* tx_done(TX_ERROR) */ }
 //! }
-//! if due.poll { match pump.polled(found, misrouted, irq_log.pending()) { /* log a verdict */ } }
+//! if due.poll && pump.polled(found) == Verdict::Polling { /* log it */ }
 //! if an adapter's poll failed or re-armed it { pump.active(now) }
 //! schedule this work at pump.next_wake(now, act_after_this_run);
 //! ```
@@ -74,10 +69,6 @@
 //! DP IRQ callback: its run waits [`IRQ_COALESCE_MS`] for the IRQ's duplicate
 //! (F16, review E4b), without pushing back a run that is due earlier (the
 //! caller keeps the earlier of the two times).
-
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
-
-use crate::attach::MAX_GPUS;
 
 /// Poll interval while a transmit is pending, or without DP IRQ events.
 pub(crate) const POLL_MS: u64 = 20;
@@ -126,33 +117,23 @@ pub(crate) struct Activity {
 pub(crate) struct Due {
     /// Rescan displays.
     pub(crate) scan: bool,
-    /// [`crate::tunnel::service`] the enabled adapters [`Pump::polls`] picks,
-    /// then call [`Pump::polled`].
+    /// [`crate::tunnel::service`] the enabled adapters (with `irq_only`, those
+    /// of the GPUs the IRQs named), then call [`Pump::polled`].
     pub(crate) poll: bool,
     /// Compare the state of every polled adapter whose
     /// [`AdapterClock::check_due`] holds; implies `poll`.
     pub(crate) check: bool,
-    /// Only an IRQ asked for this poll, so the IRQ filter applies
-    /// ([`Pump::polls`]).
+    /// Only an IRQ asked for this poll: it covers the adapters of the GPUs the
+    /// IRQs named.
     pub(crate) irq_only: bool,
 }
 
-/// What [`Pump::polled`] concluded; log anything but `Fine`, once each.
+/// What [`Pump::polled`] concluded; log `Polling`, once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Fine,
-    /// An adapter had events while IRQs naming other displays arrived: the
-    /// display ids don't map to adapters, so IRQs poll every adapter now.
-    FilterOff,
     /// IRQs don't arrive at all: poll every [`POLL_MS`] from now on.
     Polling,
-}
-
-/// One adapter's IRQ filter state ([`Pump::polls`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AdapterIrq {
-    /// Since this adapter's last poll, an IRQ arrived that did not name it.
-    skipped: bool,
 }
 
 /// An active window (module documentation): from its first activity to
@@ -182,8 +163,6 @@ impl Window {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pump {
     irq_mode: bool,
-    /// The IRQ filter is trusted (review E4a).
-    filter: bool,
     irq_misses: u32,
     next_scan: u64,
     /// Start of the last run that polled; `None` before the first.
@@ -206,7 +185,6 @@ impl Pump {
     pub(crate) const fn new(events_armed: bool) -> Self {
         Pump {
             irq_mode: events_armed,
-            filter: true,
             irq_misses: 0,
             next_scan: 0,
             last_poll: None,
@@ -225,11 +203,6 @@ impl Pump {
         self.irq_mode
     }
 
-    /// Whether an IRQ polls only the adapters it names.
-    pub(crate) const fn irq_filter(&self) -> bool {
-        self.irq_mode && self.filter
-    }
-
     /// A GPU set up after [`Pump::new`] could not arm its DP IRQ notification:
     /// poll every [`POLL_MS`] from now on, as without events.
     pub(crate) fn events_unavailable(&mut self) {
@@ -242,8 +215,8 @@ impl Pump {
     }
 
     /// The system resumed from suspend: the next [`Pump::begin`] scans, polls
-    /// and checks, and starts an active window. The IRQ mode, the filter and
-    /// the miss count stay: a sleep says nothing about the IRQ path.
+    /// and checks, and starts an active window. The IRQ mode and the miss
+    /// count stay: a sleep says nothing about the IRQ path.
     pub(crate) fn on_resume(&mut self) {
         self.next_scan = 0;
         self.last_check = None;
@@ -337,51 +310,18 @@ impl Pump {
         due
     }
 
-    /// Whether this run polls an adapter. `signalled`: an IRQ since the last
-    /// run named the adapter ([`Irqs::names`]). Call it for
-    /// every enabled adapter, and [`Pump::adapter_polled`] after polling one.
-    pub(crate) fn polls(&self, due: Due, signalled: bool, a: &mut AdapterIrq) -> bool {
-        if !due.poll {
-            return false;
-        }
-        if self.step_irq && !signalled {
-            a.skipped = true;
-        }
-        signalled || !due.irq_only || !self.filter
-    }
-
-    /// An adapter [`Pump::polls`] chose was polled; `found`: it had an event.
-    /// Returns whether the event looks misrouted: nobody announced it, and an
-    /// IRQ for some other display arrived since the adapter's last poll. Feed
-    /// the OR over all adapters to [`Pump::polled`].
-    pub(crate) fn adapter_polled(&self, signalled: bool, found: bool, a: &mut AdapterIrq) -> bool {
-        let announced = self.step_irq && signalled;
-        let misrouted = self.irq_filter() && found && a.skipped && !announced && !self.step_tx;
-        a.skipped = false;
-        misrouted
-    }
-
     /// Report the poll [`Pump::begin`] asked for. `found`: some adapter had an
-    /// event ([`crate::tunnel::Event::any`]). `misrouted`: from
-    /// [`Pump::adapter_polled`]. `irq_since`: an IRQ arrived after `begin` (it
-    /// raced the poll, so it was just late).
-    pub(crate) fn polled(&mut self, found: bool, misrouted: bool, irq_since: bool) -> Verdict {
+    /// event ([`crate::tunnel::Event::any`]). The daemon's one thread records
+    /// IRQs only between runs, so none can have arrived since `begin`.
+    pub(crate) fn polled(&mut self, found: bool) -> Verdict {
         if found {
             self.active(self.step_at);
         }
         if !found || !self.irq_mode {
             return Verdict::Fine;
         }
-        if misrouted && !irq_since && self.filter {
-            // A bad display id mapping must not count as missing IRQs.
-            self.filter = false;
-            return Verdict::FilterOff;
-        }
         if !self.step_irq && !self.step_tx {
             // A safety poll found events no IRQ announced.
-            if irq_since || misrouted {
-                return Verdict::Fine;
-            }
             self.irq_misses += 1;
             if self.irq_misses >= IRQ_MAX_MISSES {
                 self.irq_mode = false;
@@ -405,71 +345,6 @@ impl Pump {
             }
         }
         wake.max(now)
-    }
-}
-
-/// The displays the DP IRQ callbacks named since the pump last took them
-/// (review E4a), lock-free.
-#[derive(Debug)]
-pub(crate) struct IrqLog {
-    /// An IRQ named a GPU beyond [`MAX_GPUS`] (the unknown GPU, `usize::MAX`).
-    all: AtomicBool,
-    /// Per GPU index, the display ids (one bit each) IRQs named.
-    ids: [AtomicU32; MAX_GPUS],
-}
-
-impl IrqLog {
-    pub(crate) const fn new() -> Self {
-        #[allow(clippy::declare_interior_mutable_const)]
-        const NONE: AtomicU32 = AtomicU32::new(0);
-        IrqLog { all: AtomicBool::new(false), ids: [NONE; MAX_GPUS] }
-    }
-
-    /// A DP IRQ of GPU index `gpu` for `display_id`, at `now`: display 0
-    /// names every display of that GPU (the daemon's OS events name the GPU
-    /// but no display, design §9), a GPU index beyond [`MAX_GPUS`] (the
-    /// daemon's `usize::MAX`: an event whose GPU is unknown) every display of
-    /// every GPU. Returns when the pump work has to run for it
-    /// ([`IRQ_COALESCE_MS`] later).
-    pub(crate) fn record(&self, gpu: usize, display_id: u32, now: u64) -> u64 {
-        match self.ids.get(gpu) {
-            Some(ids) => {
-                ids.fetch_or(if display_id == 0 { u32::MAX } else { display_id }, SeqCst);
-            }
-            None => self.all.store(true, SeqCst),
-        }
-        now + IRQ_COALESCE_MS
-    }
-
-    /// An IRQ arrived since the last [`IrqLog::take`].
-    pub(crate) fn pending(&self) -> bool {
-        self.all.load(SeqCst) || self.ids.iter().any(|ids| ids.load(SeqCst) != 0)
-    }
-
-    /// Take what was recorded.
-    pub(crate) fn take(&self) -> Irqs {
-        let mut irqs = Irqs { all: self.all.swap(false, SeqCst), ids: [0; MAX_GPUS] };
-        for (out, ids) in irqs.ids.iter_mut().zip(&self.ids) {
-            if ids.load(SeqCst) != 0 {
-                *out = ids.swap(0, SeqCst);
-            }
-        }
-        irqs
-    }
-}
-
-/// What one [`IrqLog::take`] found; the IRQs a poll serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Irqs {
-    all: bool,
-    ids: [u32; MAX_GPUS],
-}
-
-impl Irqs {
-    /// An IRQ named this display, every display of its GPU, or an unknown
-    /// GPU (`signalled` of [`Pump::polls`]).
-    pub(crate) fn names(&self, gpu: usize, display_id: u32) -> bool {
-        self.all || self.ids.get(gpu).is_some_and(|&ids| ids & display_id != 0)
     }
 }
 

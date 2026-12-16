@@ -10,7 +10,7 @@
 //! - [`adapter_request`], [`adapter_transmit`], [`adapter_release`]: an inbound CEC request, a
 //!   transmit, and the end of an adapter's registration, done synchronously on the caller's
 //!   thread.
-//! - [`Signals`]: the lock-free inputs from event context (DP IRQ, hotplug, system resume).
+//! - [`Signals`]: the inputs from the daemon's loop (DP IRQ, hotplug, rescan, system resume).
 //! - [`CecPort`]: where the engine reports, with [`DisplayFacts`] and [`AdapterId`].
 //! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
 //!
@@ -46,12 +46,11 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ops::DerefMut;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use crate::attach::{GpuWatch, Note, MAX_GPUS};
 use crate::aux::AuxError;
 use crate::host::{Clock, Host, Level, PciAddr};
-use crate::pump::{self, Activity, AdapterClock, AdapterIrq, IrqLog, Pump, Verdict};
+use crate::pump::{self, Activity, AdapterClock, Pump, Verdict};
 use crate::rm::abi::Nv0073CtrlSpecificGetEdidV2Params;
 use crate::rm::gpu::Gpu;
 use crate::rm::session::Session;
@@ -186,53 +185,50 @@ pub(crate) trait CecPort {
     fn tx_done(&mut self, id: AdapterId, status: u32);
 }
 
-/// Lock-free inputs from event context: RM events and the daemon's resume detection.
-#[derive(Debug)]
+/// What happened since the last run, as the daemon's one loop records it between runs: RM
+/// events, holder port deaths and the resume detection.
+#[derive(Debug, Default)]
 pub(crate) struct Signals {
-    irqs: IrqLog,
-    hotplug: AtomicBool,
-    rescan: AtomicBool,
-    resumed: AtomicBool,
+    /// GPUs (one bit per index) with a DP IRQ the polls have not taken yet.
+    irq_gpus: u32,
+    hotplug: bool,
+    rescan: bool,
+    resumed: bool,
 }
 
 impl Signals {
-    pub(crate) const fn new() -> Self {
-        Signals {
-            irqs: IrqLog::new(),
-            hotplug: AtomicBool::new(false),
-            rescan: AtomicBool::new(false),
-            resumed: AtomicBool::new(false),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    /// A DP IRQ of GPU index `gpu` for `display_id` at `now`. Returns the time to run the engine
-    /// by: `now` + [`pump::IRQ_COALESCE_MS`] (review E4b). `display_id = 0`: every adapter of that
-    /// GPU (the daemon's OS events name the GPU by their handle but no display, F16);
-    /// `gpu = usize::MAX`: every adapter of every GPU (an event whose GPU is unknown; E4a safe
-    /// degrade).
-    pub(crate) fn dp_irq(&self, gpu: usize, display_id: u32, now: u64) -> u64 {
-        self.irqs.record(gpu, display_id, now)
+    /// A DP IRQ of GPU index `gpu` at `now`. Returns the time to run the engine by: `now` +
+    /// [`pump::IRQ_COALESCE_MS`] (review E4b). It polls every adapter of that GPU: RM's OS events
+    /// name the GPU by their handle but no display (F16). `gpu = usize::MAX` (or any index beyond
+    /// the GPUs): every adapter of every GPU (an event whose GPU is unknown).
+    pub(crate) fn dp_irq(&mut self, gpu: usize, now: u64) -> u64 {
+        self.irq_gpus |= u32::try_from(gpu).ok().and_then(|g| 1u32.checked_shl(g)).unwrap_or(u32::MAX);
+        now + pump::IRQ_COALESCE_MS
     }
 
     /// RM's hotplug notification: a display was connected or disconnected. The caller runs the
     /// engine at once, which rescans, reads every EDID and probes every display again, and counts
     /// the notification as working ([`GpuDisplays::hotplug`]).
-    pub(crate) fn hotplug(&self) {
-        self.hotplug.store(true, SeqCst);
+    pub(crate) fn hotplug(&mut self) {
+        self.hotplug = true;
     }
 
     /// The daemon wants a fresh look at the displays (a holder port died): as
     /// [`Signals::hotplug`], but no RM notification arrived, so it says nothing about whether
     /// those work.
-    pub(crate) fn rescan(&self) {
-        self.rescan.store(true, SeqCst);
+    pub(crate) fn rescan(&mut self) {
+        self.rescan = true;
     }
 
     /// The system resumed from suspend (design §5.2); the caller runs the engine at once, which
     /// rescans, reads every EDID, probes every display again, polls and checks every enabled
     /// adapter.
-    pub(crate) fn resume(&self) {
-        self.resumed.store(true, SeqCst);
+    pub(crate) fn resume(&mut self) {
+        self.resumed = true;
     }
 }
 
@@ -244,7 +240,6 @@ struct Entry {
     display_id: u32,
     /// The display's last probe.
     probe: Probe,
-    irq: AdapterIrq,
     /// What the last `display_seen` returned.
     id: Option<AdapterId>,
     /// Reported in the current scan.
@@ -403,14 +398,14 @@ impl<R: RmClient> Engine<R> {
 
     /// One pump run (design §5.1). Returns the delay in ms to the next run, counted from the
     /// run's start (review M2): the shell adds it to its clock after the run.
-    pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &Signals, cec: &mut C, host: &H) -> u64 {
+    pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &mut Signals, cec: &mut C, host: &H) -> u64 {
         let now = host.now_ms();
-        let resumed = sig.resumed.swap(false, SeqCst);
+        let resumed = core::mem::take(&mut sig.resumed);
         if resumed {
             self.pump.on_resume();
         }
-        let hotplug = sig.hotplug.swap(false, SeqCst);
-        let rescan = sig.rescan.swap(false, SeqCst);
+        let hotplug = core::mem::take(&mut sig.hotplug);
+        let rescan = core::mem::take(&mut sig.rescan);
         if hotplug | rescan | resumed {
             self.pump.request_scan();
             for g in self.gpus.iter_mut() {
@@ -425,13 +420,13 @@ impl<R: RmClient> Engine<R> {
             }
         }
         let act = activity(&self.slots, cec);
-        let due = self.pump.begin(now, act, sig.irqs.pending());
+        let due = self.pump.begin(now, act, sig.irq_gpus != 0);
         // GPUs (one bit per index) whose display list this run's scan read.
         let scanned = if due.scan { self.scan(s, cec, host, now) } else { 0 };
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
-        let irqs = due.poll.then(|| sig.irqs.take());
-        let (mut found, mut misrouted, mut busy) = (false, false, false);
+        let irqs = if due.poll { core::mem::take(&mut sig.irq_gpus) } else { 0 };
+        let (mut found, mut busy) = (false, false);
         let Self { pump, gpus: known, slots, .. } = self;
         for slot in slots.iter_mut() {
             let Some(e) = slot else {
@@ -444,7 +439,7 @@ impl<R: RmClient> Engine<R> {
                 continue;
             };
             let who = Who { pci: gpu.pci(), display_id: e.display_id };
-            let signalled = irqs.is_some_and(|i| i.names(e.gpu, e.display_id));
+            let signalled = irqs & (1 << e.gpu) != 0;
             // This run's scan found the display disconnected: its AUX fails, and the framework
             // has yet to disable the adapter (the registry just took its physical address), so
             // no poll in this run.
@@ -460,12 +455,8 @@ impl<R: RmClient> Engine<R> {
                 if just_gone {
                     io.forget_poll_errors();
                 }
-                let poll = pump.polls(due, signalled, &mut e.irq) && !just_gone;
-                let out = service(gpu, &mut io, who, now, poll, due.check, host);
-                if poll {
-                    misrouted |= pump.adapter_polled(signalled, out.found, &mut e.irq);
-                }
-                out
+                let poll = due.poll && (signalled || !due.irq_only) && !just_gone;
+                service(gpu, &mut io, who, now, poll, due.check, host)
             };
             found |= out.found;
             busy |= out.busy;
@@ -479,21 +470,11 @@ impl<R: RmClient> Engine<R> {
                 cec.tx_done(id, status);
             }
         }
-        if due.poll {
-            match pump.polled(found, misrouted, sig.irqs.pending()) {
-                Verdict::Fine => {}
-                Verdict::FilterOff => host.log(
-                    Level::Warn,
-                    format_args!(
-                        "an adapter had CEC events that DisplayPort IRQs for other displays may have \
-                         announced; every IRQ polls every adapter from now on"
-                    ),
-                ),
-                Verdict::Polling => host.log(
-                    Level::Warn,
-                    format_args!("DisplayPort IRQ events are not arriving; polling every {} ms", pump::POLL_MS),
-                ),
-            }
+        if due.poll && pump.polled(found) == Verdict::Polling {
+            host.log(
+                Level::Warn,
+                format_args!("DisplayPort IRQ events are not arriving; polling every {} ms", pump::POLL_MS),
+            );
         }
         if busy {
             pump.active(now);
@@ -580,7 +561,6 @@ impl<R: RmClient> Engine<R> {
                     gpu: gi,
                     display_id,
                     probe,
-                    irq: AdapterIrq::default(),
                     id: None,
                     seen: false,
                     reported: false,

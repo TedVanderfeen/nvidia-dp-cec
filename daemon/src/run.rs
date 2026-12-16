@@ -195,7 +195,7 @@ fn serve(
     host: &UserHost,
     snoop: bool,
 ) -> u8 {
-    let sig = Signals::new();
+    let mut sig = Signals::new();
     // None when NV_ESC_ALLOC_OS_EVENT failed: then that fd is never polled.
     let rm_fd = session.rm().event_fd();
     let mut run_at = 0u64;
@@ -244,7 +244,7 @@ fn serve(
                     }
                 }
                 // OS events name no display (F16): the IRQ names every adapter of its GPU.
-                run_at = run_at.min(sig.dp_irq(gpu, 0, now));
+                run_at = run_at.min(sig.dp_irq(gpu, now));
             }
             if ev.hotplug {
                 if host.log_enabled(Level::Debug) {
@@ -267,12 +267,12 @@ fn serve(
                     return exit::FAILURE;
                 }
             }
-            DaemonPort { registry: &mut *registry, session, host }.holder_events(snoop, &sig, boot_offset);
+            DaemonPort { registry: &mut *registry, session, host }.holder_events(snoop, &mut sig, boot_offset);
             // A kick, as the CEC callbacks of a kernel driver would.
             run_at = now;
         }
         if host.now_ms() >= run_at {
-            let d = engine.run(session, &sig, &mut DaemonPort { registry: &mut *registry, session, host }, host);
+            let d = engine.run(session, &mut sig, &mut DaemonPort { registry: &mut *registry, session, host }, host);
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }

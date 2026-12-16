@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! End-to-end runs of the engine (`daemon/src/engine.rs`) against `FakeRm` and `FakePort`
-//! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the IRQ
-//! filter per display and per GPU, system resume, block-off, poll-error counting, and the end of
+//! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the
+//! adapters an IRQ polls per GPU, system resume, block-off, poll-error counting, and the end of
 //! an adapter's registration. The `registry_*` tests report into the daemon's real display
 //! registry instead (`RegistryPort`, as the daemon's `DaemonPort` does), for what `FakePort` does
 //! not model: fresh ids per registration and the unregister delay.
@@ -107,7 +107,7 @@ impl Rig {
 
     /// One engine run; the delay to the next.
     fn run(&mut self) -> u64 {
-        self.e.run(&self.s, &self.sig, &mut self.port, &self.host)
+        self.e.run(&self.s, &mut self.sig, &mut self.port, &self.host)
     }
 
     /// Runs at `now`.
@@ -149,7 +149,7 @@ impl Rig {
     /// `DaemonPort` does; the delay to the next.
     fn run_registry(&mut self, reg: &mut DisplayRegistry<FakeRegistrar>, now: u64) -> u64 {
         self.host.set_now(now);
-        self.e.run(&self.s, &self.sig, &mut RegistryPort { registry: reg }, &self.host)
+        self.e.run(&self.s, &mut self.sig, &mut RegistryPort { registry: reg }, &self.host)
     }
 
     /// A CEC framework request on display [`TV`]'s registered adapter `id`.
@@ -250,8 +250,10 @@ fn received_message_reaches_the_port_after_the_irq() {
         f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
         f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
     });
-    let at = r.sig.dp_irq(0, TV, 100);
+    // E4b: the run waits for the IRQ's duplicate about 1 ms later (F16), no longer than 2 ms
+    let at = r.sig.dp_irq(0, 100);
     assert_eq!(at, 100 + IRQ_COALESCE_MS);
+    assert!((101..=102).contains(&at), "{at}");
     r.run_at(at);
     let id = r.id(TV);
     assert_eq!(r.take_reports(), [Report::Received { id, msg: vec![0x04, 0x8f] }]);
@@ -368,19 +370,16 @@ fn monitor_all_requests_log_at_debug() {
 }
 
 #[test]
-fn irq_polls_only_the_adapter_it_names() {
+fn an_irq_polls_every_adapter_of_its_gpu() {
+    // RM's OS events name the GPU but no display (F16).
     let mut r = Rig::new(vec![cec_display(TV), cec_display(TV2)]);
     r.run();
     r.enable(TV);
     r.enable(TV2);
     r.run_at(10); // timed poll of both
     let (a, b) = (r.dpcd(TV, |f| f.calls), r.dpcd(TV2, |f| f.calls));
-    r.run_at(r.sig.dp_irq(0, TV, 100));
-    assert!(r.dpcd(TV, |f| f.calls) > a);
-    assert_eq!(r.dpcd(TV2, |f| f.calls), b);
-    // an IRQ of the GPU without a display id (the daemon's OS events) polls every adapter of it
-    let (a, b) = (r.dpcd(TV, |f| f.calls), r.dpcd(TV2, |f| f.calls));
-    r.run_at(r.sig.dp_irq(0, 0, 200));
+    let at = r.sig.dp_irq(0, 200);
+    r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > a && r.dpcd(TV2, |f| f.calls) > b);
 }
 
@@ -401,13 +400,15 @@ fn irq_of_one_gpu_polls_only_its_adapters_and_an_unknown_gpu_polls_all() {
     r.run_at(10); // timed poll of both
     let calls = |r: &Rig, gpu: usize| r.rm.with(|s| s.gpus[gpu].displays[0].dpcd.calls);
     let (a, b) = (calls(&r, 0), calls(&r, 1));
-    // GPU 1's OS event: display 0 names every adapter of GPU 1 only
-    r.run_at(r.sig.dp_irq(1, 0, 100));
+    // GPU 1's OS event polls every adapter of GPU 1 only
+    let at = r.sig.dp_irq(1, 100);
+    r.run_at(at);
     assert_eq!(calls(&r, 0), a);
     assert!(calls(&r, 1) > b);
     // an event whose handle names no GPU polls every adapter of every GPU
     let (a, b) = (calls(&r, 0), calls(&r, 1));
-    r.run_at(r.sig.dp_irq(usize::MAX, 0, 200));
+    let at = r.sig.dp_irq(usize::MAX, 200);
+    r.run_at(at);
     assert!(calls(&r, 0) > a && calls(&r, 1) > b);
 }
 
@@ -463,26 +464,6 @@ fn resume_rescans_probes_again_and_polls_at_once() {
     // The resume is taken once.
     r.run_at(502);
     assert!(r.take_reports().is_empty());
-}
-
-#[test]
-fn misrouted_events_turn_the_irq_filter_off() {
-    let mut r = Rig::new(vec![cec_display(TV), cec_display(TV2)]);
-    r.run();
-    r.enable(TV);
-    r.enable(TV2);
-    r.run_at(10);
-    // an IRQ names TV, but the message waits on TV2: the safety poll finds it
-    r.run_at(r.sig.dp_irq(0, TV, 100));
-    r.dpcd(TV2, |f| {
-        f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
-        f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED);
-    });
-    r.run_at(10 + STATE_CHECK_MS);
-    assert!(r.host.logged(Level::Warn, "every IRQ polls every adapter from now on"));
-    let b = r.dpcd(TV2, |f| f.calls);
-    r.run_at(r.sig.dp_irq(0, TV, 1100));
-    assert!(r.dpcd(TV2, |f| f.calls) > b);
 }
 
 #[test]
@@ -760,7 +741,7 @@ fn registry_late_connector_keeps_the_adapter_the_engine_services() {
         f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
         f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
     });
-    let at = r.sig.dp_irq(0, TV, t + 100);
+    let at = r.sig.dp_irq(0, t + 100);
     r.run_registry(&mut reg, at);
     assert_eq!(effects(&mut reg), [Effect::Received { id: AdapterId::new(1).unwrap(), msg: vec![0x04, 0x8f] }]);
 }
@@ -921,12 +902,12 @@ fn without_working_hotplug_events_every_scan_reads_the_edids() {
 
 /// Two connect changes of the monitor (display 1 of `r`'s GPU), each read by a periodic scan,
 /// then `after` (a signal) and the run for it 10 ms later.
-fn two_connect_changes(r: &mut Rig, after: fn(&Signals)) {
+fn two_connect_changes(r: &mut Rig, after: fn(&mut Signals)) {
     let mut t = RESCAN_MS;
     for connected in [false, true] {
         r.rm.with(|s| s.gpus[0].displays[1].connected = connected);
         assert_eq!(r.run_at(t), RESCAN_MS, "a periodic scan at {t}");
-        after(&r.sig);
+        after(&mut r.sig);
         r.run_at(t + 10);
         t += 10 + RESCAN_MS;
     }
@@ -1022,7 +1003,7 @@ fn an_aux_error_or_an_irq_brings_back_the_one_second_checks() {
     assert_eq!(calls(&r) - before, 10 * idle_check, "9 checks a second apart, then one IDLE_CHECK_MS later");
     // an IRQ (a frame): polled at once, then checks every second again
     let t = next;
-    let at = r.sig.dp_irq(0, TV, t + 100);
+    let at = r.sig.dp_irq(0, t + 100);
     r.dpcd(TV, |f| {
         f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
         f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);

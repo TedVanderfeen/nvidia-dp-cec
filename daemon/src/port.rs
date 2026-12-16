@@ -75,7 +75,7 @@ impl DaemonPort<'_> {
     /// Every message the holder sent, in order (module documentation). `snoop`: `run --snoop`.
     /// `taken` is the boot offset ([`sys::boot_offset_ms`]) from before they were read: a
     /// transmit is dropped when the system slept since. A port death asks `sig` for a rescan.
-    pub(crate) fn holder_events(&mut self, snoop: bool, sig: &Signals, taken: u64) {
+    pub(crate) fn holder_events(&mut self, snoop: bool, sig: &mut Signals, taken: u64) {
         loop {
             // The cell's borrow ends here: handling a transmit borrows it again.
             let next = self.registry.registrar().link.borrow_mut().next_event();
