@@ -426,6 +426,23 @@ fn a_k_read_with_its_transmit_skips_it() {
 }
 
 #[test]
+fn a_transmit_skipped_for_its_k_still_supersedes_the_one_on_the_bus() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    r.from_holder(1, x(1));
+    r.holder.send(1, x(2));
+    r.holder.send(1, Msg::Cancel { seq: 2 });
+    r.deliver(false);
+    // Transmit 1's result arrives: the holder, which moved on to 2, is owed neither.
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.run_at(POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), []);
+}
+
+#[test]
 fn a_k_for_a_transmit_on_the_bus_drops_its_result() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
@@ -494,6 +511,20 @@ fn a_port_death_turns_tunnelling_off_and_asks_for_a_rescan() {
     // The new adapter enables tunnelling again.
     r.from_holder(1, Msg::Enable { on: true });
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
+}
+
+#[test]
+fn a_port_death_owes_no_result_for_its_transmit() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    r.from_holder(1, x(1));
+    r.from_holder(1, Msg::Died { gen: 2 });
+    // The disable that goes with the death fails no transmit of the new generation.
+    r.run_at(1);
+    r.run_at(TX_TIMEOUT_MS + 1);
+    assert_eq!(r.got(), []);
 }
 
 #[test]

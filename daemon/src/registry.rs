@@ -36,8 +36,9 @@
 //! - `X` is put on the bus with one attempt (`drivers/media/cec` retries itself), unless a `K`
 //!   for it is already there when the daemon has read everything the holder sent, or arrives (or
 //!   the system resumed) by the time the TX buffer is written: then it never goes out late.
-//! - `D gen`: tunnelling off until the new adapter enables it, a rescan, and `U gen` once an RM
-//!   call that started after the `D` was handled has returned (`run.rs` sends it).
+//! - `D gen`: tunnelling off until the new adapter enables it, no result for the dead port's
+//!   transmit, a rescan, and `U gen` once an RM call that started after the `D` was handled has
+//!   returned (`run.rs` sends it).
 //!
 //! A stopped daemon's ports stay with the holder, which hands each to a restarted daemon that
 //! opens the same key (design §4). The table of a restarted daemon starts empty.
@@ -419,6 +420,9 @@ impl Registry {
                             host.log(Level::Debug, format_args!("{}: tunnelling off failed: {}", a.name(), strerror(e)));
                         }
                     }
+                    // The dead port's transmit is owed to nobody: the new adapter never sent it.
+                    a.tx_seq = None;
+                    a.io.end_tx();
                     sig.rescan();
                 }
                 Event::Node { path } => host.log(Level::Info, format_args!("{}: {path}", self.adapters[i].name())),
@@ -478,6 +482,9 @@ impl Registry {
     ) {
         let Self { adapters, link, .. } = self;
         let a = &mut adapters[i];
+        // A new transmit supersedes the one before it (the holder sends one at a time): its
+        // result is owed to nobody, whether this one goes out or not.
+        a.tx_seq = None;
         if link.cancelled(handle, seq) {
             host.log(Level::Info, format_args!("{}: skipping transmit {seq}: the holder failed it", a.name()));
             return;

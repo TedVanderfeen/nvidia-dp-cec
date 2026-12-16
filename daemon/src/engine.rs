@@ -106,6 +106,12 @@ impl AdapterIo {
         self.poll_errors = 0;
         self.first_poll_error = None;
     }
+
+    /// A pending transmit ends silently: no run reports its result, a failure included.
+    pub(crate) fn end_tx(&mut self) {
+        self.clock.tx_end();
+        self.tx_abort = false;
+    }
 }
 
 /// An inbound request of the CEC framework, other than a transmit ([`adapter_transmit`]).
@@ -624,8 +630,7 @@ pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
     };
     let who = Who { pci: g.pci(), display_id };
     debug(host, format_args!("{}: tx {} ({} attempts)", who, Hex(msg), attempts));
-    io.clock.tx_end();
-    io.tx_abort = false;
+    io.end_tx();
     let sent = tunnel::transmit_unless(&mut g.aux(display_id, host), msg, u32::from(attempts.max(1)), cancelled)?;
     if sent {
         io.clock.tx_begin(host.now_ms());
@@ -646,6 +651,5 @@ pub(crate) fn adapter_release<R: RmClient, K: Clock>(s: &Session<R>, gpu: usize,
             let _ = tunnel::idle(&mut g.aux(display_id, clock));
         }
     }
-    io.clock.tx_end();
-    io.tx_abort = false;
+    io.end_tx();
 }
