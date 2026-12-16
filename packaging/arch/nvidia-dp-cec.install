@@ -11,10 +11,10 @@ _units() {
 }
 
 # The first package version without the kernel module (serport step 7,
-# 34327c4, the 172nd commit): every C-module package is older. "r172" sorts
-# before r172.34327c4 (vercmp: the digit after it makes that newer) and
-# after r171.*.
-_first_serport=r172
+# 0a02b2f, the 122nd commit): every C-module package is older. "r122" sorts
+# before r122.0a02b2f (vercmp: the digit after it makes that newer) and
+# after r121.*.
+_first_serport=r122
 
 # A running systemd (not a chroot)
 _booted() {

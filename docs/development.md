@@ -736,7 +736,7 @@ Arch, `/home/.nvidia-dp-cec/lib` on SteamOS):
 |Volume|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|`/etc/systemd/system/`, `/home/.nvidia-dp-cec/share/`|
 |Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|
 |After an install|`arch/95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed`|`install.sh` → `restart.sh if-changed`|
-|Migration from the kernel module|`post_upgrade` from a version before `r172` (the kernel-module package) enables the units, loaded module or not, and starts them when the module is not loaded; the hook unloads a loaded one and starts them. Later upgrades never re-enable disabled units|`install.sh`: `restart.sh unload-module`, then deletes `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`|
+|Migration from the kernel module|`post_upgrade` from a version before `r122` (the kernel-module package) enables the units, loaded module or not, and starts them when the module is not loaded; the hook unloads a loaded one and starts them. Later upgrades never re-enable disabled units|`install.sh`: `restart.sh unload-module`, then deletes `nvidia-dp-cec-load.service` and `/home/.nvidia-dp-cec/modules`|
 |Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop and disable both units|`install.sh --uninstall`|
 
 `steamos/build.sh`, run as root by `install.sh`: SteamOS's `/usr/bin/gcc`
