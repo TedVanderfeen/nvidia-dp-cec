@@ -10,7 +10,7 @@
 # For each kernel the b1_* probes of ctl_client.py run three times: with the kernel's own
 # cec.ko ("stock"), with drivers/media/cec/core of the kernel's upstream release built here
 # ("rebuilt", to show the build is not the difference) and with that source plus the patch
-# ("fixed"). The probes drive our module with the fake helper and, where the kernel has
+# ("fixed"). The probes drive our module with the fake daemon and, where the kernel has
 # CONFIG_DRM_DISPLAY_DP_AUX_CEC, drm_dp_cec.c (amdgpu, i915, nouveau) through
 # dp-cec-fake. Ubuntu's 5.15 runs stock only: its CEC core is not an upstream release, and
 # it has the regression too (f9222f8ca18b, 5.19, is in 5.10.y, 5.15.y and 6.1.y as well).

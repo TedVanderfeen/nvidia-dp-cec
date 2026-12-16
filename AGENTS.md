@@ -15,7 +15,7 @@ current layout is [`docs/reports/userspace-only-option.md`](docs/reports/userspa
   implement CEC-Tunneling-over-AUX (VESA DP 1.3+, DPCD `0x3000`–`0x30FF`).
 - A real `/dev/cecN` per adapter, which the kernel's `drm_dp_cec.c` can't
   register without NVIDIA providing a `drm_dp_aux`: a small C module
-  registers it, and a Rust helper does all GPU access and registration
+  registers it, and a Rust daemon does all GPU access and registration
   policy.
 - Primary user: SteamOS on NVIDIA. Its cecd, steamos-manager and
   cec-audio-control need only a kernel `/dev/cecN` with DRM connector info
@@ -27,27 +27,27 @@ Described in [`docs/development.md`](docs/development.md#architecture). The
 invariants:
 
 - **`nvidia-dp-cec.ko`** (`kmod/nvidia-dp-cec.c`) is one C file. It
-  registers the CEC adapters the helper asks for, under an auxiliary-bus
+  registers the CEC adapters the daemon asks for, under an auxiliary-bus
   parent below the GPU (F21), passes `drivers/media/cec`'s requests and the
-  helper's events through `/dev/nvidia-dp-cec`, and keeps a closed helper's
-  adapters for `NVDPCEC_ORPHAN_GRACE_MS` (10 s) for a restarted helper
+  daemon's events through `/dev/nvidia-dp-cec`, and keeps a closed daemon's
+  adapters for `NVDPCEC_ORPHAN_GRACE_MS` (10 s) for a restarted daemon
   (D32). It never calls NVIDIA code and makes no policy decision.
-- **`nvidia-dp-cec-helper`** (`helper/`) does everything else: RM access
+- **`nvidia-dp-cecd`** (`daemon/`) does everything else: RM access
   through `/dev/nvidiactl`, discovery, the engine (scan, pump, tunneling),
   and display registration (DRM connector lookup through `/sys/class/drm`,
   name, physical address, connector wait, unregister delay). Every install
   runs it. "RM" names only NVIDIA's Resource Manager API (`shared/rm/`,
-  `helper/src/nvctl.rs`).
+  `daemon/src/nvctl.rs`).
 - **One implementation per behaviour** (D23):
   - AUX, tunneling, EDID, pump, scan, RM display logic and the engine live
-    once in `shared/`, which the helper and the host tests include by
+    once in `shared/`, which the daemon and the host tests include by
     `#[path]`. It keeps its core-only rules for one release (D31):
     [`docs/development.md`](docs/development.md#the-shared-engine).
-  - What needs `std` or the platform lives in `helper/src/`.
+  - What needs `std` or the platform lives in `daemon/src/`.
   - A trait only where there are two real implementations (real/test
     fake).
-- **The module ↔ helper interface** is alpha 0.3 (`include/uapi/`, mirrored
-  in `shared/uapi.rs`): the helper adds adapters by key with their facts,
+- **The module ↔ daemon interface** is alpha 0.3 (`include/uapi/`, mirrored
+  in `shared/uapi.rs`): the daemon adds adapters by key with their facts,
   the module answers with ids and requests. While the major is 0, `HELLO`
   requires an exact version match (D37). Call it "interface alpha 0.3" or
   "interface 0.3", never "v3".
@@ -58,16 +58,16 @@ invariants:
 |---|---|
 |Kernel|5.11 with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS` (the module, design §2.2); 6.5 for DRM connector info (`connector_id` in sysfs; below it adapters register without it)|
 |NVIDIA driver|535+, open or closed (D15); 535–550 select other discovery control ids (F64)|
-|Helper toolchain|Rust 1.82 (`helper/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31)|
+|Daemon toolchain|Rust 1.82 (`daemon/Cargo.toml`); `shared/` builds with rustc 1.78 (`tests/host`, D31)|
 
 ## Layout
 
 |Path|Contents|
 |---|---|
 |`kmod/`|The C kernel module and its Kbuild `Makefile`|
-|`include/uapi/`|Module ↔ helper interface, alpha 0.3|
-|`helper/`|Userspace helper, cargo crate `nvidia-dp-cec-helper`|
-|`shared/`|`core`-only Rust used by the helper and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan, uapi mirror|
+|`include/uapi/`|Module ↔ daemon interface, alpha 0.3|
+|`daemon/`|Userspace daemon, cargo crate `nvidia-dp-cecd`|
+|`shared/`|`core`-only Rust used by the daemon and the host tests: engine, RM display logic, AUX/tunneling/EDID/pump/scan, uapi mirror|
 |`tests/host/`|The one host test crate, with every fake|
 |`tests/vm/`|The module's VM test (`make vmtest`) and the CEC core fix's before/after test|
 |`packaging/`|`PKGBUILD` (Arch), `lib/` (install logic shared by Arch and SteamOS), `arch/`, `steamos/`|
@@ -93,7 +93,7 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
    - Every RM struct and control ID we declare cites its source header and
      the driver tags it was checked against, and is guarded by a size
      assertion. The RM ABI lives in `shared/rm/abi.rs`, the ioctl-only ABI
-     in `helper/src/nvctl.rs`.
+     in `daemon/src/nvctl.rs`.
    - When adding a driver branch, diff the headers; do not guess.
      Branch-dependent ids and layouts are selected by the running driver's
      major (F17: the `NVOS21`/`NVOS64` alloc change in 575; F64:
@@ -103,39 +103,39 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
      structs, but nothing checks a same-size struct with a wrong layout, or
      controls whose table size is 0.
 5. **The NVIDIA boundary.** The module never calls NVIDIA code or references
-   NVIDIA symbols; only the helper talks to RM, through `/dev/nvidiactl`.
+   NVIDIA symbols; only the daemon talks to RM, through `/dev/nvidiactl`.
    Never work around the kernel's license and taint checks.
 6. **Never expose raw AUX access** to other programs or modules. Root is
    required (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` is `RMCTRL_FLAGS_PRIVILEGED`).
-   The helper doesn't drop privileges itself; its unit
-   (`packaging/nvidia-dp-cec-helper.service`) confines it
+   The daemon doesn't drop privileges itself; its unit
+   (`packaging/nvidia-dp-cecd.service`) confines it
    (`CapabilityBoundingSet=CAP_SYS_ADMIN`, `NoNewPrivileges=yes`,
    `DevicePolicy=closed`): keep it that way.
 7. **Dependencies.**
    - The module is plain C, built by kbuild with the kernel's own compiler
      (`LLVM=1` for clang-built kernels); it uses only upstream kernel APIs
      available since 5.11.
-   - The helper is Rust built with cargo on stable, with no external crates
-     (the FFI `std` lacks is hand-written in `helper/src/sys.rs`), and needs
+   - The daemon is Rust built with cargo on stable, with no external crates
+     (the FFI `std` lacks is hand-written in `daemon/src/sys.rs`), and needs
      nothing at runtime beyond the C library (glibc and `libgcc_s`
      dynamically). SteamOS gets a static musl binary; target environments
      include read-only-rootfs distros without a toolchain.
 8. **Keep responsibilities clean.**
    - The CEC protocol (logical-address claiming, core messages, retries,
      timing) belongs to `drivers/media/cec` and the adapter's firmware.
-     Neither the module nor the helper makes CEC decisions: no address
+     Neither the module nor the daemon makes CEC decisions: no address
      claiming, no replies, no retries beyond what `TX_MESSAGE_INFO` encodes.
    - The C module holds no logic beyond marshalling between
      `drivers/media/cec` and the control device, the orphan grace and the
-     re-attach rule; registration policy is the helper's.
-   - A line belongs in `helper/src/` rather than `shared/` only if it uses
+     re-attach rule; registration policy is the daemon's.
+   - A line belongs in `daemon/src/` rather than `shared/` only if it uses
      `std` or a platform API.
-   - Any change to the module ↔ helper interface bumps the version in
+   - Any change to the module ↔ daemon interface bumps the version in
      `include/uapi/` and updates `shared/uapi.rs`, its assertions and
      `tests/host/uapi_offsets.c`.
 9. **Testing on real hardware.**
    - Read-only probes are always fine.
-   - Writing DPCD, loading the module, starting the helper or installing
+   - Writing DPCD, loading the module, starting the daemon or installing
      packages on someone's machine needs their go-ahead.
    - Never reboot or restart a display session to test without asking.
    - If a local, untracked `STEAM-MACHINE.md` exists, it describes the
@@ -181,7 +181,7 @@ File-level detail: [`docs/development.md`](docs/development.md#layout).
   [`docs/development.md`](docs/development.md#tests)):
   - `make test`: every host test through cargo, warnings as errors, no GPU
     needed; includes the uapi cross-check against the C header.
-  - `make` (and `make static`, with the musl target) builds the helper
+  - `make` (and `make static`, with the musl target) builds the daemon
     warning-free; it is also the dead-code check for `shared/`.
   - `make -C kmod [KDIR=…] W=1` builds the module warning-free against the
     running kernel's headers and against the test rig's SteamOS headers

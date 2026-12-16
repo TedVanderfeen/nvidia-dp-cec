@@ -437,7 +437,7 @@ fn irq_log_names_displays_per_gpu() {
     let irqs = log.take();
     assert!(irqs.names(0, 0x100) && irqs.names(0, 0x8000_0000));
     assert!(!irqs.names(5, 0x800) && !irqs.names(1, 0x100));
-    // a GPU index beyond the table (the helper's unknown GPU, usize::MAX): every display
+    // a GPU index beyond the table (the daemon's unknown GPU, usize::MAX): every display
     log.record(usize::MAX, 0, 0);
     let irqs = log.take();
     assert!(irqs.names(0, 0x100) && irqs.names(5, 0x800));

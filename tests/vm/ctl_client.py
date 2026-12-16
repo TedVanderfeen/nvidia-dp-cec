@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """VM test of kmod/nvidia-dp-cec.ko (design docs/reports/userspace-only-option.md §12 U5).
 
-Runs as root inside a throwaway VM (tests/vm/run.sh). A fake helper drives the uapi v3
+Runs as root inside a throwaway VM (tests/vm/run.sh). A fake daemon drives the uapi v3
 protocol of include/uapi/nvidia-dp-cec.h with no GPU: it adds adapters under the PCI host
 bridge 0000:00:00.0, answers every TRANSMIT with a TX_DONE and injects RX events, while
 cec-ctl (v4l-utils) plays the CEC application on /dev/cecN. Each scenario starts from a
@@ -291,15 +291,15 @@ class Proc:
             pass
 
 
-# ----------------------------------------------------------------- fake helper
+# ----------------------------------------------------------------- fake daemon
 
 def poll_reply(req):
     """Default TX_DONE: polls (address claiming) are NACKed, as for a free address."""
     return TX_NACK if len(req.msg) == 1 else TX_OK
 
 
-class Helper:
-    """The helper's half of /dev/nvidia-dp-cec. start() runs a responder thread that logs
+class Daemon:
+    """The daemon's half of /dev/nvidia-dp-cec. start() runs a responder thread that logs
     every request and answers each TRANSMIT through self.policy (status, or None to leave
     it pending) plus self.replies (opcode -> RX message sent after a TX_OK)."""
 
@@ -318,7 +318,7 @@ class Helper:
     def hello(self, version=VERSION):
         fcntl.ioctl(self.fd, IOC_HELLO, struct.pack(HELLO_FMT, version))
 
-    def add(self, key=KEY, name=b"", status=b"fake helper\n", caps=CAP_SNOOPING,
+    def add(self, key=KEY, name=b"", status=b"fake daemon\n", caps=CAP_SNOOPING,
             flags=ADD_HAS_CONNECTOR, card=0, conn=1, domain=0, bus=0, devfn=0):
         key = key.encode() if isinstance(key, str) else key
         buf = bytearray(struct.pack(ADD_FMT, key, name, status, caps, flags, card, conn,
@@ -436,14 +436,14 @@ class Ctx:
     def __init__(self, ko, kmsg):
         self.ko = ko
         self.kmsg = kmsg
-        self.helpers = []
+        self.daemons = []
         self.procs = []
         self.fds = []
         self.undo = []  # commands run at cleanup, after the processes and files
 
-    def helper(self, **kw):
-        h = Helper(**kw)
-        self.helpers.append(h)
+    def daemon(self, **kw):
+        h = Daemon(**kw)
+        self.daemons.append(h)
         return h
 
     def proc(self, *args):
@@ -463,19 +463,19 @@ class Ctx:
     def cleanup(self):
         for p in self.procs:
             p.stop()
-        for h in self.helpers:
+        for h in self.daemons:
             h.close()
         for fd in self.fds:
             os.close(fd)
         for cmd in reversed(self.undo):
             run(*cmd, timeout=60)
-        self.procs, self.helpers, self.fds, self.undo = [], [], [], []
+        self.procs, self.daemons, self.fds, self.undo = [], [], [], []
 
 
 def configured(ctx, caps=CAP_SNOOPING, monitor=False):
-    """A helper with KEY added, a physical address and cec-ctl --playback claiming LA 4.
+    """A daemon with KEY added, a physical address and cec-ctl --playback claiming LA 4.
     With monitor, cec-ctl -M runs from before the address, so MONITOR_ALL is on."""
-    h = ctx.helper()
+    h = ctx.daemon()
     h.start()
     aid = h.add(caps=caps)
     dev = cec_dev(KEY)
@@ -508,7 +508,7 @@ def sc_load_unload(ctx):
 
 
 def sc_hello(ctx):
-    h = ctx.helper(hello=False)
+    h = ctx.daemon(hello=False)
     expect_errno(errno.EBUSY, os.open, CTL, os.O_RDWR)
     expect_errno(errno.EPROTO, h.add)
     expect_errno(errno.EPROTO, h.remove, 1)
@@ -519,21 +519,21 @@ def sc_hello(ctx):
     expect_errno(errno.ENOTTY, fcntl.ioctl, h.fd, 0x5401, bytes(64))  # TCGETS
     expect_errno(errno.EPROTONOSUPPORT, h.hello, 2)
     expect_errno(errno.EPROTONOSUPPORT, h.hello, 4)
-    ctx.kmsg.wait(r"nvidia_dp_cec: helper speaks interface \S+, module speaks 0\.3")
+    ctx.kmsg.wait(r"nvidia_dp_cec: daemon speaks interface \S+, module speaks 0\.3")
     expect_errno(errno.EPROTO, h.add)  # a rejected HELLO attaches nothing
-    check(not ctx.kmsg.has(r"helper attached"), "a rejected HELLO was logged as attached")
+    check(not ctx.kmsg.has(r"daemon attached"), "a rejected HELLO was logged as attached")
     h.hello(3)
-    ctx.kmsg.wait(r"nvidia_dp_cec: helper attached \(interface (version )?(0\.)?3\)")
+    ctx.kmsg.wait(r"nvidia_dp_cec: daemon attached \(interface (version )?(0\.)?3\)")
     expect_errno(errno.EAGAIN, os.read, h.fd, REC)
     h.close()
-    h2 = ctx.helper(hello=False)  # the single opener is free again, HELLO needed again
+    h2 = ctx.daemon(hello=False)  # the single opener is free again, HELLO needed again
     expect_errno(errno.EPROTO, h2.add)
     h2.hello()
     h2.add()
 
 
 def sc_add_connector(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     aid = h.add(status=b"fake status line\n")
     check(aid >= 1, f"id {aid}")
     dev = cec_dev(KEY)
@@ -559,7 +559,7 @@ def sc_add_connector(ctx):
 
 
 def sc_add_no_connector(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     aid = h.add(key=KEY2, name=b"DP-3", caps=CAP_MULTIPLE_LA, flags=0, card=7, conn=9)
     dev = cec_dev(KEY2)
     check(dev, "no /dev/cecN")
@@ -574,7 +574,7 @@ def sc_add_no_connector(ctx):
 
 
 def sc_add_errors(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     expect_errno(errno.EINVAL, h.add, b"")
     expect_errno(errno.EINVAL, h.add, KEY, b"", b"", 0, 1 << 2)
     expect_errno(errno.EINVAL, h.add, KEY, b"", b"", 0, 1 << 31)
@@ -593,7 +593,7 @@ def sc_add_errors(ctx):
 
 
 def sc_enable_playback(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     h.start()
     aid = h.add()
     dev = cec_dev(KEY)
@@ -673,7 +673,7 @@ def sc_rx_monitor(ctx):
 
 
 def sc_monitor_all(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     h.start()
     aid = h.add(caps=CAP_SNOOPING)
     dev = cec_dev(KEY)
@@ -698,13 +698,13 @@ def sc_monitor_all(ctx):
 
 
 def sc_remove(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     a = h.add()
     b = h.add(key=KEY2, flags=0)
     dev_a, dev_b = cec_dev(KEY), cec_dev(KEY2)
     check(dev_a and dev_b and dev_a != dev_b, f"devices {dev_a} {dev_b}")
     h.remove(b)
-    ctx.kmsg.wait(rf"{dev_b}: unregistered {re.escape(KEY2)} \(id {b}\): removed by the helper")
+    ctx.kmsg.wait(rf"{dev_b}: unregistered {re.escape(KEY2)} \(id {b}\): removed by the daemon")
     wait_until(lambda: not os.path.exists(f"/dev/{dev_b}"), 5, f"/dev/{dev_b} to go")
     check(cec_dev(KEY) == dev_a, "the other adapter went too")
     expect_errno(errno.ENOENT, h.remove, b)
@@ -723,19 +723,19 @@ def sc_remove_while_open(ctx):
     h, aid, dev, mon = configured(ctx, monitor=True)
     hold = ctx.open_cec(dev)
     h.remove(aid)
-    ctx.kmsg.wait(r"removed by the helper")
+    ctx.kmsg.wait(r"removed by the daemon")
     check(not os.path.exists(f"/dev/{dev}"), f"/dev/{dev} still there")
     mon.stop()
     ctx.close_fd(hold)
     rc, out = cec_ctl(dev, timeout=5)
     check(rc != 0, "cec-ctl works on a removed adapter")
-    wait_until(lambda: refcnt() == 1, 10, "the cec device references to go")  # the helper
+    wait_until(lambda: refcnt() == 1, 10, "the cec device references to go")  # the daemon
 
 
 def sc_orphan_reattach(ctx):
     h, aid, dev, mon = configured(ctx, monitor=True)
     rdev = os.stat(f"/dev/{dev}").st_rdev
-    # a transmit still pending when the helper goes ends with an error at once
+    # a transmit still pending when the daemon goes ends with an error at once
     h.policy = lambda r: None if r.msg[1:2] == b"\x8f" else poll_reply(r)
     tx = ctx.proc("cec-ctl", "-d", f"/dev/{dev}", "-t0", "--give-device-power-status")
     h.wait_req(is_req(REQ_TRANSMIT, aid=aid, msg=[0x40, 0x8f]), what="TRANSMIT 40 8f")
@@ -743,19 +743,19 @@ def sc_orphan_reattach(ctx):
     t_close = time.monotonic()
     tx.wait(1.5)
     check(re.search(r"Tx, Error", tx.out()), f"pending transmit:\n{tx.out()}")
-    ctx.kmsg.wait(r"helper closed the control device; 1 adapter\(s\) orphaned, unregistered "
+    ctx.kmsg.wait(r"daemon closed the control device; 1 adapter\(s\) orphaned, unregistered "
                   r"in 10000 ms unless re-added")
     check("orphaned: yes" in cec_status(dev), "debugfs does not say orphaned")
-    # no helper: transmits fail without reaching anyone
+    # no daemon: transmits fail without reaching anyone
     rc, out = cec_ctl(dev, "-t0", "--give-device-power-status", timeout=5)
     check(not re.search(r"REPORT_POWER_STATUS|Not Acknowledged", out),
           f"transmit while orphaned:\n{out}")
-    h2 = ctx.helper()
+    h2 = ctx.daemon()
     m = h2.mark()
     expect_errno(errno.ENOENT, h2.remove, aid)  # an orphan is unknown until re-added
     expect_errno(errno.ENOENT, h2.set_pa, aid, 0x2000)
     h2.start()
-    aid2 = h2.add(status=b"restarted helper\n")
+    aid2 = h2.add(status=b"restarted daemon\n")
     check(aid2 == aid, f"re-attach returned id {aid2}, not {aid}")
     check(time.monotonic() - t_close < GRACE_S - 2, "re-attach came too late to test")
     ctx.kmsg.wait(rf"{dev}: re-attached {re.escape(KEY)} \(id {aid}\)")
@@ -766,7 +766,7 @@ def sc_orphan_reattach(ctx):
     check(got == want, f"replay {got}, expected {want}")
     check(os.stat(f"/dev/{dev}").st_rdev == rdev and cec_dev(KEY) == dev, "not the same node")
     st = cec_status(dev)
-    check("restarted helper\nkey: " in st and "orphaned: no" in st, f"debugfs:\n{st}")
+    check("restarted daemon\nkey: " in st and "orphaned: no" in st, f"debugfs:\n{st}")
     h2.policy = poll_reply
     h2.replies = {0x8f: [0x04, 0x90, 0x00]}
     rc, out = cec_ctl(dev, "-t0", "--give-device-power-status")
@@ -781,7 +781,7 @@ def changed_scenario(ctx, **changed):
     h, aid, dev, mon = configured(ctx)
     h.close()
     ctx.kmsg.wait(r"1 adapter\(s\) orphaned")
-    h2 = ctx.helper()
+    h2 = ctx.daemon()
     aid2 = h2.add(**changed)
     check(aid2 != aid and aid2 > aid, f"id {aid2} after id {aid}")
     ctx.kmsg.wait(rf"unregistered {re.escape(KEY)} \(id {aid}\): re-added with other caps, "
@@ -816,7 +816,7 @@ def sc_orphan_changed_while_open(ctx):
     h, aid, dev, mon = configured(ctx, monitor=True)
     h.close()
     ctx.kmsg.wait(r"1 adapter\(s\) orphaned")
-    h2 = ctx.helper()
+    h2 = ctx.daemon()
     h2.start()
     aid2 = h2.add(conn=2)
     check(aid2 > aid, f"id {aid2} after {aid}")
@@ -842,7 +842,7 @@ def sc_orphan_timeout(ctx):
     check(GRACE_S - 0.5 < took < GRACE_S + 3, f"unregistered after {took:.1f} s")
     wait_until(lambda: not os.path.exists(f"/dev/{dev}"), 5, f"/dev/{dev} to go")
     check(cec_devs() == [] or cec_dev(KEY) is None, "adapter still registered")
-    h2 = ctx.helper()
+    h2 = ctx.daemon()
     aid2 = h2.add()
     check(aid2 > aid, f"id {aid2} after expiry")
     check(not ctx.kmsg.has(r"re-attached"), "re-attached after expiry")
@@ -891,7 +891,7 @@ def sc_rmmod_after_close(ctx):
 
 
 def sc_bad_inputs(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     aid = h.add(flags=0)
     expect_errno(errno.EINVAL, os.read, h.fd, REC - 1)  # short read
     expect_errno(errno.EINVAL, os.read, h.fd, 1)
@@ -923,14 +923,14 @@ def sc_bad_inputs(ctx):
 
 def sc_queue_full(ctx):
     """22 orphans re-attached at once queue 66 replay requests; the queue holds 64. While it
-    is full, a CEC op that needs the helper fails, and it works again once drained."""
+    is full, a CEC op that needs the daemon fails, and it works again once drained."""
     n = 22
     keys = [f"0000:00:00.0/dp-0x{0x1000 + i:08x}" for i in range(n)]
-    h = ctx.helper()
+    h = ctx.daemon()
     ids = [h.add(key=k, caps=0, flags=0) for k in keys]
     h.close()
     ctx.kmsg.wait(rf"{n} adapter\(s\) orphaned")
-    h2 = ctx.helper()
+    h2 = ctx.daemon()
     for k, aid in zip(keys, ids):
         check(h2.add(key=k, caps=0, flags=0) == aid, f"re-attach of {k}")
     check(select.select([h2.fd], [], [], 0)[0], "poll does not report the queue")
@@ -963,7 +963,7 @@ def sc_queue_full(ctx):
 
 
 def reattach_only_setup(ctx, **facts):
-    h = ctx.helper()
+    h = ctx.daemon()
     h.start()
     aid = h.add(**facts)
     dev = cec_dev(KEY)
@@ -977,7 +977,7 @@ def reattach_only_setup(ctx, **facts):
 
 def sc_reattach_only(ctx):
     aid, dev, _ = reattach_only_setup(ctx, flags=0, caps=CAP_SNOOPING)
-    h = ctx.helper()
+    h = ctx.daemon()
     m = h.mark()
     h.start()
     aid2 = h.add(flags=ADD_REATTACH_ONLY, caps=CAP_SNOOPING)
@@ -992,7 +992,7 @@ def sc_reattach_only(ctx):
 
 
 def sc_reattach_only_none(ctx):
-    h = ctx.helper()
+    h = ctx.daemon()
     expect_errno(errno.ENOENT, h.add, KEY, b"", b"", CAP_SNOOPING, ADD_REATTACH_ONLY)
     expect_errno(errno.ENOENT, h.add, KEY, b"", b"", CAP_SNOOPING,
                  ADD_REATTACH_ONLY | ADD_HAS_CONNECTOR, 0, 1)
@@ -1007,7 +1007,7 @@ def sc_reattach_only_none(ctx):
 def sc_reattach_only_mismatch(ctx):
     aid, dev, t_close = reattach_only_setup(ctx, flags=ADD_HAS_CONNECTOR, conn=1)
     m = ctx.kmsg.mark()
-    h = ctx.helper()
+    h = ctx.daemon()
     # the orphan has a connector: a re-attach without it does not match
     expect_errno(errno.ENOENT, h.add, KEY, b"", b"", CAP_SNOOPING, ADD_REATTACH_ONLY)
     # other caps, another connector
@@ -1027,7 +1027,7 @@ def sc_reattach_only_mismatch(ctx):
 
 def cycle(ctx, i):
     insmod(ctx.ko)
-    h = Helper()
+    h = Daemon()
     h.start()
     a = h.add(caps=CAP_SNOOPING)
     b = h.add(key=KEY2, flags=0, caps=CAP_SNOOPING | CAP_MULTIPLE_LA)
@@ -1045,7 +1045,7 @@ def cycle(ctx, i):
         mon.stop()
     if i % 5 == 4:  # orphan, re-attach, remove
         h.close()
-        h = Helper()
+        h = Daemon()
         h.start()
         check(h.add(caps=CAP_SNOOPING) == a, f"cycle {i}: re-attach")
         h.remove(a)
@@ -1059,7 +1059,7 @@ def sc_cycles(ctx, n):
     check(rc == 0, f"rmmod: {out}")
     for i in range(n):
         cycle(ctx, i)
-    check(ctx.kmsg.count(r"nvidia_dp_cec: helper attached") >= n, "cycles missing from log")
+    check(ctx.kmsg.count(r"nvidia_dp_cec: daemon attached") >= n, "cycles missing from log")
 
 
 # ------------------------------------------- upstream CEC core bug B1 (probes)

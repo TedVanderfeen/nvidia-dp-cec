@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Host unit tests of the helper's Rust: shared/ (core only, decision E) and helper/src/ files
+# Host unit tests of the daemon's Rust: shared/ (core only, decision E) and daemon/src/ files
 # without I/O.
 # Run: make test, or cargo test --workspace from the repository root.
 [package]

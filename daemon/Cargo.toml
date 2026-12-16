@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
-# The helper (design docs/reports/userspace-only-option.md §1): NVIDIA RM access through
+# The daemon (design docs/reports/userspace-only-option.md §1): NVIDIA RM access through
 # /dev/nvidiactl, display discovery, CEC tunnelling and the registration of nvidia-dp-cec.ko's CEC
 # adapters, plus the probe, bench and test-tx commands. No dependencies: the FFI std lacks is
 # hand-written in src/sys.rs (AGENTS.md rule 7).
-# Build: make (dynamic, build/nvidia-dp-cec-helper) or make static (musl).
+# Build: make (dynamic, build/nvidia-dp-cecd) or make static (musl).
 [package]
-name = "nvidia-dp-cec-helper"
+name = "nvidia-dp-cecd"
 version = "0.0.0"
 edition = "2021"
 license = "MIT"
@@ -14,7 +14,7 @@ rust-version = "1.82"
 publish = false
 
 [[bin]]
-name = "nvidia-dp-cec-helper"
+name = "nvidia-dp-cecd"
 path = "src/main.rs"
 test = false
 doctest = false

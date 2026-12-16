@@ -5,7 +5,7 @@
 //! [`super::session::Session`].
 //!
 //! Every RM call goes through the GPU's own call path (`RmClient::Gpu`: the kernel's per-GPU
-//! stack, the helper's fd), one call per transaction (AGENTS.md rule 2).
+//! stack, the daemon's fd), one call per transaction (AGENTS.md rule 2).
 
 use super::abi::{self, RmParams, SystemCtrl, NV_OK};
 use super::{EventKind, RmCall, RmClient};

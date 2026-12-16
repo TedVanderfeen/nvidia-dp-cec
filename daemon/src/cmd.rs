@@ -2,7 +2,7 @@
 
 //! The bodies of the `probe` and `test-tx` commands over any [`RmClient`]: the same `Session`,
 //! `Gpu`, `GpuAux` and `shared::tunnel` the engine uses; only the printing and the
-//! loops are helper code. Uses only `crate::shared`, `crate::discover` and `std`: the host tests
+//! loops are daemon code. Uses only `crate::shared`, `crate::discover` and `std`: the host tests
 //! run these against `FakeRm` (design §3.1; no GPU needed).
 
 use std::io::{self, Write};
@@ -19,7 +19,7 @@ use crate::shared::rm::RmClient;
 use crate::shared::scan::{GpuDisplays, DISPLAY_BITS};
 use crate::shared::tunnel::{self, Probe, TxResult, CEC_LOG_ADDR_BROADCAST};
 
-/// One GPU the driver lists, usable or not (the helper: `NV_ESC_CARD_INFO`).
+/// One GPU the driver lists, usable or not (the daemon: `NV_ESC_CARD_INFO`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Card {
     pub(crate) gpu_id: u32,
@@ -63,7 +63,7 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
 
 /// `probe`: every GPU, its connected DisplayPort displays, their adapters, CEC tunnelling and
 /// DRM connector, read-only. `connector` looks up the DRM connector showing an EDID on a GPU (the
-/// helper: `crate::drm::find_connector`).
+/// daemon: `crate::drm::find_connector`).
 pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,

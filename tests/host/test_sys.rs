@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The helper's `EINTR` rule at stop and its resume detection (`helper/src/sys.rs`, design §5.2).
+//! The daemon's `EINTR` rule at stop and its resume detection (`daemon/src/sys.rs`, design §5.2).
 
 use std::time::Duration;
 

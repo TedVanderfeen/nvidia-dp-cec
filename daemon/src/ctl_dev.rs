@@ -6,8 +6,8 @@
 //! messages and transmit results. [`CtlRegistrar`] is the display registry's [`Registrar`] over
 //! it.
 //!
-//! When the helper closes the device, the module keeps its adapters for
-//! `NVDPCEC_ORPHAN_GRACE_MS` and re-attaches one to a restarted helper that adds the same key with
+//! When the daemon closes the device, the module keeps its adapters for
+//! `NVDPCEC_ORPHAN_GRACE_MS` and re-attaches one to a restarted daemon that adds the same key with
 //! the same facts, replaying the framework's last requests (design §4.2).
 
 use std::cell::RefCell;
@@ -145,7 +145,7 @@ pub(crate) struct HAdapter {
 }
 
 /// An adapter the registry unregistered, whose tunnelling still has to end
-/// (`engine::adapter_release`, which needs the RM session: `HelperPort` drains them).
+/// (`engine::adapter_release`, which needs the RM session: `DaemonPort` drains them).
 pub(crate) struct Released {
     pub(crate) gpu: usize,
     pub(crate) display_id: u32,
@@ -217,7 +217,7 @@ impl Registrar for CtlRegistrar {
             _ => {}
         }
         let r = Released { gpu: a.gpu, display_id: a.display_id, io: a.io.into_inner(), idle };
-        // `HelperPort` drains after every registry call, and one call unregisters at most one
+        // `DaemonPort` drains after every registry call, and one call unregisters at most one
         // adapter per slot, so there is always room.
         if let Some(slot) = self.released.iter_mut().find(|s| s.is_none()) {
             *slot = Some(r);

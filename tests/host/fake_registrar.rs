@@ -15,7 +15,7 @@ use crate::shared::host::{Level, PciAddr};
 
 /// A registered fake adapter: its id, a serial number unique per registration (so that a
 /// re-registration is told apart from the first one), and its tunnelling state, fresh per
-/// registration as in the helper's `HAdapter`.
+/// registration as in the daemon's `HAdapter`.
 #[derive(Debug)]
 pub(crate) struct FakeAdapter {
     pub(crate) id: AdapterId,
@@ -23,7 +23,7 @@ pub(crate) struct FakeAdapter {
     pub(crate) io: RefCell<AdapterIo>,
 }
 
-/// An empty registry over a new [`FakeRegistrar`], boxed as the helper does, with the default
+/// An empty registry over a new [`FakeRegistrar`], boxed as the daemon does, with the default
 /// unregister delay.
 pub(crate) fn registry() -> Box<DisplayRegistry<FakeRegistrar>> {
     registry_with_delay(Some(UNREGISTER_DELAY_MS))

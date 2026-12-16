@@ -2,8 +2,8 @@
 //! End-to-end runs of the shared engine (`shared/engine.rs`) against `FakeRm` and `FakePort`
 //! (design §3.1): what each scan reports, rescan requests, transmit abort and timeout, the IRQ
 //! filter per display and per GPU, system resume, block-off, poll-error counting, and the end of
-//! an adapter's registration. The `registry_*` tests report into the helper's real display
-//! registry instead (`RegistryPort`, as the helper's `HelperPort` does), for what `FakePort` does
+//! an adapter's registration. The `registry_*` tests report into the daemon's real display
+//! registry instead (`RegistryPort`, as the daemon's `DaemonPort` does), for what `FakePort` does
 //! not model: fresh ids per registration and the unregister delay.
 
 use std::alloc::{alloc, handle_alloc_error, Layout};
@@ -134,8 +134,8 @@ impl Rig {
         self.request(display_id, Request::LogAddrMask(1 << 4)).unwrap();
     }
 
-    /// One engine run at `now` reporting into the display registry `reg`, as the helper's
-    /// `HelperPort` does; the delay to the next.
+    /// One engine run at `now` reporting into the display registry `reg`, as the daemon's
+    /// `DaemonPort` does; the delay to the next.
     fn run_registry(&mut self, reg: &mut DisplayRegistry<FakeRegistrar>, now: u64) -> u64 {
         self.host.set_now(now);
         self.e.run(&self.s, &self.sig, &mut RegistryPort { registry: reg }, &self.host)
@@ -344,7 +344,7 @@ fn irq_polls_only_the_adapter_it_names() {
     r.run_at(r.sig.dp_irq(0, TV, 100));
     assert!(r.dpcd(TV, |f| f.calls) > a);
     assert_eq!(r.dpcd(TV2, |f| f.calls), b);
-    // an IRQ of the GPU without a display id (the helper's OS events) polls every adapter of it
+    // an IRQ of the GPU without a display id (the daemon's OS events) polls every adapter of it
     let (a, b) = (r.dpcd(TV, |f| f.calls), r.dpcd(TV2, |f| f.calls));
     r.run_at(r.sig.dp_irq(0, 0, 200));
     assert!(r.dpcd(TV, |f| f.calls) > a && r.dpcd(TV2, |f| f.calls) > b);

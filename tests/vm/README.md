@@ -2,7 +2,7 @@
 
 `make vmtest` (or `tests/vm/run.sh [KERNEL...]`) boots each kernel in QEMU with virtme-ng,
 inserts `kmod/nvidia-dp-cec.ko` built for that kernel, and runs `ctl_client.py`. That script is
-a fake helper: it speaks the uapi of `include/uapi/nvidia-dp-cec.h` with no GPU, adds adapters
+a fake daemon: it speaks the uapi of `include/uapi/nvidia-dp-cec.h` with no GPU, adds adapters
 under the PCI host bridge `0000:00:00.0`, answers every `TRANSMIT` with a `TX_DONE` and injects
 `RX` events, while `cec-ctl` from v4l-utils acts as the CEC application on `/dev/cecN`.
 
@@ -34,7 +34,7 @@ KASAN, lockdep, ODEBUG) or a new W/D/B/M/L taint.
 | `monitor_all` | `cec-ctl -M` gives `MONITOR_ALL` 1 and 0, and shows a message for another address; refused without `CAP_SNOOPING` |
 | `remove` | `REMOVE`, then `ENOENT` for it and unknown ids; events for them consumed; ids never reused |
 | `remove_while_open` | `REMOVE` while `cec-ctl -M` holds the node, then close it |
-| `orphan_reattach` | pending transmit fails at helper close; orphaned in debugfs; transmits fail; re-add within 10 s: same id and node, replay `ENABLE`/`MONITOR_ALL`/`LOG_ADDR_MASK`, still there after the grace |
+| `orphan_reattach` | pending transmit fails at daemon close; orphaned in debugfs; transmits fail; re-add within 10 s: same id and node, replay `ENABLE`/`MONITOR_ALL`/`LOG_ADDR_MASK`, still there after the grace |
 | `orphan_changed_connector`, `orphan_changed_caps` | re-add with other facts: new id, no replay, unconfigured |
 | `orphan_changed_while_open` | the replaced orphan's node still open in monitor-all mode, closed after the fresh registration |
 | `orphan_timeout` | not re-added: unregistered 10 s after close; a later add is fresh |
@@ -42,7 +42,7 @@ KASAN, lockdep, ODEBUG) or a new W/D/B/M/L taint.
 | `reattach_only_none` | `ADD_REATTACH_ONLY` with no orphan, or an attached key: `ENOENT`, nothing registered |
 | `reattach_only_mismatch` | `ADD_REATTACH_ONLY` against an orphan with a connector, other caps or connector: `ENOENT`, orphan untouched and expires |
 | `rmmod_pinned` | `rmmod` refused while the control device, `cec-ctl`, or a plain fd holds the module; succeeds after |
-| `rmmod_after_close` | `rmmod` right after the helper closes unregisters both orphans |
+| `rmmod_after_close` | `rmmod` right after the daemon closes unregisters both orphans |
 | `bad_inputs` | short reads, wrong-size writes `EINVAL`; `EAGAIN`; bad records consumed; whole records only; `EFAULT` |
 | `queue_full` | 22 re-attaches queue 66 requests: 64 kept; enabling refused while full; works after draining |
 | `cycles` | `VMTEST_CYCLES` (20) load, add, configure, remove (with an open monitor), re-attach, unload cycles |

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! [`HelperPort`]: the engine's [`CecPort`] over the helper's display registry, whose
+//! [`DaemonPort`]: the engine's [`CecPort`] over the daemon's display registry, whose
 //! [`CtlRegistrar`] registers the adapters through the control device, plus the CEC framework's
-//! requests from the module ([`HelperPort::request`]).
+//! requests from the module ([`DaemonPort::request`]).
 
 use std::cell::RefMut;
 
@@ -17,13 +17,13 @@ use crate::shared::rm::session::Session;
 use crate::shared::uapi::NVDPCEC_TX_ERROR;
 
 /// The registry, the RM session and the host, borrowed for one engine run or request.
-pub(crate) struct HelperPort<'a> {
+pub(crate) struct DaemonPort<'a> {
     pub(crate) registry: &'a mut DisplayRegistry<CtlRegistrar>,
     pub(crate) session: &'a Session<IoctlRm>,
     pub(crate) host: &'a UserHost,
 }
 
-impl HelperPort<'_> {
+impl DaemonPort<'_> {
     /// Ends the tunnelling of every adapter the registry unregistered since the last call
     /// ([`adapter_release`]: idle when the display is still there).
     fn drain_released(&mut self) {
@@ -37,7 +37,7 @@ impl HelperPort<'_> {
     /// A CEC framework request for the module's adapter `dev_id` ([`adapter_request`]). A failed
     /// transmit is answered with `NVDPCEC_TX_ERROR` at once: the module waits for its result. A
     /// failure is a warning, except a disable on a display that is gone
-    /// ([`Request::failure_level`]). An adapter the helper no longer has (unregistered meanwhile)
+    /// ([`Request::failure_level`]). An adapter the daemon no longer has (unregistered meanwhile)
     /// is skipped.
     pub(crate) fn request(&mut self, dev_id: u32, req: Request<'_>) {
         let Some(a) = self.registry.adapters().find(|a| a.dev_id == dev_id) else {
@@ -60,7 +60,7 @@ impl HelperPort<'_> {
     }
 
     /// At exit: idles every adapter whose tunnelling is enabled ([`adapter_release`] with `idle`),
-    /// removing nothing: the module keeps the adapters for a restarted helper.
+    /// removing nothing: the module keeps the adapters for a restarted daemon.
     pub(crate) fn idle_all(&mut self) {
         for a in self.registry.adapters() {
             adapter_release(self.session, a.gpu, a.display_id, &mut a.io.borrow_mut(), true, self.host);
@@ -68,7 +68,7 @@ impl HelperPort<'_> {
     }
 }
 
-impl CecPort for HelperPort<'_> {
+impl CecPort for DaemonPort<'_> {
     type Io<'b>
         = RefMut<'b, AdapterIo>
     where

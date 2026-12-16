@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! The helper's display registration (design `docs/reports/userspace-only-option.md` §1, §6):
-//! [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the helper's `CtlRegistrar`
+//! The daemon's display registration (design `docs/reports/userspace-only-option.md` §1, §6):
+//! [`DisplayRegistry`] decides, the effects sit behind [`Registrar`] (the daemon's `CtlRegistrar`
 //! over the uapi 0.3 control device; the tests' `FakeRegistrar`).
 //!
-//! The engine reports displays through its `CecPort` (the helper's `HelperPort`), which ends in
+//! The engine reports displays through its `CecPort` (the daemon's `DaemonPort`), which ends in
 //! this registry. Per scan, [`DisplayRegistry::display_seen`] runs for every CEC-capable display,
 //! then [`DisplayRegistry::scan_done`] once:
 //!
@@ -13,7 +13,7 @@
 //!   has no DRM card ([`Slot::seen`]). While it waits, `scan_done` asks for the next scan within
 //!   [`CONNECTOR_RESCAN_MS`] (the earliest deadline wins, see below).
 //! - **Re-attach without a connector:** when the wait starts, [`Registrar::reattach`] takes over
-//!   the module's orphaned adapter of the display if a stopped helper registered it without
+//!   the module's orphaned adapter of the display if a stopped daemon registered it without
 //!   connector info, so the wait does not outlast the module's orphan grace. Once only per wait;
 //!   without such an orphan the wait runs as above.
 //! - **Naming and physical address:** [`discover::adapter_name`] from the connector, the physical
@@ -30,9 +30,9 @@
 //!   While one is missing, `scan_done` asks for a scan at its deadline, so the delay holds to the
 //!   scan rather than to the next regular rescan.
 //!
-//! A closed helper's adapters are the module's: it keeps them for `NVDPCEC_ORPHAN_GRACE_MS` and
-//! re-attaches them by key when a restarted helper registers the same display again (uapi 0.3,
-//! design §4.2). The registry of a restarted helper starts empty.
+//! A closed daemon's adapters are the module's: it keeps them for `NVDPCEC_ORPHAN_GRACE_MS` and
+//! re-attaches them by key when a restarted daemon registers the same display again (uapi 0.3,
+//! design §4.2). The registry of a restarted daemon starts empty.
 //!
 //! Log messages go through [`Registrar::log`] without a trailing newline.
 
@@ -45,12 +45,12 @@ use crate::shared::edid;
 use crate::shared::engine::{AdapterId, DisplayFacts, MAX_ADAPTERS};
 use crate::shared::host::{Level, PciAddr, PhysAddr};
 
-/// The effects of registration. Helper: `CtlRegistrar` (helper/src/ctl_dev.rs). Tests:
+/// The effects of registration. Daemon: `CtlRegistrar` (daemon/src/ctl_dev.rs). Tests:
 /// FakeRegistrar.
 pub(crate) trait Registrar {
     /// A registered `/dev/cecN` with its tunnelling state.
     type Adapter;
-    /// The DRM connector showing `edid` on GPU `pci` (helper: `crate::drm::find_connector`, F23).
+    /// The DRM connector showing `edid` on GPU `pci` (daemon: `crate::drm::find_connector`, F23).
     fn find_connector(&self, pci: PciAddr, edid: &[u8]) -> Result<Connector, Lookup>;
     /// Registers the adapter, with the CEC caps derived from `cec_cap` (as drm_dp_cec_attach()).
     /// `id` is fresh for every call; `gpu` is the engine's GPU index. Err: a negative errno.
@@ -63,7 +63,7 @@ pub(crate) trait Registrar {
         conn: Option<&Connector>,
     ) -> Result<Self::Adapter, i32>;
     /// Takes over the module's orphaned adapter of this display, registered without connector
-    /// info with exactly these facts by a helper that stopped (`NVDPCEC_ADD_REATTACH_ONLY`).
+    /// info with exactly these facts by a daemon that stopped (`NVDPCEC_ADD_REATTACH_ONLY`).
     /// `Ok(None)`: no such orphan, nothing changed. Err: a negative errno.
     fn reattach(
         &mut self,
@@ -162,7 +162,7 @@ fn log_phys_addr<R: Registrar>(reg: &R, name: &[u8], pa: u16, edid: &[u8]) {
     );
 }
 
-/// The helper's displays and their adapters (module documentation).
+/// The daemon's displays and their adapters (module documentation).
 pub(crate) struct DisplayRegistry<R: Registrar> {
     reg: R,
     slots: [Option<RegSlot<R::Adapter>>; MAX_ADAPTERS],
@@ -192,7 +192,7 @@ impl<R: Registrar> DisplayRegistry<R> {
         &self.reg
     }
 
-    /// The registrar, to change (the helper: its released adapters).
+    /// The registrar, to change (the daemon: its released adapters).
     pub(crate) fn registrar_mut(&mut self) -> &mut R {
         &mut self.reg
     }
@@ -309,7 +309,7 @@ impl<R: Registrar> DisplayRegistry<R> {
     }
 
     /// Slot `i`'s connector wait starts: takes over the module's orphaned adapter of the display,
-    /// registered without connector info by a helper that stopped, under a fresh id, and logs it.
+    /// registered without connector info by a daemon that stopped, under a fresh id, and logs it.
     /// Returns whether it did; a failure other than "no such orphan" is logged.
     fn reattach(&mut self, i: usize, gpu: usize) -> bool {
         let last_id = self.next_id;

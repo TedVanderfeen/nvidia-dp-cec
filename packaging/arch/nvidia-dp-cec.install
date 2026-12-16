@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # nvidia-dp-cec scriptlet. The module itself is built and removed by Arch's
 # dkms hooks, and 95-nvidia-dp-cec-swap.hook swaps a loaded module or
-# restarts the helper after an upgrade (post_upgrade runs before both).
+# restarts the daemon after an upgrade (post_upgrade runs before both).
 
 _volume_hint() {
 	[ -e /usr/lib/systemd/user/cec-audio-control.socket ] || return 0
@@ -10,20 +10,20 @@ _volume_hint() {
 }
 
 post_install() {
-	echo "==> nvidia-dp-cec loads at boot (modules-load.d), and udev starts its helper"
-	echo "    (nvidia-dp-cec-helper.service) when the module's /dev/nvidia-dp-cec appears."
+	echo "==> nvidia-dp-cec loads at boot (modules-load.d), and udev starts its daemon"
+	echo "    (nvidia-dp-cecd.service) when the module's /dev/nvidia-dp-cec appears."
 	echo "    A loaded nvidia-dp-cec-dkms module is swapped at the end of this transaction;"
 	echo "    otherwise, to load it now: sudo modprobe nvidia_dp_cec"
 	_volume_hint
 }
 
 # The drop-in must not outlive the module: stop (removes it) and disable every
-# volume instance, then let WirePlumber drop it. The helper goes with the
+# volume instance, then let WirePlumber drop it. The daemon goes with the
 # package: it cannot work without the module's control device.
 pre_remove() {
 	/usr/lib/nvidia-dp-cec/volume.sh disable-all
 	[ -d /run/systemd/system ] || return 0
-	systemctl stop nvidia-dp-cec-helper.service 2>/dev/null || true
+	systemctl stop nvidia-dp-cecd.service 2>/dev/null || true
 }
 
 post_remove() {

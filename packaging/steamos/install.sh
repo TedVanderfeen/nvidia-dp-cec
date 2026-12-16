@@ -23,22 +23,22 @@
 # - Build: packaging/steamos/build.sh, as root, in a throwaway chroot with
 #   Valve's gcc, rust and the running kernel's headers: the module for the
 #   running kernel (signed with --sign-key/--sign-cert) and the static
-#   helper.
+#   daemon.
 # - Install: SteamOS replaces /usr on update and keeps only allowlisted /etc
 #   files; systemd units in /etc/systemd/system are kept. So everything else
 #   goes to /home/.nvidia-dp-cec (root-owned): the module per kernel release
 #   (the module of one previous kernel is kept, for the boot menu's previous
-#   SteamOS), the helper, the install logic (lib/), the TV volume drop-in
+#   SteamOS), the daemon, the install logic (lib/), the TV volume drop-in
 #   template and the installed version. The units: nvidia-dp-cec-load.service
-#   (insmods the module at boot) and nvidia-dp-cec-helper.service, both
+#   (insmods the module at boot) and nvidia-dp-cecd.service, both
 #   enabled, and, when cec-audio-control is installed,
 #   nvidia-dp-cec-volume@USER.service for the desktop user (or --user): TV
 #   volume over CEC (tracker F48), a WirePlumber drop-in that exists only
 #   while the module is loaded.
 # - Updating in place (lib/swap.sh reload-if-changed): a changed module is
-#   swapped, with cecd, cec-audio-control and the helper stopped around it
-#   (they keep /dev/cecN open, tracker F21); when only the helper changed,
-#   only the helper restarts, and /dev/cecN stays.
+#   swapped, with cecd, cec-audio-control and the daemon stopped around it
+#   (they keep /dev/cecN open, tracker F21); when only the daemon changed,
+#   only the daemon restarts, and /dev/cecN stays.
 # - It also removes what an install of the design with kernel GPU access
 #   left behind: gpu_access.env, a module of that design for another kernel,
 #   the build cache ~/.cache/nvidia-dp-cec/steamos and the podman image
@@ -227,7 +227,7 @@ build() {
 		if grep -qx 'ID=steamos' /etc/os-release 2>/dev/null; then
 			bash "$HERE/build.sh" --dry-run "${sign[@]}" "$SRCDIR" "$WORK/out"
 		fi
-		say "dry run: nothing built; the module and the helper below are what the build would make"
+		say "dry run: nothing built; the module and the daemon below are what the build would make"
 		return 0
 	fi
 	say "building $NAME $VERSION for $KVER: a few minutes"
@@ -243,7 +243,7 @@ stage() {
 	install -d "$d/bin" "$d/lib" "$d/share" "$d/modules/$KVER" "$u"
 	if [ "$DRY_RUN" = 0 ]; then
 		install -m 0644 "$out/nvidia-dp-cec.ko" "$d/modules/$KVER/nvidia-dp-cec.ko"
-		install -m 0755 "$out/nvidia-dp-cec-helper" "$d/bin/nvidia-dp-cec-helper"
+		install -m 0755 "$out/nvidia-dp-cecd" "$d/bin/nvidia-dp-cecd"
 		# the module's dependencies and pre: softdeps, which insmod does not
 		# load: the load unit modprobes them first
 		deps=$(modinfo -F depends "$out/nvidia-dp-cec.ko" | tr , ' ')
@@ -263,21 +263,21 @@ stage() {
 		-e '/^ExecStartPre=-\{0,1\}\/usr\/bin\/modprobe -a *$/d' \
 		"$PACKAGING/steamos/nvidia-dp-cec-load.service" >"$u/$LOAD_UNIT"
 	sed "s|@LIBDIR@|$DIR/lib|g" "$PACKAGING/nvidia-dp-cec-volume@.service" >"$u/nvidia-dp-cec-volume@.service"
-	# the helper lives under /home, which the unit otherwise hides: only this
+	# the daemon lives under /home, which the unit otherwise hides: only this
 	# tree is made visible, read-only
-	sed -e "s|@HELPER@|$DIR/bin/nvidia-dp-cec-helper|g" \
+	sed -e "s|@DAEMON@|$DIR/bin/nvidia-dp-cecd|g" \
 		-e "s|^ProtectHome=yes\$|ProtectHome=tmpfs\nBindReadOnlyPaths=$DIR|" \
-		"$PACKAGING/nvidia-dp-cec-helper.service" >"$u/$HELPER_UNIT"
+		"$PACKAGING/nvidia-dp-cecd.service" >"$u/$DAEMON_UNIT"
 	chmod 0644 "$u"/*.service
 	if [ "$DRY_RUN" = 1 ]; then
 		say "files it would install (as root):"
 		(cd "$STAGE" && find home etc -type f | sort | sed 's|^|    /|') >&2
-		say "    $DIR/modules/$KVER/nvidia-dp-cec.ko and $DIR/bin/nvidia-dp-cec-helper (built)"
+		say "    $DIR/modules/$KVER/nvidia-dp-cec.ko and $DIR/bin/nvidia-dp-cecd (built)"
 	fi
 }
 
 # old_module KO: KO is a build of the Rust module of the design with kernel
-# GPU access (it has the gpu_access parameter), which this helper cannot
+# GPU access (it has the gpu_access parameter), which this daemon cannot
 # drive
 old_module() {
 	modinfo -F parm "$1" 2>/dev/null | grep -q '^gpu_access:'
@@ -326,9 +326,9 @@ print_checks() {
 	cat >&2 <<EOF
 
 Check:
-  systemctl status $LOAD_UNIT $HELPER_UNIT
-  journalctl -b -u $HELPER_UNIT    # the helper: displays found, adapters registered
-  journalctl -k -g $MODNAME              # the module: helper attached, /dev/cecN registered
+  systemctl status $LOAD_UNIT $DAEMON_UNIT
+  journalctl -b -u $DAEMON_UNIT     # the daemon: displays found, adapters registered
+  journalctl -k -g $MODNAME              # the module: daemon attached, /dev/cecN registered
   cec-ctl -d0                                 # /dev/cec0: name, DRM connector, physical address
 EOF
 }
@@ -342,7 +342,7 @@ install_all() {
 	LIB=$STAGE$DIR/lib
 	need_root
 	# 1. the files: bin, lib and share replace the old ones whole, so no file
-	#    of an older layout stays; the running helper keeps its deleted binary
+	#    of an older layout stays; the running daemon keeps its deleted binary
 	#    until swap.sh restarts it
 	priv install -d -m 0755 -o root -g root "$DIR"
 	remove "$DIR/bin" "$DIR/lib" "$DIR/share"
@@ -350,9 +350,9 @@ install_all() {
 	priv install -m 0644 -o root -g root "$STAGE$UNITS"/*.service "$UNITS/"
 	remove_old_layout
 	prune_modules
-	# 2. the units: load and helper always
+	# 2. the units: load and daemon always
 	priv systemctl daemon-reload
-	priv systemctl enable "$LOAD_UNIT" "$HELPER_UNIT"
+	priv systemctl enable "$LOAD_UNIT" "$DAEMON_UNIT"
 	# 3. TV volume (tracker F48): one instance, for the desktop user
 	if [ ! -e "$CEC_AUDIO_SOCKET" ]; then
 		say "no cec-audio-control ($CEC_AUDIO_SOCKET): no TV volume drop-in"
@@ -370,7 +370,7 @@ install_all() {
 		priv systemctl enable "$volume_unit"
 	fi
 	# 4. a loaded module: swap it if it changed, else restart a replaced
-	#    helper; otherwise load it. Then start what is not running yet (a
+	#    daemon; otherwise load it. Then start what is not running yet (a
 	#    no-op for what is).
 	if [ -d /sys/module/$MODNAME ]; then
 		[ "$DRY_RUN" = 0 ] || say "dry run: the module is not built, so this shows what a changed module gets"
@@ -378,8 +378,8 @@ install_all() {
 	else
 		lib_run swap.sh reload
 	fi
-	priv systemctl start "$HELPER_UNIT" ${volume_unit:+"$volume_unit"} ||
-		say "warning: could not start $HELPER_UNIT ${volume_unit}: see journalctl -u $HELPER_UNIT"
+	priv systemctl start "$DAEMON_UNIT" ${volume_unit:+"$volume_unit"} ||
+		say "warning: could not start $DAEMON_UNIT ${volume_unit}: see journalctl -u $DAEMON_UNIT"
 	finish "installed $NAME $VERSION for $KVER"
 	[ "$DRY_RUN" = 1 ] || print_checks
 }
@@ -393,8 +393,9 @@ uninstall_all() {
 	lib_run swap.sh unload
 	lib_run volume.sh disable-all
 	# the volume template's instances went with disable-all; systemctl
-	# refuses to stop a template
-	for f in "$UNITS"/nvidia-dp-cec-*.service; do
+	# refuses to stop a template. nvidia-dp-cec-*.service misses the
+	# daemon's unit.
+	for f in "$UNITS"/nvidia-dp-cec-*.service "$UNITS/$DAEMON_UNIT"; do
 		[ -e "$f" ] || continue
 		files+=("$f")
 		case $f in

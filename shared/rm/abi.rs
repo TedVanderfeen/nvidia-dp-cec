@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
 //! NVIDIA Resource Manager ABI of the RM calls (tracker F3, F17, AGENTS.md rule 4), which the
-//! helper makes through the `/dev/nvidiactl` ioctls. Until tag `rust-kmod-final` the kernel
+//! daemon makes through the `/dev/nvidiactl` ioctls. Until tag `rust-kmod-final` the kernel
 //! module's in-kernel ops used it too.
 //!
 //! Declarations mirror NVIDIA open-gpu-kernel-modules (MIT); paths are relative to that tree.
-//! The helper's ioctl-only ABI (`NV_ESC_*`, card info, OS events) is in the helper.
+//! The daemon's ioctl-only ABI (`NV_ESC_*`, card info, OS events) is in the daemon.
 //!
 //! Verified tags. At each, a C probe compiled against that tag's own headers printed
 //! `sizeof`/`offsetof` of every struct and field below and the value of every constant, and the

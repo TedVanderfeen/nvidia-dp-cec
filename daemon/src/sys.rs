@@ -2,7 +2,7 @@
 
 //! The FFI the standard library lacks (design `docs/reports/oo-design-76859d7.md` §8.3, Decision
 //! 2 = A: no external crates): `ioctl`, `poll`, `sigaction`, `geteuid`, `getrusage`,
-//! `clock_gettime`. The only `extern "C"` block of the helper.
+//! `clock_gettime`. The only `extern "C"` block of the daemon.
 //!
 //! Layouts and constants are those of x86_64 and aarch64 Linux, identical under glibc and musl
 //! (the `offset_of!` assertions below; the C `offsetof` print of every field from `cc` and from

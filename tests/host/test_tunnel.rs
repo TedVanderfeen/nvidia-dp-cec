@@ -278,7 +278,7 @@ fn probe_without_tunneling_reads_only_the_capability() {
 
 #[test]
 fn probe_full_reads_caps_and_ident_without_tunneling() {
-    // the helper's `probe` command shows every display
+    // the daemon's `probe` command shows every display
     let mut f = ch7218_like();
     f.set(DP_CEC_TUNNELING_CAPABILITY, 0);
     let p = probe(&mut f, true).unwrap();

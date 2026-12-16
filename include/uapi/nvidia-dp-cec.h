@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: (GPL-2.0 WITH Linux-syscall-note) OR MIT */
 /*
- * Interface between nvidia-dp-cec.ko and nvidia-dp-cec-helper, alpha 0.3.
+ * Interface between nvidia-dp-cec.ko and nvidia-dp-cecd, alpha 0.3.
  * Mirrored in shared/uapi.rs; any change bumps the version.
  *
  * NVDPCEC_UAPI_VERSION is (major << 16) | minor. While major is 0 the
@@ -8,8 +8,8 @@
  * same major is compatible and a higher minor only adds things.
  *
  * The module creates /dev/nvidia-dp-cec (root only, one opener at a time) and
- * registers the CEC adapters the helper asks for; the helper does all RM
- * access, display discovery and registration policy. The helper:
+ * registers the CEC adapters the daemon asks for; the daemon does all RM
+ * access, display discovery and registration policy. The daemon:
  *   1. NVDPCEC_IOC_HELLO with NVDPCEC_UAPI_VERSION. Any other call first fails
  *      with EPROTO, another version (0.x: anything but an exact match) with
  *      EPROTONOSUPPORT.
@@ -17,11 +17,11 @@
  *      the sink's EDID changes, NVDPCEC_IOC_REMOVE_ADAPTER when it gives the
  *      adapter up.
  *   3. read() returns whole struct nvdpcec_request records (CEC framework ->
- *      helper); poll() signals EPOLLIN while one is queued.
- *   4. write() takes whole struct nvdpcec_event records (helper -> CEC
+ *      daemon); poll() signals EPOLLIN while one is queued.
+ *   4. write() takes whole struct nvdpcec_event records (daemon -> CEC
  *      framework). A record for an id the module doesn't know is skipped.
  *
- * When the helper closes the device, its adapters are orphaned and
+ * When the daemon closes the device, its adapters are orphaned and
  * unregistered NVDPCEC_ORPHAN_GRACE_MS later. ADD_ADAPTER with an orphaned
  * adapter's key and equal caps, flags, drm_card_no, drm_connector_id and PCI
  * address re-attaches it: same id, same /dev/cecN, followed by the CEC
@@ -43,7 +43,7 @@
 #define NVDPCEC_UAPI_VERSION_MINOR 3
 #define NVDPCEC_UAPI_VERSION ((NVDPCEC_UAPI_VERSION_MAJOR << 16) | NVDPCEC_UAPI_VERSION_MINOR)
 #define NVDPCEC_DEVICE_NAME "nvidia-dp-cec"
-#define NVDPCEC_ORPHAN_GRACE_MS 10000   /* > the helper unit's RestartSec=5 plus start-up */
+#define NVDPCEC_ORPHAN_GRACE_MS 10000   /* > the daemon unit's RestartSec=5 plus start-up */
 #define NVDPCEC_MAX_MSG 16              /* CEC message length limit */
 #define NVDPCEC_PHYS_ADDR_INVALID 0xffff
 #define NVDPCEC_KEY_LEN 64
@@ -63,7 +63,7 @@ struct nvdpcec_hello {                  /* 4 bytes */
 /*
  * Re-attach an orphan with exactly these facts (HAS_CONNECTOR included, this
  * bit excluded), or fail with ENOENT; never registers or removes. For a
- * restarted helper that can't find a display's DRM connector yet.
+ * restarted daemon that can't find a display's DRM connector yet.
  */
 #define NVDPCEC_ADD_REATTACH_ONLY (1u << 1)
 
@@ -114,7 +114,7 @@ struct nvdpcec_phys_addr {              /* 8 bytes; ENOENT for an unknown id */
 #define NVDPCEC_IOC_SET_PHYS_ADDR  _IOW(NVDPCEC_IOC_MAGIC, 0x09, struct nvdpcec_phys_addr)
 
 /*
- * read(): CEC framework -> helper. A TRANSMIT is answered with exactly one
+ * read(): CEC framework -> daemon. A TRANSMIT is answered with exactly one
  * NVDPCEC_EVT_TX_DONE.
  */
 enum nvdpcec_request_type {
@@ -135,7 +135,7 @@ struct nvdpcec_request {                /* 32 bytes */
 };
 
 /*
- * write(): helper -> CEC framework. A TX_DONE with no transmit pending is
+ * write(): daemon -> CEC framework. A TX_DONE with no transmit pending is
  * ignored.
  */
 enum nvdpcec_event_type {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! The helper's platform services (`shared::host`): the monotonic clock since start,
+//! The daemon's platform services (`shared::host`): the monotonic clock since start,
 //! `thread::sleep`, and stderr logging: `error: `, `warning: `, no prefix for information,
 //! `debug: ` only with `-v`.
 
@@ -39,7 +39,7 @@ pub(crate) fn log(level: Level, msg: fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr().lock(), "{prefix}{msg}");
 }
 
-/// `Clock` + `Host` of the helper. A copy shares the clock.
+/// `Clock` + `Host` of the daemon. A copy shares the clock.
 #[derive(Clone, Copy)]
 pub(crate) struct UserHost {
     t0: Instant,

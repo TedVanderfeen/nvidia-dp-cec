@@ -180,7 +180,7 @@ fn failed_gpu_listing_is_logged_once_per_run_of_failures() {
 
 #[test]
 fn a_stop_during_open_gpu_logs_nothing_and_tries_no_further_gpu() {
-    // The helper's wait for /dev/nvidiaN ended by SIGTERM: open_gpu answers -EINTR.
+    // The daemon's wait for /dev/nvidiaN ended by SIGTERM: open_gpu answers -EINTR.
     let host = FakeHost::new();
     let rm = FakeRm::new(620, vec![FakeGpu::new(0x100, 0, 1), FakeGpu::new(0x200, 1, 2)]);
     rm.with(|s| {

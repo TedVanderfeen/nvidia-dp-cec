@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! `nvidia-dp-cec-helper`: NVIDIA RM access, display discovery, CEC tunnelling and CEC adapter
+//! `nvidia-dp-cecd`: NVIDIA RM access, display discovery, CEC tunnelling and CEC adapter
 //! registration for nvidia-dp-cec.ko, which only creates the adapters and passes CEC requests
 //! through (design `docs/reports/userspace-only-option.md` §1), plus read-only and debug
 //! commands.
@@ -15,8 +15,8 @@
 //! start or bad usage.
 //!
 //! The engine, RM display logic, AUX and tunnelling come from `shared/` (D23), included as
-//! source. The helper is the only user of `shared/`, so an unused item, in `shared/` or in the
-//! helper's own files, is an error in every helper build (`make`, `make static`).
+//! source. The daemon is the only user of `shared/`, so an unused item, in `shared/` or in the
+//! daemon's own files, is an error in every daemon build (`make`, `make static`).
 
 #![deny(dead_code)]
 
@@ -49,7 +49,7 @@ use shared::host::{Host, Level};
 use shared::rm::session::Session;
 
 const USAGE: &str = "\
-Usage: nvidia-dp-cec-helper [-v] [COMMAND]
+Usage: nvidia-dp-cecd [-v] [COMMAND]
 
 Commands:
   probe   List connected DisplayPort displays and their CEC tunneling
@@ -99,7 +99,7 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
             match value.and_then(|v| v.parse().ok()) {
                 Some(s) => unregister_delay = Some(s),
                 None => {
-                    eprintln!("nvidia-dp-cec-helper: --unregister-delay needs a number of seconds");
+                    eprintln!("nvidia-dp-cecd: --unregister-delay needs a number of seconds");
                     return usage_error();
                 }
             }
@@ -112,7 +112,7 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
                         return 0;
                     }
                     _ => {
-                        eprintln!("nvidia-dp-cec-helper: invalid option -- '{c}'");
+                        eprintln!("nvidia-dp-cecd: invalid option -- '{c}'");
                         return usage_error();
                     }
                 }
@@ -126,7 +126,7 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
     let rest: Vec<&str> = words.collect();
     let host = UserHost::new();
     if unregister_delay.is_some() && cmd != "run" {
-        eprintln!("nvidia-dp-cec-helper: --unregister-delay is an option of run");
+        eprintln!("nvidia-dp-cecd: --unregister-delay is an option of run");
         return usage_error();
     }
     match (cmd, rest.as_slice()) {

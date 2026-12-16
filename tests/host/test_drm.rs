@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The sysfs DRM connector lookup (`helper/src/drm.rs`, design §2.3) over temporary
+//! The sysfs DRM connector lookup (`daemon/src/drm.rs`, design §2.3) over temporary
 //! `/sys/class/drm` trees: the match, each `Lookup` reason, `NoConnectorId` included.
 
 use std::fs;

@@ -34,7 +34,7 @@
 //! - After a system resume ([`Pump::on_resume`]) the next run scans, polls
 //!   and checks, as the first one does.
 //!
-//! One pump serves all adapters (as the helper's single loop does). Usage, from
+//! One pump serves all adapters (as the daemon's single loop does). Usage, from
 //! one work item that is never run concurrently with itself:
 //!
 //! ```ignore
@@ -327,9 +327,9 @@ impl IrqLog {
     }
 
     /// A DP IRQ of GPU index `gpu` for `display_id`, at `now`: display 0
-    /// names every display of that GPU (the helper's OS events name the GPU
+    /// names every display of that GPU (the daemon's OS events name the GPU
     /// but no display, design §9), a GPU index beyond [`MAX_GPUS`] (the
-    /// helper's `usize::MAX`: an event whose GPU is unknown) every display of
+    /// daemon's `usize::MAX`: an event whose GPU is unknown) every display of
     /// every GPU. Returns when the pump work has to run for it
     /// ([`IRQ_COALESCE_MS`] later).
     pub(crate) fn record(&self, gpu: usize, display_id: u32, now: u64) -> u64 {

@@ -5,18 +5,18 @@ Requirements (kernel, NVIDIA driver, adapter, toolchain) are in the
 by hand: [`development.md`](development.md).
 
 Every install has the same parts: the kernel module `nvidia-dp-cec.ko`,
-loaded at boot, and `nvidia-dp-cec-helper.service`, which runs the helper
+loaded at boot, and `nvidia-dp-cecd.service`, which runs the daemon
 once the module's `/dev/nvidia-dp-cec` exists.
 
 ## Check your adapter
 
-Many DisplayPort→HDMI adapters don't pass CEC through. The helper's `probe`
+Many DisplayPort→HDMI adapters don't pass CEC through. The daemon's `probe`
 command reports, read-only, whether yours does; it needs root, because RM's
 AUX control, `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, is privileged:
 
 ```bash
 make
-sudo ./build/nvidia-dp-cec-helper probe
+sudo ./build/nvidia-dp-cecd probe
 ```
 
 ```
@@ -72,27 +72,27 @@ every update, and keeps only an allowlist of `/etc`. The script:
    installs `gcc`, `make`, `pahole`, `rust` and `rust-musl` from Valve's own
    repositories, plus the `linux-neptune-*-headers` package of the running
    kernel from Valve's mirror. It builds the module for the running kernel
-   and a static helper there, signs the module when given a key, and undoes
+   and a static daemon there, signs the module when given a key, and undoes
    every mount afterwards; nothing of the chroot reaches the disk. A failed
    build leaves its log in `/tmp/nvidia-dp-cec-build.log`;
 3. installs under `/home/.nvidia-dp-cec` (root-owned; survives OS updates):
    `modules/<kernel release>/nvidia-dp-cec.ko` (the module of one previous
    kernel is kept, for the boot menu's previous SteamOS version),
-   `bin/nvidia-dp-cec-helper`, `lib/` (the install scripts), `share/` (the
+   `bin/nvidia-dp-cecd`, `lib/` (the install scripts), `share/` (the
    volume drop-in template) and `version` (the installed version: the
    downloaded ref and its commit, or the checkout's `r<commits>.<hash>`,
    with `-dirty` for local changes);
 4. installs three units in `/etc/systemd/system`:
    `nvidia-dp-cec-load.service` (loads the module at boot with `insmod`),
-   `nvidia-dp-cec-helper.service` (the helper; only `/home/.nvidia-dp-cec`
+   `nvidia-dp-cecd.service` (the daemon; only `/home/.nvidia-dp-cec`
    of `/home` is visible to it, read-only) and
    `nvidia-dp-cec-volume@.service` ([TV volume](#tv-volume)). It enables
    the first two, and `nvidia-dp-cec-volume@deck.service` when
    cec-audio-control is installed;
 5. loads the module if none is loaded. If an older build is loaded, it swaps
-   it, stopping the helper, cecd and cec-audio-control while it does
-   (they keep `/dev/cecN` open) and starting them again. If only the helper
-   changed, it restarts only the helper; `/dev/cecN` stays and cecd notices
+   it, stopping the daemon, cecd and cec-audio-control while it does
+   (they keep `/dev/cecN` open) and starting them again. If only the daemon
+   changed, it restarts only the daemon; `/dev/cecN` stays and cecd notices
    nothing.
 
 It ends with `installed nvidia-dp-cec <version> for <kernel>` and the
@@ -111,7 +111,7 @@ with `podman image prune`.
 
 **After a SteamOS update that brings a new kernel, run the script again.**
 Until then the module does not load (`systemctl status nvidia-dp-cec-load`
-shows a failed assertion), the helper's unit is skipped, CEC is off, and
+shows a failed assertion), the daemon's unit is skipped, CEC is off, and
 `nvidia-dp-cec-volume@deck` writes no WirePlumber drop-in, so the volume
 stays on the PC's HDMI output. The SteamOS update does not run the script.
 
@@ -136,18 +136,15 @@ It builds one package, `nvidia-dp-cec`:
 |---|---|
 |The module's source for DKMS, which builds it for every installed kernel with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, and again on every kernel update|`/usr/src/nvidia-dp-cec-<version>/`|
 |Loading at boot|`/usr/lib/modules-load.d/nvidia-dp-cec.conf`|
-|The helper, dynamically linked|`/usr/bin/nvidia-dp-cec-helper`|
-|`nvidia-dp-cec-helper.service`, started by a udev rule when the module creates `/dev/nvidia-dp-cec`|`/usr/lib/systemd/system/`, `/usr/lib/udev/rules.d/90-nvidia-dp-cec-helper.rules`|
+|The daemon, dynamically linked|`/usr/bin/nvidia-dp-cecd`|
+|`nvidia-dp-cecd.service`, started by a udev rule when the module creates `/dev/nvidia-dp-cec`|`/usr/lib/systemd/system/`, `/usr/lib/udev/rules.d/90-nvidia-dp-cecd.rules`|
 |`nvidia-dp-cec-volume@.service` and its drop-in template ([TV volume](#tv-volume))|`/usr/lib/systemd/system/`, `/usr/share/nvidia-dp-cec/`|
 |The install scripts and the pacman hook `95-nvidia-dp-cec-swap.hook`|`/usr/lib/nvidia-dp-cec/`, `/usr/share/libalpm/hooks/`|
 
-It replaces the packages `nvidia-dp-cec-dkms` and `nvidia-dp-cec-helper` in
-the same transaction.
-
 **To update,** `git pull`, then `makepkg -si`. When the module is loaded and
 the new build changed it, `95-nvidia-dp-cec-swap.hook` swaps it in place,
-stopping cecd, cec-audio-control and the helper while it does and starting
-them again. When only the helper changed, the hook restarts only the helper,
+stopping cecd, cec-audio-control and the daemon while it does and starting
+them again. When only the daemon changed, the hook restarts only the daemon,
 and `/dev/cecN` stays. By hand:
 `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`.
 
@@ -277,11 +274,11 @@ signature too.
 ## Uninstalling
 
 - **SteamOS:** `bash install.sh --uninstall` (`--dry-run` shows what it
-  would do). It stops cecd, cec-audio-control and the helper, unloads the
+  would do). It stops cecd, cec-audio-control and the daemon, unloads the
   module, disables the volume instances (removing the drop-in) and the
   units, deletes `/home/.nvidia-dp-cec` and the units in
   `/etc/systemd/system`, and starts cecd again.
-- **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops the helper, disables
+- **Arch:** `sudo pacman -R nvidia-dp-cec`. It stops the daemon, disables
   the volume instances (removing the drop-in), and DKMS removes the built
   modules. The loaded module stays until reboot or
   `sudo modprobe -r nvidia_dp_cec`.
@@ -291,9 +288,9 @@ signature too.
 Where to look:
 
 ```bash
-systemctl status nvidia-dp-cec-helper          # is the helper running?
-journalctl -b -u nvidia-dp-cec-helper          # the helper: driver, displays, adapters, errors
-journalctl -k -g nvidia_dp_cec                 # the module: helper attached, /dev/cecN registered and unregistered
+systemctl status nvidia-dp-cecd                # is the daemon running?
+journalctl -b -u nvidia-dp-cecd                # the daemon: driver, displays, adapters, errors
+journalctl -k -g nvidia_dp_cec                 # the module: daemon attached, /dev/cecN registered and unregistered
 cec-ctl -d0                                    # /dev/cec0: name NVIDIA DP-1, DRM connector, physical address
 sudo cat /sys/kernel/debug/cec/cec0/status     # drivers/media/cec's status of /dev/cec0, then the adapter chip (OUI, ID, HW and FW revision), its key and whether it is orphaned
 systemctl status nvidia-dp-cec-load            # SteamOS: loading at boot
@@ -301,10 +298,10 @@ systemctl status 'nvidia-dp-cec-volume@*'      # TV volume drop-in
 dkms status nvidia-dp-cec                      # Arch: built for which kernels
 ```
 
-A working start looks like this. The helper:
+A working start looks like this. The daemon:
 
 ```
-nvidia-dp-cec helper running (NVIDIA driver 620.85.02, interface 0.3, unregister delay 5 s)
+nvidia-dp-cecd running (NVIDIA driver 620.85.02, interface 0.3, unregister delay 5 s)
 NVIDIA DP-1: GPU 0000:01:00.0 display 0x200, DRM card0 connector 1147
 NVIDIA DP-1: physical address 2.0.0.0 (TCL)
 ```
@@ -312,19 +309,19 @@ NVIDIA DP-1: physical address 2.0.0.0 (TCL)
 The module:
 
 ```
-nvidia_dp_cec: helper attached (interface 0.3)
+nvidia_dp_cec: daemon attached (interface 0.3)
 nvidia_dp_cec: cec0: registered 0000:01:00.0/dp-0x00000200 (id 1)
 ```
 
-Helper lines about an adapter's registration begin with its name
+Daemon lines about an adapter's registration begin with its name
 (`NVIDIA DP-1:`); lines about its tunneling registers and polling begin with
 its GPU and display, `GPU 0000:01:00.0 display 0x200:` (for example
 `… adapter lost its CEC state, re-armed`). Warnings start with `warning:`,
 errors with `error:`. `-v` adds `debug:` lines (see
 [Debug logging](#debug-logging)).
 
-When the helper stops, the module logs `helper closed the control device;
-1 adapter(s) orphaned, unregistered in 10000 ms unless re-added`; a helper
+When the daemon stops, the module logs `daemon closed the control device;
+1 adapter(s) orphaned, unregistered in 10000 ms unless re-added`; a daemon
 that starts within that time takes the adapter over (`cec0: re-attached …`),
 and the same `/dev/cecN` keeps its configuration.
 
@@ -333,45 +330,45 @@ Common failures:
 |Symptom|Cause and fix|
 |---|---|
 |SteamOS: `nvidia-dp-cec-load` failed its assertion|A new kernel from a SteamOS update: run the install script again|
-|The helper's unit is inactive with `ConditionPathExists=/dev/nvidia-dp-cec` unmet|The module isn't loaded. SteamOS: `systemctl status nvidia-dp-cec-load`. Arch: `sudo modprobe nvidia_dp_cec` (udev then starts the helper); `dkms status nvidia-dp-cec` shows whether it was built for the running kernel|
+|The daemon's unit is inactive with `ConditionPathExists=/dev/nvidia-dp-cec` unmet|The module isn't loaded. SteamOS: `systemctl status nvidia-dp-cec-load`. Arch: `sudo modprobe nvidia_dp_cec` (udev then starts the daemon); `dkms status nvidia-dp-cec` shows whether it was built for the running kernel|
 |The module refuses to load for its signature|See [Secure Boot](#secure-boot)|
-|At boot the helper logs `/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes`|Normal: the helper started before the NVIDIA driver created its device nodes, and goes on once they appear|
-|The helper exits with status 2 and systemd restarts it every 5 s|`error: /dev/nvidiactl: No such file or directory (os error 2)` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display`: no GPU with a display yet. `NVIDIA driver … is too old: 535 or newer is required`. `/dev/nvidia-dp-cec: … (is nvidia-dp-cec.ko loaded?)`: the module isn't loaded|
-|The kernel logs `helper speaks interface X.Y, module speaks 0.3`, and the helper `module rejected interface 0.3: …`|The loaded module and the helper come from different builds. Arch: `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`, or reboot. SteamOS: run the install script again|
-|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or the helper isn't running (`systemctl status nvidia-dp-cec-helper`)|
+|At boot the daemon logs `/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes`|Normal: the daemon started before the NVIDIA driver created its device nodes, and goes on once they appear|
+|The daemon exits with status 2 and systemd restarts it every 5 s|`error: /dev/nvidiactl: No such file or directory (os error 2)` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display`: no GPU with a display yet. `NVIDIA driver … is too old: 535 or newer is required`. `/dev/nvidia-dp-cec: … (is nvidia-dp-cec.ko loaded?)`: the module isn't loaded|
+|The kernel logs `daemon speaks interface X.Y, module speaks 0.3`, and the daemon `module rejected interface 0.3: …`|The loaded module and the daemon come from different builds. Arch: `sudo /usr/lib/nvidia-dp-cec/swap.sh reload-if-changed`, or reboot. SteamOS: run the install script again|
+|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or the daemon isn't running (`systemctl status nvidia-dp-cecd`)|
 |`/dev/cecN` without DRM connector info, so cecd ignores it|A new display waits 10 s for nvidia-drm to show its EDID, then registers without the connector and registers again once the connector appears. `probe`'s `DRM connector:` line says why none is found. Kernels before 6.5 have no `connector_id` in sysfs, so `/dev/cecN` never has connector info there|
-|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open, or the helper holds `/dev/nvidia-dp-cec`: stop them first (the install script and `95-nvidia-dp-cec-swap.hook` do this)|
+|`rmmod` says the module is in use|cecd or cec-audio-control holds `/dev/cecN` open, or the daemon holds `/dev/nvidia-dp-cec`: stop them first (the install script and `95-nvidia-dp-cec-swap.hook` do this)|
 |No "TV volume" in Steam|The volume instance isn't enabled, or the module wasn't loaded at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
 |The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
-|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the helper gives up its adapter 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
+|`/dev/cecN` goes away and comes back when the TV goes into standby, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the daemon gives up its adapter 5 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
 |`cec-ctl -M` shows only messages to and from this PC|See [Monitor-all started on a configured adapter](#monitor-all-started-on-a-configured-adapter)|
 
 ### Keeping `/dev/cecN` while the display is gone
 
-The helper's `run --unregister-delay SECONDS` sets how long `/dev/cecN`
+The daemon's `run --unregister-delay SECONDS` sets how long `/dev/cecN`
 stays registered after RM last reported its display connected: 5 by default,
 0 to unregister at the next scan, 1000 or more never to unregister (the
 meaning of `drm_dp_cec_unregister_delay` in `drm_dp_cec.c`). While the
 display is gone, `/dev/cecN` has no physical address, and the kernel's CEC
 core (`drivers/media/cec`) refuses to transmit on it until the display is
-back. The helper's start line shows the value in use
+back. The daemon's start line shows the value in use
 (`unregister delay 5 s`, or `never`).
 
-- **Arch:** a drop-in for the helper's unit:
+- **Arch:** a drop-in for the daemon's unit:
 
   ```bash
-  sudo systemctl edit nvidia-dp-cec-helper.service
+  sudo systemctl edit nvidia-dp-cecd.service
   ```
 
   ```ini
   [Service]
   ExecStart=
-  ExecStart=/usr/bin/nvidia-dp-cec-helper run --unregister-delay 1000
+  ExecStart=/usr/bin/nvidia-dp-cecd run --unregister-delay 1000
   ```
 
-  Then `sudo systemctl restart nvidia-dp-cec-helper`; `/dev/cecN` stays
+  Then `sudo systemctl restart nvidia-dp-cecd`; `/dev/cecN` stays
   across the restart.
-- **SteamOS:** not configurable; the helper always uses the 5 s default.
+- **SteamOS:** not configurable; the daemon always uses the 5 s default.
 
 ### Monitor-all started on a configured adapter
 
@@ -402,13 +399,13 @@ appears only while the TV is on.
 
 ### Debug logging
 
-For a while, run the helper with `-v` through a drop-in (the SteamOS path is
-`/home/.nvidia-dp-cec/bin/nvidia-dp-cec-helper`):
+For a while, run the daemon with `-v` through a drop-in (the SteamOS path is
+`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`):
 
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/bin/nvidia-dp-cec-helper -v run
+ExecStart=/usr/bin/nvidia-dp-cecd -v run
 ```
 
 It logs tunneling and monitor-all on and off, the logical-address mask,
@@ -422,10 +419,10 @@ A working install needs:
 - the module built for each kernel: Linux 5.11 or newer with
   `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, and that kernel's headers
   (DKMS fits);
-- the helper (Rust 1.82 or newer; `make static` builds a single static
+- the daemon (Rust 1.82 or newer; `make static` builds a single static
   binary that runs on any distribution);
-- `packaging/nvidia-dp-cec-helper.service`, with the helper's path filled in
-  for `@HELPER@`, started once the module is loaded.
+- `packaging/nvidia-dp-cecd.service`, with the daemon's path filled in
+  for `@DAEMON@`, started once the module is loaded.
 
 Only SteamOS and Arch have an install path. Other distributions, including
 the DKMS-based ones, are not supported yet. Building by hand:

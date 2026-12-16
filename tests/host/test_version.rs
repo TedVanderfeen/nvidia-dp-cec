@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The driver version in `/proc/driver/nvidia/version` (`helper/src/version.rs`). The system
+//! The driver version in `/proc/driver/nvidia/version` (`daemon/src/version.rs`). The system
 //! control ids its major selects (F64) are `test_rm_gpu.rs`'s.
 
 use crate::version::driver_version;

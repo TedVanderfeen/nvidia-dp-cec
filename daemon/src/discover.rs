@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 
-//! Adapter bookkeeping of the helper's display registration: the adapter name
+//! Adapter bookkeeping of the daemon's display registration: the adapter name
 //! and physical address, when an adapter is registered relative to its DRM
 //! connector ([`Slot::seen`]), when an adapter whose display went away is
 //! unregistered (`drm_dp_cec.c` `drm_dp_cec_unset_edid()`, [`Slot::missing`]),
@@ -19,8 +19,8 @@
 //! - a new display's adapter waits up to [`CONNECTOR_WAIT_MS`] for a DRM
 //!   connector with its EDID (the scan runs every [`CONNECTOR_RESCAN_MS`]
 //!   meanwhile), then is registered without connector info;
-//! - except when the module still holds the adapter a stopped helper
-//!   registered without connector info: when the wait starts, the helper
+//! - except when the module still holds the adapter a stopped daemon
+//!   registered without connector info: when the wait starts, the daemon
 //!   takes that one over at once ([`Action::TryReattach`], uapi
 //!   `NVDPCEC_ADD_REATTACH_ONLY`), because the module's orphan grace is no
 //!   longer than the wait;
@@ -91,7 +91,7 @@ impl Write for SliceBuf<'_> {
     }
 }
 
-/// The adapter name the helper registers: `"NVIDIA <connector>"` (connector
+/// The adapter name the daemon registers: `"NVIDIA <connector>"` (connector
 /// name cut to 20 bytes) when the DRM connector is known, else
 /// `"NVIDIA DP 0x<display id>"`. `connector` is the connector name such as
 /// `b"DP-1"`, up to its first NUL. Returns a NUL-terminated buffer.
@@ -158,7 +158,7 @@ pub(crate) fn adapter_status(d: &DisplayFacts, out: &mut [u8]) -> usize {
 
 /// The uapi 0.3 key of a display's adapter: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI
 /// address, RM display id), NUL-terminated. The module re-attaches a closed
-/// helper's adapter by it.
+/// daemon's adapter by it.
 pub(crate) fn adapter_key(d: &DisplayFacts) -> [u8; NVDPCEC_KEY_LEN] {
     let mut key = [0; NVDPCEC_KEY_LEN];
     // One byte stays free for the NUL; the key is 26 bytes.

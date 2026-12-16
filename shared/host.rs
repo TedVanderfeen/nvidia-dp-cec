@@ -7,11 +7,11 @@
 //! - [`PciAddr`] (`0000:01:00.0`) and [`PhysAddr`] (`2.0.0.0`), with their `Display` forms.
 //!
 //! The DRM connector lookup is not a platform service: it is the display registry's
-//! (`helper/src/registry.rs`, `Registrar::find_connector`).
+//! (`daemon/src/registry.rs`, `Registrar::find_connector`).
 
 use core::fmt;
 
-/// Monotonic time and sleeping. Kernel: `Instant<Monotonic>` since load, `fsleep`. Helper: the
+/// Monotonic time and sleeping. Kernel: `Instant<Monotonic>` since load, `fsleep`. Daemon: the
 /// standard library's `Instant` since start and `thread::sleep`. Tests: a settable clock that
 /// records sleeps.
 pub(crate) trait Clock {
@@ -24,20 +24,20 @@ pub(crate) trait Clock {
 /// Severity of a log message, most severe first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
-    /// Kernel `pr_err!`; helper `error: `.
-    // Only the helper's own code logs at this level; the shared code the module runs does not,
+    /// Kernel `pr_err!`; daemon `error: `.
+    // Only the daemon's own code logs at this level; the shared code the module runs does not,
     // so the module's dead-code check would flag it.
     #[allow(dead_code)]
     Err,
-    /// Kernel `pr_warn!`; helper `warning: `.
+    /// Kernel `pr_warn!`; daemon `warning: `.
     Warn,
-    /// Kernel `pr_info!`; helper without prefix.
+    /// Kernel `pr_info!`; daemon without prefix.
     Info,
-    /// Kernel `pr_debug!`; helper `debug: `, only with `-v`.
+    /// Kernel `pr_debug!`; daemon `debug: `, only with `-v`.
     Debug,
 }
 
-/// Logging for the shared code. Kernel: `pr_*!`. Helper: stderr (`error: `, `warning: `, ``,
+/// Logging for the shared code. Kernel: `pr_*!`. Daemon: stderr (`error: `, `warning: `, ``,
 /// `debug: `). Tests: a capturing log.
 pub(crate) trait Host: Clock {
     /// One message, without a trailing newline.
@@ -46,7 +46,7 @@ pub(crate) trait Host: Clock {
     fn log_enabled(&self, level: Level) -> bool;
 }
 
-/// PCI address of a GPU, as the helper's DRM connector lookup matches it (the `device` link of
+/// PCI address of a GPU, as the daemon's DRM connector lookup matches it (the `device` link of
 /// `/sys/class/drm/cardN`) and as uapi 0.3's `struct nvdpcec_adapter_add` carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PciAddr {

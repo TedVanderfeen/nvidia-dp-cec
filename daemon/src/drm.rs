@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The DRM connector that shows a display, found through sysfs (design
-//! `docs/reports/userspace-only-option.md` §2.3, the pre-D18 helper's `src/drm.c`): the cards
+//! `docs/reports/userspace-only-option.md` §2.3, the pre-D18 C helper's `src/drm.c`): the cards
 //! `cardN` whose `device` link names the GPU's PCI address, their connectors `cardN-<type>-<index>`
 //! whose `edid` equals RM's EDID byte for byte, and that connector's `connector_id` (a sysfs
 //! attribute since Linux 6.5). The CEC adapter needs the connector at registration

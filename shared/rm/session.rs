@@ -38,7 +38,7 @@ pub(crate) struct Attach {
 pub(crate) struct Session<R: RmClient> {
     // Field order is drop order: every GPU (its call path: the kernel's per-GPU stack, whose drop
     // calls nvidia.ko's `free_stack`; its event contexts) drops before `rm`, whose drop releases
-    // nvidia.ko (kernel `ModuleRef`) or closes /dev/nvidiactl (helper). Do not reorder.
+    // nvidia.ko (kernel `ModuleRef`) or closes /dev/nvidiactl (daemon). Do not reorder.
     gpus: GpuList<Gpu<R>>,
     rm: R,
 }
@@ -46,7 +46,7 @@ pub(crate) struct Session<R: RmClient> {
 impl<R: RmClient> Session<R> {
     /// A session of `rm` with no GPU yet, built in place: it holds room for [`MAX_GPUS`] GPUs, so
     /// the value never passes through the stack (design §7.3). The kernel builds it in a
-    /// `KBox::new_uninit`, the helper and the tests in a `Box`.
+    /// `KBox::new_uninit`, the daemon and the tests in a `Box`.
     ///
     /// # Safety
     ///

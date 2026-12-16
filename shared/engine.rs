@@ -3,7 +3,7 @@
 //! The shared engine, AUX side (design §4.4, §4.5, §5.1): the pump run that scans the GPUs'
 //! DisplayPort displays, probes them for CEC tunnelling, reports what it found and polls the
 //! adapters the display registry registered for them, plus the inbound requests of the CEC
-//! framework. The helper runs it.
+//! framework. The daemon runs it.
 //!
 //! - [`Engine::run`]: one pump run (scan, poll, transmit timeout, scheduling).
 //! - [`Engine::attach_gpus`]: set up the GPUs RM newly attached, the first step of every scan.
@@ -14,7 +14,7 @@
 //! - [`AdapterIo`]: one adapter's tunnelling state, owned by the port's adapter record.
 //!
 //! The engine reports raw facts; everything about registering a CEC adapter is the display
-//! registry's (`helper/src/registry.rs`).
+//! registry's (`daemon/src/registry.rs`).
 //!
 //! # Scan (review E2b, E2d)
 //!
@@ -31,7 +31,7 @@
 //!
 //! # Borrow order
 //!
-//! The port's [`CecPort::Io`] guard (the helper: a `RefMut` of the adapter's state) is held only
+//! The port's [`CecPort::Io`] guard (the daemon: a `RefMut` of the adapter's state) is held only
 //! while the engine works on that adapter's DPCD, and dropped before [`CecPort::received`] or
 //! [`CecPort::tx_done`].
 
@@ -55,7 +55,7 @@ use super::tunnel::{self, BlockOff, BlockReads, Control, Probe};
 use super::uapi::NVDPCEC_TX_ERROR;
 
 /// Most CEC-capable displays the engine follows at once, and the display registry tracks
-/// (`helper/src/registry.rs`).
+/// (`daemon/src/registry.rs`).
 pub(crate) const MAX_ADAPTERS: usize = 32;
 
 /// The display registry's handle of a registered adapter, never 0 (not the module's uapi `id`).
@@ -159,11 +159,11 @@ impl Request<'_> {
     }
 }
 
-/// Where the engine reports displays and CEC traffic: the display registry. Helper: `HelperPort`
-/// (helper/src/port.rs, over the registry and the uapi 0.3 control device). Tests: FakePort,
+/// Where the engine reports displays and CEC traffic: the display registry. Daemon: `DaemonPort`
+/// (daemon/src/port.rs, over the registry and the uapi 0.3 control device). Tests: FakePort,
 /// RegistryPort.
 pub(crate) trait CecPort {
-    /// The adapter's tunnelling state while the engine works on it (the helper: a borrow).
+    /// The adapter's tunnelling state while the engine works on it (the daemon: a borrow).
     type Io<'a>: DerefMut<Target = AdapterIo>
     where
         Self: 'a;
@@ -186,7 +186,7 @@ pub(crate) trait CecPort {
     fn tx_done(&mut self, id: AdapterId, status: u32);
 }
 
-/// Lock-free inputs from event context: RM events and the helper's resume detection.
+/// Lock-free inputs from event context: RM events and the daemon's resume detection.
 #[derive(Debug)]
 pub(crate) struct Signals {
     irqs: IrqLog,
@@ -201,7 +201,7 @@ impl Signals {
 
     /// A DP IRQ of GPU index `gpu` for `display_id` at `now`. Returns the time to run the engine
     /// by: `now` + [`pump::IRQ_COALESCE_MS`] (review E4b). `display_id = 0`: every adapter of that
-    /// GPU (the helper's OS events name the GPU by their handle but no display, F16);
+    /// GPU (the daemon's OS events name the GPU by their handle but no display, F16);
     /// `gpu = usize::MAX`: every adapter of every GPU (an event whose GPU is unknown; E4a safe
     /// degrade).
     pub(crate) fn dp_irq(&self, gpu: usize, display_id: u32, now: u64) -> u64 {
@@ -250,7 +250,7 @@ pub(crate) struct Engine<R: RmClient> {
     _rm: PhantomData<fn() -> R>,
 }
 
-// The stack budget of design §7.3: the helper and the tests box the engine.
+// The stack budget of design §7.3: the daemon and the tests box the engine.
 const _: () = assert!(
     core::mem::size_of::<Pump>()
         + core::mem::size_of::<GpuWatch>()
@@ -280,7 +280,7 @@ impl fmt::Display for Who {
     }
 }
 
-/// A CEC message as `40:04` (the helper's `fmt_msg`).
+/// A CEC message as `40:04` (the daemon's `fmt_msg`).
 struct Hex<'a>(&'a [u8]);
 
 impl fmt::Display for Hex<'_> {
@@ -331,7 +331,7 @@ impl<R: RmClient> Engine<R> {
     }
 
     /// Sets up the GPUs RM newly attached and logs them, the first step of every scan; the
-    /// helper also calls it once before opening the control device. Returns the number of usable
+    /// daemon also calls it once before opening the control device. Returns the number of usable
     /// GPUs.
     pub(crate) fn attach_gpus<H: Host>(&mut self, s: &Session<R>, host: &H) -> usize {
         let att = s.attach(&mut self.watch, host);
@@ -674,7 +674,7 @@ fn service<R: RmClient, H: Host>(
 }
 
 /// An inbound request on the adapter of display `display_id` on GPU index `gpu`, done
-/// synchronously on the caller's thread (the helper's loop). The shell kicks the engine
+/// synchronously on the caller's thread (the daemon's loop). The shell kicks the engine
 /// afterwards and answers a failed transmit with `NVDPCEC_TX_ERROR`.
 ///
 /// - `Enable`: control and then the mask (F13, [`tunnel::apply_control`]); a pending transmit
@@ -736,7 +736,7 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     }
 }
 
-/// The adapter's registration is gone (the registry unregistered it, or the helper stops). With
+/// The adapter's registration is gone (the registry unregistered it, or the daemon stops). With
 /// `idle` (its display is still there) and tunnelling enabled, leave
 /// the hardware idle as `drm_dp_cec.c` does ([`tunnel::idle`]: control 0, mask broadcast-only,
 /// F11); the framework does not disable an unregistered adapter. A pending transmit ends

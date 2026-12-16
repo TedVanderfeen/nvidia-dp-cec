@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! `run`: the helper's service (design `docs/reports/userspace-only-option.md` §1, §5.2, §9). One
+//! `run`: the daemon's service (design `docs/reports/userspace-only-option.md` §1, §5.2, §9). One
 //! thread polls the control device and the RM event fd, hands the module's requests to the shared
-//! engine ([`HelperPort::request`]) and runs the engine when its delay is up. The engine scans,
-//! probes and polls the adapters; it reports the displays to the helper's display registry,
+//! engine ([`DaemonPort::request`]) and runs the engine when its delay is up. The engine scans,
+//! probes and polls the adapters; it reports the displays to the daemon's display registry,
 //! which registers their CEC adapters through the control device ([`CtlRegistrar`]).
 //!
 //! - **DP IRQ events** name their GPU by the event object's handle; one whose handle names no
@@ -12,13 +12,13 @@
 //!   their difference grew by at least [`sys::RESUME_GAP_MS`] since the last wake, the engine
 //!   rescans, probes again and polls at once ([`Signals::resume`]).
 //! - **Start-up:** the NVIDIA device nodes may not exist yet at boot (nvidia-modprobe creates
-//!   them); the helper waits up to [`NODE_WAIT_MS`] in all for them ([`NodeWait`]).
+//!   them); the daemon waits up to [`NODE_WAIT_MS`] in all for them ([`NodeWait`]).
 //! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle, then the control device
 //!   closes; the module keeps the adapters for `NVDPCEC_ORPHAN_GRACE_MS` and hands them to a
-//!   restarted helper. A stop during start-up exits at once.
+//!   restarted daemon. A stop during start-up exits at once.
 //!
 //! Exit codes: 0 after SIGINT/SIGTERM; 1 when the control device fails (the module went away:
-//! systemd decides); 2 when the helper can't start (not root, no RM or its nodes still missing
+//! systemd decides); 2 when the daemon can't start (not root, no RM or its nodes still missing
 //! after the wait, no usable GPU, no control device), which systemd's restart covers.
 
 use std::io::ErrorKind;
@@ -27,7 +27,7 @@ use crate::ctl_dev::{self, CtlDevice, CtlRegistrar, READ_BATCH};
 use crate::discover;
 use crate::host::UserHost;
 use crate::nvctl::{IoctlRm, NodeWait, NODE_WAIT_MS};
-use crate::port::HelperPort;
+use crate::port::DaemonPort;
 use crate::registry::DisplayRegistry;
 use crate::shared::engine::{Engine, Signals};
 use crate::shared::host::{Clock, Host, Level};
@@ -115,7 +115,7 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     host.log(
         Level::Info,
         format_args!(
-            "nvidia-dp-cec helper running (NVIDIA driver {}, interface \
+            "nvidia-dp-cecd running (NVIDIA driver {}, interface \
              {NVDPCEC_UAPI_VERSION_MAJOR}.{NVDPCEC_UAPI_VERSION_MINOR}, \
              unregister delay {delay})",
             session.rm().version()
@@ -125,11 +125,11 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32) -> u8 {
     host.log(
         Level::Info,
         format_args!(
-            "stopping; the module keeps the CEC adapters for {} s for a restarted helper",
+            "stopping; the module keeps the CEC adapters for {} s for a restarted daemon",
             NVDPCEC_ORPHAN_GRACE_MS / 1000
         ),
     );
-    HelperPort { registry: &mut registry, session: &session, host }.idle_all();
+    DaemonPort { registry: &mut registry, session: &session, host }.idle_all();
     rc
 }
 
@@ -201,7 +201,7 @@ fn serve(
                     return 1;
                 }
             };
-            let mut port = HelperPort { registry: &mut *registry, session, host };
+            let mut port = DaemonPort { registry: &mut *registry, session, host };
             for r in batch {
                 match ctl_dev::request(r) {
                     Some(q) => port.request(r.id, q),
@@ -216,7 +216,7 @@ fn serve(
             }
         }
         if host.now_ms() >= run_at {
-            let d = engine.run(session, &sig, &mut HelperPort { registry: &mut *registry, session, host }, host);
+            let d = engine.run(session, &sig, &mut DaemonPort { registry: &mut *registry, session, host }, host);
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }

@@ -2,7 +2,7 @@
 
 //! `#[repr(C)]` mirror of `include/uapi/nvidia-dp-cec.h`, interface alpha 0.3 (design
 //! `docs/reports/userspace-only-option.md` §4.1–§4.2): the control device `/dev/nvidia-dp-cec`
-//! between the C module and the helper. The helper registers each CEC adapter
+//! between the C module and the daemon. The daemon registers each CEC adapter
 //! (`NVDPCEC_IOC_ADD_ADAPTER`), sets its physical address and removes it; `read()` returns the CEC
 //! framework's requests, `write()` takes received messages and transmit results.
 //!
@@ -20,8 +20,8 @@ pub(crate) const NVDPCEC_UAPI_VERSION_MINOR: u32 = 3;
 pub(crate) const NVDPCEC_UAPI_VERSION: u32 = (NVDPCEC_UAPI_VERSION_MAJOR << 16) | NVDPCEC_UAPI_VERSION_MINOR;
 /// Misc device name (no NUL).
 pub(crate) const NVDPCEC_DEVICE_NAME: &str = "nvidia-dp-cec";
-/// How long the module keeps a closed helper's adapters for a restarted one: longer than the
-/// unit's `RestartSec=5` plus the helper's start-up.
+/// How long the module keeps a closed daemon's adapters for a restarted one: longer than the
+/// unit's `RestartSec=5` plus the daemon's start-up.
 pub(crate) const NVDPCEC_ORPHAN_GRACE_MS: u32 = 10_000;
 /// CEC message length limit.
 pub(crate) const NVDPCEC_MAX_MSG: usize = 16;
@@ -57,7 +57,7 @@ pub(crate) struct NvdpcecHello {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NvdpcecAdapterAdd {
-    /// Non-empty: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI address, RM display id). A closed helper's
+    /// Non-empty: `"DDDD:BB:SS.F/dp-0xXXXXXXXX"` (PCI address, RM display id). A closed daemon's
     /// adapter with this key is re-attached when `caps`, `flags` (apart from
     /// `NVDPCEC_ADD_REATTACH_ONLY`), the connector and the PCI address are equal.
     pub(crate) key: [u8; NVDPCEC_KEY_LEN],
@@ -103,7 +103,7 @@ pub(crate) const NVDPCEC_IOC_MAGIC: u8 = b'N';
 pub(crate) const IOC_WRITE: u32 = 1;
 pub(crate) const IOC_READ: u32 = 2;
 
-/// `_IOC(dir, ty, nr, size)`; also the helper's `NV_IOWR` (`helper/src/nvctl.rs`).
+/// `_IOC(dir, ty, nr, size)`; also the daemon's `NV_IOWR` (`daemon/src/nvctl.rs`).
 pub(crate) const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
     (dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | nr
 }
@@ -116,7 +116,7 @@ pub(crate) const NVDPCEC_IOC_REMOVE_ADAPTER: u32 =
 pub(crate) const NVDPCEC_IOC_SET_PHYS_ADDR: u32 =
     ioc(IOC_WRITE, NVDPCEC_IOC_MAGIC, 0x09, size_of::<NvdpcecPhysAddr>());
 
-// read(): module -> helper (enum nvdpcec_request_type)
+// read(): module -> daemon (enum nvdpcec_request_type)
 /// value: 1 enable tunneling, 0 disable.
 pub(crate) const NVDPCEC_REQ_ENABLE: u32 = 1;
 /// value: 1 snoop all traffic, 0 own addresses only.
@@ -139,7 +139,7 @@ pub(crate) struct NvdpcecRequest {
     pub(crate) reserved: [u8; 2],
 }
 
-// write(): helper -> module (enum nvdpcec_event_type)
+// write(): daemon -> module (enum nvdpcec_event_type)
 /// len, msg: a received message.
 pub(crate) const NVDPCEC_EVT_RX: u32 = 1;
 /// status: result of the pending transmit.

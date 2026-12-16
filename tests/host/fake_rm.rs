@@ -35,7 +35,7 @@ use crate::shared::rm::{EventKind, EventTarget, RmCall, RmClient};
 
 /// The fake client's handle.
 pub(crate) const H_CLIENT: u32 = 0xc1d0_0001;
-/// The class [`FakeRm::event_target`] names: `NV01_EVENT_OS_EVENT` (`nvos.h`), as the helper.
+/// The class [`FakeRm::event_target`] names: `NV01_EVENT_OS_EVENT` (`nvos.h`), as the daemon.
 pub(crate) const FAKE_EVENT_CLASS: u32 = 0x0000_0079;
 pub(crate) const NV_ERR_INVALID_CLASS: u32 = 0x0000_0022;
 pub(crate) const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x0000_0033;

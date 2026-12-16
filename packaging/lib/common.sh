@@ -7,7 +7,7 @@
 
 NAME=nvidia-dp-cec
 MODNAME=nvidia_dp_cec
-HELPER_UNIT=nvidia-dp-cec-helper.service
+DAEMON_UNIT=nvidia-dp-cecd.service
 LOAD_UNIT=nvidia-dp-cec-load.service
 WP_CONF=90-nvidia-dp-cec-volume.conf
 # SteamOS's cec-audio-control (Valve, holo repository): TV volume over CEC
@@ -19,7 +19,7 @@ CEC_AUDIO_SOCKET=/usr/lib/systemd/user/cec-audio-control.socket
 LAYOUT='@LAYOUT@'
 LIBDIR='@LIBDIR@'
 SHAREDIR='@SHAREDIR@'
-# SteamOS: the persistent tree (module per kernel release, helper, this
+# SteamOS: the persistent tree (module per kernel release, daemon, this
 # library)
 STEAMOS_DIR=/home/.nvidia-dp-cec
 

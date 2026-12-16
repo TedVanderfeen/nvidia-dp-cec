@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Host unit tests for `shared/` and the helper's `discover.rs`, `registry.rs`,
+//! Host unit tests for `shared/` and the daemon's `discover.rs`, `registry.rs`,
 //! `drm.rs`, `version.rs` and `cmd.rs`, included with `#[path]`, plus the
 //! pure parts of `sys.rs` and `nvctl.rs` (the rest of those two, and `host.rs`
 //! that `nvctl.rs` logs through, is compiled but not run: `allow(dead_code)`).
@@ -14,29 +14,29 @@
 #[path = "../../shared/mod.rs"]
 mod shared;
 
-#[path = "../../helper/src/discover.rs"]
+#[path = "../../daemon/src/discover.rs"]
 mod discover;
-// `SYSFS_DRM` is the helper's; the tests pass their own root.
+// `SYSFS_DRM` is the daemon's; the tests pass their own root.
 #[allow(dead_code)]
-#[path = "../../helper/src/drm.rs"]
+#[path = "../../daemon/src/drm.rs"]
 mod drm;
-#[path = "../../helper/src/registry.rs"]
+#[path = "../../daemon/src/registry.rs"]
 mod registry;
 
 #[allow(dead_code)]
-#[path = "../../helper/src/host.rs"]
+#[path = "../../daemon/src/host.rs"]
 mod host;
 #[allow(dead_code)]
-#[path = "../../helper/src/nvctl.rs"]
+#[path = "../../daemon/src/nvctl.rs"]
 mod nvctl;
 #[allow(dead_code)]
-#[path = "../../helper/src/sys.rs"]
+#[path = "../../daemon/src/sys.rs"]
 mod sys;
 
-#[path = "../../helper/src/version.rs"]
+#[path = "../../daemon/src/version.rs"]
 mod version;
 
-#[path = "../../helper/src/cmd.rs"]
+#[path = "../../daemon/src/cmd.rs"]
 mod cmd;
 
 #[cfg(test)]

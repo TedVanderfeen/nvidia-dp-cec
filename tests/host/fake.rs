@@ -150,7 +150,7 @@ pub(crate) struct FakeHost {
     pub(crate) now: Cell<u64>,
     pub(crate) slept_us: Cell<u64>,
     pub(crate) logs: RefCell<Vec<(Level, String)>>,
-    /// Debug messages enabled (the helper's `-v`).
+    /// Debug messages enabled (the daemon's `-v`).
     pub(crate) debug: bool,
 }
 

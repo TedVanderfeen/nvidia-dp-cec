@@ -27,10 +27,10 @@ It has two parts:
 - **`nvidia-dp-cec.ko`**, a small C kernel module. It registers each adapter's
   `/dev/cecN` with the kernel's CEC framework (`drivers/media/cec`), under an
   auxiliary-bus parent device below the GPU, and exposes the control device
-  `/dev/nvidia-dp-cec`. When the helper goes away, it keeps the adapters for
-  10 s (the orphan grace), so a restarted helper takes them over with the
+  `/dev/nvidia-dp-cec`. When the daemon goes away, it keeps the adapters for
+  10 s (the orphan grace), so a restarted daemon takes them over with the
   same `/dev/cecN`. It never calls the NVIDIA driver.
-- **`nvidia-dp-cec-helper`**, a Rust service that does everything else
+- **`nvidia-dp-cecd`**, a Rust service that does everything else
   through `/dev/nvidiactl`: it finds the GPUs and their DisplayPort displays,
   checks each adapter for CEC tunneling, reads the TV's physical address
   from the EDID, finds the DRM connector, asks the module to register the
@@ -43,9 +43,9 @@ It has two parts:
 |Kernel|Linux 5.11 or newer with `CONFIG_CEC_CORE` and `CONFIG_AUXILIARY_BUS`, plus its headers. Linux 6.5 or newer for the DRM connector info that SteamOS's cecd needs; on older kernels `/dev/cecN` has no connector info, which `cec-ctl` and libcec don't need|
 |NVIDIA driver|535 or newer, open or closed kernel modules. The open modules run on Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal and Volta need the closed driver|
 |Adapter|A DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX; many adapters don't pass CEC through, so [check yours](docs/install.md#check-your-adapter) first. Tested: Chrontel CH7218|
-|Build|The module builds with the kernel's own C compiler (DKMS on Arch). The helper builds with Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds both itself, with Valve's packages|
+|Build|The module builds with the kernel's own C compiler (DKMS on Arch). The daemon builds with Rust 1.82 or newer and cargo, with no external crates. On SteamOS the installer builds both itself, with Valve's packages|
 
-The helper runs as root under a hardened systemd unit
+The daemon runs as root under a hardened systemd unit
 (`CAP_SYS_ADMIN` only), because the NVIDIA driver allows DisplayPort AUX
 access only to root.
 
@@ -57,11 +57,11 @@ Chrontel CH7218 adapter, TCL TV.
 
 |Area|Result|
 |---|---|
-|SteamOS install|Install over a previous version, dry run, update of the helper alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
+|SteamOS install|Install over a previous version, dry run, update of the daemon alone, reboot: the module loads at boot and cecd picks up `/dev/cec0` about 6.5 s after boot|
 |`/dev/cec0`|Appears with the DRM connector and the TV's physical address; cecd claims its logical address|
 |CEC traffic|`cec-ctl` queries to the TV (power status, OSD name, CEC version, audio status) answer in 18–55 ms; TV standby and wake over CEC work|
-|Helper restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. A helper stopped for longer than 10 s loses the adapter, and cecd finds the new one when it starts|
-|Unloading|`rmmod` is refused while cecd or the helper holds the module, and works once they stop|
+|Daemon restart and crash|`systemctl restart` and a crash both keep the same `/dev/cec0` with its configuration; cecd notices nothing. A daemon stopped for longer than 10 s loses the adapter, and cecd finds the new one when it starts|
+|Unloading|`rmmod` is refused while cecd or the daemon holds the module, and works once they stop|
 |Suspend and resume|No AUX errors at suspend entry; CEC resumes within milliseconds of wake-up|
 |Idle CPU|About 0.17 % of one core, waking on DisplayPort IRQ events|
 |Monitor-all|`cec-ctl -M` shows other devices' traffic only when it starts before the adapter is configured, or after the next TV power cycle, because of a bug in the kernel's CEC core; normal use doesn't need it. See [the install guide](docs/install.md#monitor-all-started-on-a-configured-adapter)|
@@ -72,7 +72,7 @@ registration, the orphan grace and take-over, unload while in use, and 20
 load and unload cycles with no kernel warnings.
 
 Not tested: the TV remote's keys and TV volume through Steam; HDMI replug;
-taking over an adapter whose DRM connector is not found after a helper
+taking over an adapter whose DRM connector is not found after a daemon
 restart (VMs only); suspend through `nvidia-suspend.service`;
 `install.sh --uninstall`; the rebuild after a SteamOS update; the Arch
 package on a machine; other distributions; the closed driver; drivers

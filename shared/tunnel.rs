@@ -242,7 +242,7 @@ const _: () = assert!(BLOCK_LEN <= aux::MAX_CHUNK);
 /// State checks in a row in which the block read failed while a
 /// single-register read worked, before an adapter is switched to
 /// single-register reads. More than one, so that a link coming back between
-/// the two reads (HPD bounce, F45/F61) cannot trip it. As the helper's
+/// the two reads (HPD bounce, F45/F61) cannot trip it. As the daemon's
 /// `CECT_BLOCK_STRIKES`.
 pub(crate) const BLOCK_FAILS_MAX: u8 = 2;
 
@@ -389,7 +389,7 @@ impl Probe {
 /// receiver caps, branch and downstream port 0 and device identification.
 /// `full = false` (the scan, review E2b) stops after the capability for a
 /// display without CEC tunneling, so a non-CEC display costs one read;
-/// `full = true` (the helper's `probe` command) reads everything for every
+/// `full = true` (the daemon's `probe` command) reads everything for every
 /// display. Fails if the CEC capability or the caps can't be read; the port
 /// and ident reads are best effort.
 pub(crate) fn probe<B: AuxBackend + ?Sized>(b: &mut B, full: bool) -> Result<Probe, AuxError> {

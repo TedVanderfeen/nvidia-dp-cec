@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * nvidia-dp-cec: registers kernel CEC adapters (/dev/cecN) for DisplayPort
- * CEC-Tunneling-over-AUX adapters attached to NVIDIA GPUs. nvidia-dp-cec-helper
+ * CEC-Tunneling-over-AUX adapters attached to NVIDIA GPUs. nvidia-dp-cecd
  * does all RM access, display discovery and AUX I/O; this module only bridges
- * drivers/media/cec and the helper over /dev/nvidia-dp-cec, interface
+ * drivers/media/cec and the daemon over /dev/nvidia-dp-cec, interface
  * 0.3 (include/uapi/nvidia-dp-cec.h). It references no NVIDIA symbols.
  *
  * Adapter behaviour follows drivers/gpu/drm/display/drm_dp_cec.c.
@@ -32,7 +32,7 @@
 
 #include "nvidia-dp-cec.h"
 
-#define NVDPCEC_QUEUE_LEN 64    /* requests waiting for the helper's read() */
+#define NVDPCEC_QUEUE_LEN 64    /* requests waiting for the daemon's read() */
 
 static_assert(offsetof(struct nvdpcec_adapter_add, status) == 96);
 static_assert(offsetof(struct nvdpcec_adapter_add, id) == 252);
@@ -41,8 +41,8 @@ static_assert(offsetof(struct nvdpcec_event, msg) == 13);
 static_assert(sizeof_field(struct cec_adapter, name) == NVDPCEC_NAME_LEN);
 
 enum nvdpcec_state {
-	NVDPCEC_ATTACHED,       /* the open helper added it */
-	NVDPCEC_ORPHANED,       /* the helper closed the device; unregistered after the grace */
+	NVDPCEC_ATTACHED,       /* the open daemon added it */
+	NVDPCEC_ORPHANED,       /* the daemon closed the device; unregistered after the grace */
 	NVDPCEC_REMOVED,        /* unregistered; ops may still be called until adap_free */
 };
 
@@ -179,7 +179,7 @@ static void nvdpcec_parent_remove(struct nvdpcec_parent *p)
 
 /* --------------------------------------------------------------- queue */
 
-/* With st.queue_lock held. Only an attached adapter has a helper to ask. */
+/* With st.queue_lock held. Only an attached adapter has a daemon to ask. */
 static int queue_locked(struct nvdpcec_adapter *a, const struct nvdpcec_request *req)
 {
 	if (a->state != NVDPCEC_ATTACHED)
@@ -203,7 +203,7 @@ static int nvdpcec_adap_enable(struct cec_adapter *adap, bool enable)
 	a->enabled = enable;
 	ret = queue_locked(a, &req);
 	spin_unlock(&st.queue_lock);
-	/* disabling always succeeds: without a helper the tunnel is left alone anyway */
+	/* disabling always succeeds: without a daemon the tunnel is left alone anyway */
 	return enable ? ret : 0;
 }
 
@@ -264,7 +264,7 @@ static int nvdpcec_adap_transmit(struct cec_adapter *adap, u8 attempts, u32 sign
 	return ret;
 }
 
-/* /sys/kernel/debug/cec/cecN/status: the helper's text, then the key and orphan state */
+/* /sys/kernel/debug/cec/cecN/status: the daemon's text, then the key and orphan state */
 static void nvdpcec_adap_status(struct cec_adapter *adap, struct seq_file *file)
 {
 	struct nvdpcec_adapter *a = cec_get_drvdata(adap);
@@ -300,7 +300,7 @@ static const struct cec_adap_ops nvdpcec_ops = {
 
 /* ------------------------------------------------------------ adapters */
 
-/* With st.lock held: adapters the open helper added; orphans are unknown to it */
+/* With st.lock held: adapters the open daemon added; orphans are unknown to it */
 static struct nvdpcec_adapter *find_attached(u32 id)
 {
 	struct nvdpcec_adapter *a;
@@ -326,7 +326,7 @@ static void remove_adapter(struct nvdpcec_adapter *a, const char *reason)
 	nvdpcec_parent_remove(parent);
 }
 
-/* With st.lock held: the restarted helper takes over a; replay the framework's state */
+/* With st.lock held: the restarted daemon takes over a; replay the framework's state */
 static void reattach(struct nvdpcec_adapter *a, const char *status)
 {
 	struct nvdpcec_request req = { .id = a->id };
@@ -516,7 +516,7 @@ static int nvdpcec_release(struct inode *inode, struct file *file)
 		mod_delayed_work(st.wq, &st.orphan_work, msecs_to_jiffies(NVDPCEC_ORPHAN_GRACE_MS));
 	st.open = false;
 	mutex_unlock(&st.lock);
-	pr_info("helper closed the control device; %u adapter(s) orphaned, unregistered in %u ms unless re-added\n",
+	pr_info("daemon closed the control device; %u adapter(s) orphaned, unregistered in %u ms unless re-added\n",
 		n, NVDPCEC_ORPHAN_GRACE_MS);
 	return 0;
 }
@@ -554,14 +554,14 @@ static long nvdpcec_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case NVDPCEC_IOC_HELLO:
 		/* interface 0.x: exact match only */
 		if (u.hello.version != NVDPCEC_UAPI_VERSION) {
-			pr_warn("helper speaks interface %u.%u, module speaks %u.%u\n",
+			pr_warn("daemon speaks interface %u.%u, module speaks %u.%u\n",
 				u.hello.version >> 16, u.hello.version & 0xffff,
 				NVDPCEC_UAPI_VERSION_MAJOR, NVDPCEC_UAPI_VERSION_MINOR);
 			ret = -EPROTONOSUPPORT;
 			break;
 		}
 		WRITE_ONCE(st.hello, true);
-		pr_info("helper attached (interface %u.%u)\n", NVDPCEC_UAPI_VERSION_MAJOR,
+		pr_info("daemon attached (interface %u.%u)\n", NVDPCEC_UAPI_VERSION_MAJOR,
 			NVDPCEC_UAPI_VERSION_MINOR);
 		break;
 	case NVDPCEC_IOC_ADD_ADAPTER:
@@ -570,7 +570,7 @@ static long nvdpcec_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case NVDPCEC_IOC_REMOVE_ADAPTER:
 		a = find_attached(u.ref.id);
 		if (a)
-			remove_adapter(a, "removed by the helper");
+			remove_adapter(a, "removed by the daemon");
 		else
 			ret = -ENOENT;
 		break;
@@ -734,7 +734,7 @@ static void __exit nvdpcec_exit(void)
 {
 	struct nvdpcec_adapter *a, *tmp;
 
-	/* the open control device pins this module, so no helper is attached */
+	/* the open control device pins this module, so no daemon is attached */
 	misc_deregister(&nvdpcec_misc);
 	cancel_delayed_work_sync(&st.orphan_work);
 	destroy_workqueue(st.wq);
@@ -756,5 +756,5 @@ static void __exit nvdpcec_exit(void)
 module_init(nvdpcec_init);
 module_exit(nvdpcec_exit);
 
-MODULE_DESCRIPTION("HDMI-CEC over DisplayPort CEC tunneling for NVIDIA GPUs (helper-backed)");
+MODULE_DESCRIPTION("HDMI-CEC over DisplayPort CEC tunneling for NVIDIA GPUs (daemon-backed)");
 MODULE_LICENSE("Dual MIT/GPL");

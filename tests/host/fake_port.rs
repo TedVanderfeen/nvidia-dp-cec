@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Two `CecPort`s for the engine tests:
 //! - [`FakePort`] records what the engine reports and hands out adapter ids by a policy the test
-//!   sets, with a `RefCell<AdapterIo>` per id (as the helper's `HAdapter` keeps it). Unlike the
+//!   sets, with a `RefCell<AdapterIo>` per id (as the daemon's `HAdapter` keeps it). Unlike the
 //!   real port it keeps a display's id until the test calls [`FakePort::remove`]: it never
 //!   re-registers (a fresh id for a display that stays) and never unregisters a missing display by
 //!   itself. Tests of that use [`RegistryPort`].
 //! - [`RegistryPort`] is a port over the real `DisplayRegistry`, here over a `FakeRegistrar`,
-//!   with each adapter's `AdapterIo` in its registration, as the helper's `HelperPort`.
+//!   with each adapter's `AdapterIo` in its registration, as the daemon's `DaemonPort`.
 
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;

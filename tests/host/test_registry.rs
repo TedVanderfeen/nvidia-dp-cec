@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The helper's display registry against the fake registrar: the connector wait and the late
-//! connector of F33/F45, the re-attach of a stopped helper's connector-less adapter when the wait
+//! The daemon's display registry against the fake registrar: the connector wait and the late
+//! connector of F33/F45, the re-attach of a stopped daemon's connector-less adapter when the wait
 //! starts, kernels without `connector_id`, naming, physical address, caps changes,
 //! fresh ids per registration, the GPU index each registration carries, and the unregister delay.
 
@@ -567,7 +567,7 @@ fn a_full_registry_takes_no_more_displays() {
 
 #[test]
 fn adapters_lists_the_registered_adapters_only() {
-    // The helper idles every adapter through it when it stops.
+    // The daemon idles every adapter through it when it stops.
     let mut r = registry_with_delay(Some(0));
     let e = edid(0x1000);
     r.registrar_mut().set_connector(PCI, &e, Err(Lookup::Ambiguous));

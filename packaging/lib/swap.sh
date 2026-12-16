@@ -3,16 +3,16 @@
 #
 # Usage: swap.sh [--dry-run] unload|reload|reload-if-changed|start-cecd
 #
-# Swaps nvidia-dp-cec.ko in place, the one owner of every module and helper
+# Swaps nvidia-dp-cec.ko in place, the one owner of every module and daemon
 # restart. Runs as root; --dry-run prints what it would do.
-#  unload             stop the helper, cecd and cec-audio-control (they keep
+#  unload             stop the daemon, cecd and cec-audio-control (they keep
 #                     /dev/cecN open, tracker F21), unload the module
 #  reload             load the module (Arch: modprobe, SteamOS: the load
-#                     unit), start the helper and the enabled TV volume
+#                     unit), start the daemon and the enabled TV volume
 #                     instances, then cecd where unload stopped it
 #  reload-if-changed  unload and reload if the loaded module is not the
 #                     installed build (srcversion). Else, if only the
-#                     helper's binary was replaced, restart the helper and
+#                     daemon's binary was replaced, restart the daemon and
 #                     nothing else: the restart falls within the module's
 #                     10 s orphan grace, so /dev/cecN stays and cecd keeps
 #                     it open. Run by 95-nvidia-dp-cec-swap.hook (Arch) and
@@ -31,7 +31,7 @@ LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # (a separate run on SteamOS: install.sh copies the new files in between)
 STATE=/run/nvidia-dp-cec-cecd-stopped
 
-# unload: stop the helper and the CEC users, then rmmod, retrying while cecd
+# unload: stop the daemon and the CEC users, then rmmod, retrying while cecd
 # (D-Bus activated) might come back in between
 unload() {
 	local i holders
@@ -40,8 +40,8 @@ unload() {
 		stop_load_unit
 		return 0
 	fi
-	if systemctl is-active -q "$HELPER_UNIT" 2>/dev/null; then
-		run systemctl stop "$HELPER_UNIT"
+	if systemctl is-active -q "$DAEMON_UNIT" 2>/dev/null; then
+		run systemctl stop "$DAEMON_UNIT"
 	fi
 	for i in 1 2 3 4 5 6 7 8 9 10; do
 		stop_cec_users
@@ -102,10 +102,10 @@ installed_srcversion() {
 	fi
 }
 
-# helper_replaced: the running helper's binary is no longer the installed one
-helper_replaced() {
+# daemon_replaced: the running daemon's binary is no longer the installed one
+daemon_replaced() {
 	local pid
-	pid=$(systemctl show -P MainPID "$HELPER_UNIT" 2>/dev/null) || return 1
+	pid=$(systemctl show -P MainPID "$DAEMON_UNIT" 2>/dev/null) || return 1
 	[ -n "$pid" ] && [ "$pid" != 0 ] || return 1
 	case $(readlink "/proc/$pid/exe" 2>/dev/null) in
 	*" (deleted)") return 0 ;;
@@ -147,7 +147,7 @@ reload() {
 	[ "$DRY_RUN" = 1 ] || say "loaded $MODNAME"
 	# Arch's udev rule also starts it when /dev/nvidia-dp-cec appears
 	run udevadm settle || true
-	run systemctl start "$HELPER_UNIT" || say "warning: could not start $HELPER_UNIT: see journalctl -u $HELPER_UNIT"
+	run systemctl start "$DAEMON_UNIT" || say "warning: could not start $DAEMON_UNIT: see journalctl -u $DAEMON_UNIT"
 	# (re)writes the drop-in from the installed template now that the module
 	# is loaded, and restarts WirePlumber; a plain start is a no-op if active
 	for unit in $(volume_instances); do
@@ -169,9 +169,9 @@ reload_if_changed() {
 		say "swapping $MODNAME: the installed module (srcversion ${new:-unknown}) is not the loaded one (${loaded:-unknown})"
 		unload
 		reload
-	elif helper_replaced; then
-		say "restarting $HELPER_UNIT: its binary was replaced"
-		run systemctl try-restart "$HELPER_UNIT"
+	elif daemon_replaced; then
+		say "restarting $DAEMON_UNIT: its binary was replaced"
+		run systemctl try-restart "$DAEMON_UNIT"
 	fi
 }
 

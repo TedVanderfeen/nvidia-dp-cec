@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: MIT
-# nvidia-dp-cec helper: finds the NVIDIA GPUs' DisplayPort displays behind a
+# nvidia-dp-cecd: finds the NVIDIA GPUs' DisplayPort displays behind a
 # CEC-capable DP-to-HDMI adapter, registers each with nvidia-dp-cec.ko (which
 # creates its /dev/cecN) and carries the CEC traffic over DisplayPort AUX
 # through the NVIDIA driver. Every install runs it: the module does no GPU
-# access of its own. When the helper stops or crashes, the module keeps the
+# access of its own. When the daemon stops or crashes, the module keeps the
 # adapters for 10 s, so a restart (RestartSec=5) re-attaches the same
 # /dev/cecN. Arch: the nvidia-dp-cec package's udev rule starts it when the
 # module's /dev/nvidia-dp-cec appears. SteamOS: packaging/steamos/install.sh
-# enables it and fills in the helper's path, making only /home/.nvidia-dp-cec
+# enables it and fills in the daemon's path, making only /home/.nvidia-dp-cec
 # visible (read-only) under ProtectHome. Arch: to change the unregister delay
 # for a display that went away (default 5 s), use a drop-in that resets
-# ExecStart= and runs the helper with "run --unregister-delay SECONDS".
+# ExecStart= and runs the daemon with "run --unregister-delay SECONDS".
 #
-# The helper needs root with CAP_SYS_ADMIN only: the AUX control
+# The daemon needs root with CAP_SYS_ADMIN only: the AUX control
 # (NV0073_CTRL_CMD_DP_AUXCH_CTRL) is RMCTRL_FLAGS_PRIVILEGED, and the NVIDIA
 # driver grants that per ioctl through capable(CAP_SYS_ADMIN). It opens
 # /proc/driver/nvidia/version, /dev/nvidiactl, /dev/nvidiaN (major 195:
@@ -22,7 +22,7 @@
 # Nothing else.
 
 [Unit]
-Description=nvidia-dp-cec helper (DisplayPort CEC tunneling for the NVIDIA driver)
+Description=nvidia-dp-cecd (DisplayPort CEC tunneling for the NVIDIA driver)
 After=systemd-modules-load.service nvidia-dp-cec-load.service nvidia-persistenced.service
 # No module, no work: skip instead of failing in a loop (e.g. on SteamOS
 # after an OS update, until the module is rebuilt)
@@ -30,9 +30,9 @@ ConditionPathExists=/dev/nvidia-dp-cec
 
 [Service]
 Type=exec
-ExecStart=@HELPER@ run
+ExecStart=@DAEMON@ run
 Restart=on-failure
-# 5 s: a crashed helper is running again (5 s plus start-up) within the
+# 5 s: a crashed daemon is running again (5 s plus start-up) within the
 # module's 10 s orphan grace, so it re-attaches the same /dev/cecN (tracker
 # D32, F84); and restarts 5 s apart stay under systemd's default start limit
 # (5 starts in 10 s)

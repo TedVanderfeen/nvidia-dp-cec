@@ -4,8 +4,8 @@
 # Usage: build.sh [--dry-run] [--sign-key KEY --sign-cert CERT] SRC OUT
 #
 # Builds nvidia-dp-cec.ko for the running SteamOS kernel and the static
-# helper from the source tree SRC, for packaging/steamos/install.sh, which
-# runs it as root. OUT gets nvidia-dp-cec.ko, nvidia-dp-cec-helper and
+# daemon from the source tree SRC, for packaging/steamos/install.sh, which
+# runs it as root. OUT gets nvidia-dp-cec.ko, nvidia-dp-cecd and
 # build.log.
 #
 # SteamOS has no compiler (its unowned /usr/bin/gcc lacks cc1) and no kernel
@@ -15,7 +15,7 @@
 # (/etc/pacman.conf):
 # - gcc and make, the compiler the kernel was built with (/proc/version);
 #   pahole, for the module's BTF;
-# - rust and rust-musl, for the helper, linked statically: /home outlives
+# - rust and rust-musl, for the daemon, linked statically: /home outlives
 #   /usr;
 # - the running kernel's linux-neptune-*-headers package, downloaded from
 #   the jupiter repository's pool: name and version from the local pacman
@@ -35,7 +35,7 @@ PACMAN_DB=/usr/lib/holo/pacmandb/local
 PACMAN_CONF=/etc/pacman.conf
 MIRRORLIST=/etc/pacman.d/mirrorlist
 PACKAGES=(gcc make pahole rust rust-musl)
-# tmpfs size cap: the toolchain, the headers and the helper's cargo build
+# tmpfs size cap: the toolchain, the headers and the daemon's cargo build
 # take about 2 GB of memory while the build runs
 TMPFS_SIZE=8G
 LOCK=/run/nvidia-dp-cec-build.lock
@@ -132,7 +132,7 @@ if [ "$DRY_RUN" = 1 ]; then
 	say "would build in a chroot: an overlay of / on a tmpfs (size=$TMPFS_SIZE) with /proc, /sys and /dev,"
 	say "  pacman -S ${PACKAGES[*]} and pacman -U $URL,"
 	say "  then make -C kmod KDIR=/usr/lib/modules/$KVER/build and make static on a copy of $SRC${SIGN_KEY:+, signing with $SIGN_CERT};"
-	say "  $OUT would get nvidia-dp-cec.ko, nvidia-dp-cec-helper and build.log"
+	say "  $OUT would get nvidia-dp-cec.ko, nvidia-dp-cecd and build.log"
 	exit 0
 fi
 [ "$(id -u)" = 0 ] || die "run as root (packaging/steamos/install.sh does)"
@@ -174,7 +174,7 @@ in_chroot '[ -d /etc/pacman.d/gnupg/private-keys-v1.d ] || { pacman-key --init &
 in_chroot "pacman -Sy --noconfirm && pacman -S --noconfirm --needed --overwrite '*' ${PACKAGES[*]}"
 in_chroot "pacman -U --noconfirm --needed --overwrite '*' /build/headers.pkg.tar.zst"
 
-say "building the module and the helper"
+say "building the module and the daemon"
 tar -C "$SRC" --exclude=./.git --exclude=./target --exclude=./build -cf - . | tar -C "$M/build/src" -xf -
 # shellcheck disable=SC2016 # expanded in the chroot
 in_chroot 'cd /build/src && make -C kmod KDIR=/usr/lib/modules/$KVER/build clean >/dev/null &&
@@ -192,5 +192,5 @@ fi
 in_chroot 'v=$(modinfo -F vermagic /build/src/kmod/nvidia-dp-cec.ko)
 	[ "${v%% *}" = "$KVER" ] || { echo "built for ${v%% *}, expected $KVER"; exit 1; }'
 install -m 0644 "$M/build/src/kmod/nvidia-dp-cec.ko" "$OUT/nvidia-dp-cec.ko"
-install -m 0755 "$M/build/src/build/nvidia-dp-cec-helper" "$OUT/nvidia-dp-cec-helper"
-say "built ${OUT%/}/nvidia-dp-cec.ko and nvidia-dp-cec-helper"
+install -m 0755 "$M/build/src/build/nvidia-dp-cecd" "$OUT/nvidia-dp-cecd"
+say "built ${OUT%/}/nvidia-dp-cec.ko and nvidia-dp-cecd"

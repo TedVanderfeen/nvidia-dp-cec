@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The helper's `probe` and `test-tx` (`helper/src/cmd.rs`) against `FakeRm`: `probe` prints
+//! The daemon's `probe` and `test-tx` (`daemon/src/cmd.rs`) against `FakeRm`: `probe` prints
 //! each display's DRM connector or why there is none, and `test-tx` restores
 //! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.
 

@@ -8,12 +8,10 @@
 # - the module's sources for DKMS (kmod/nvidia-dp-cec.c, kmod/Makefile,
 #   include/uapi/), which builds it for every installed kernel with that
 #   kernel's C compiler;
-# - the helper (/usr/bin/nvidia-dp-cec-helper), its unit and the udev rule
+# - the daemon (/usr/bin/nvidia-dp-cecd), its unit and the udev rule
 #   that starts it when the module's /dev/nvidia-dp-cec appears;
 # - the in-place swap hook and the install logic (/usr/lib/nvidia-dp-cec);
 # - the TV volume unit and its WirePlumber drop-in template.
-# It replaces the two packages of the design with kernel GPU access,
-# nvidia-dp-cec-dkms and nvidia-dp-cec-helper, in one pacman transaction.
 # SteamOS does not use this file: packaging/steamos/install.sh builds and
 # lays out its install itself.
 
@@ -35,8 +33,6 @@ license=('GPL-2.0-only OR MIT' 'MIT')
 # split gcc-libs; bash and kmod run the install logic
 depends=(dkms glibc libgcc bash kmod)
 makedepends=(git rust)
-conflicts=(nvidia-dp-cec-dkms nvidia-dp-cec-helper)
-replaces=(nvidia-dp-cec-dkms nvidia-dp-cec-helper)
 install=arch/nvidia-dp-cec.install
 options=(!debug)
 
@@ -68,7 +64,7 @@ build() {
 		[ -z "$KEY_NOTE" ] || plain "$KEY_NOTE"
 		return 1
 	fi
-	# the helper, dynamic: Arch has glibc and libgcc (tracker P1)
+	# the daemon, dynamic: Arch has glibc and libgcc (tracker P1)
 	make
 }
 
@@ -85,11 +81,11 @@ package() {
 	sed "s/@PKGVER@/$pkgver/" packaging/arch/dkms.conf >"$src/dkms.conf"
 	echo nvidia_dp_cec | install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/nvidia-dp-cec.conf"
 
-	install -Dm 0755 build/nvidia-dp-cec-helper "$pkgdir/usr/bin/nvidia-dp-cec-helper"
-	sed "s|@HELPER@|/usr/bin/nvidia-dp-cec-helper|g" packaging/nvidia-dp-cec-helper.service |
-		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cec-helper.service"
-	install -Dm 0644 packaging/arch/90-nvidia-dp-cec-helper.rules \
-		"$pkgdir/usr/lib/udev/rules.d/90-nvidia-dp-cec-helper.rules"
+	install -Dm 0755 build/nvidia-dp-cecd "$pkgdir/usr/bin/nvidia-dp-cecd"
+	sed "s|@DAEMON@|/usr/bin/nvidia-dp-cecd|g" packaging/nvidia-dp-cecd.service |
+		install -Dm 0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nvidia-dp-cecd.service"
+	install -Dm 0644 packaging/arch/90-nvidia-dp-cecd.rules \
+		"$pkgdir/usr/lib/udev/rules.d/90-nvidia-dp-cecd.rules"
 
 	# the install logic, with the Arch layout filled in
 	for f in common swap volume; do

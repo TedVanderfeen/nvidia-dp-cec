@@ -2,7 +2,7 @@
 
 //! NVIDIA Resource Manager access, written once over two call paths.
 //!
-//! - [`RmCall`]: one RM call path (control, alloc, free). Helper: `NV_ESC_RM_*` ioctls on
+//! - [`RmCall`]: one RM call path (control, alloc, free). Daemon: `NV_ESC_RM_*` ioctls on
 //!   `/dev/nvidiactl`. Tests: `FakeRm`.
 //! - [`RmClient`]: an RM client, a call path for client-level controls plus GPU enumeration,
 //!   opening and how events reach its shell.
@@ -25,13 +25,13 @@ pub(crate) mod session;
 use super::attach::MAX_GPUS;
 use abi::RmParams;
 
-/// One RM call path. Helper: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00).
+/// One RM call path. Daemon: `NV_ESC_RM_CONTROL/ALLOC/FREE` on /dev/nvidiactl (NVOS54/64/00).
 /// Tests: FakeRm.
 pub(crate) trait RmCall {
     /// The RM client every call is made on.
     fn h_client(&self) -> u32;
     /// NV04_CONTROL. Returns the RM status; a failed ioctl is `RM_STATUS_CALL_FAILED`
-    /// (0xffff_ffff, logged by the helper's call path, as rm_ctrl does today).
+    /// (0xffff_ffff, logged by the daemon's call path, as rm_ctrl does today).
     fn control<P: RmParams>(&self, h_object: u32, cmd: u32, params: &mut P) -> u32;
     /// NV04_ALLOC with an RM-chosen handle: Ok(handle) or Err(status).
     ///
@@ -44,29 +44,29 @@ pub(crate) trait RmCall {
 }
 
 /// An RM client: client-level calls (it is a call path, hence the supertrait), GPU enumeration and
-/// opening, and how events reach its shell. Helper: `IoctlRm` (helper/src/nvctl.rs). Tests:
+/// opening, and how events reach its shell. Daemon: `IoctlRm` (daemon/src/nvctl.rs). Tests:
 /// FakeRm.
 pub(crate) trait RmClient: RmCall {
-    /// Call path of one opened GPU (kernel: its own stack; helper: the shared fd, `Copy`).
+    /// Call path of one opened GPU (kernel: its own stack; daemon: the shared fd, `Copy`).
     type Gpu: RmCall;
-    /// What must outlive an armed event object (kernel: `KBox<EventCtx>`; helper: `()`).
+    /// What must outlive an armed event object (kernel: `KBox<EventCtx>`; daemon: `()`).
     type EventKeep;
-    /// Major of the running driver (kernel: from the F17 handshake; helper:
+    /// Major of the running driver (kernel: from the F17 handshake; daemon:
     /// /proc/driver/nvidia/version). Selects branch-dependent control ids
     /// ([`abi::SystemCtrl::for_major`], design §4.3.1).
     fn driver_major(&self) -> u32;
     /// RM GPU ids to consider, in `out[..n]`. Kernel: NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS (F27).
-    /// Helper: the CARD_INFO list taken at open (ATTACH_GPUS_TO_FD works once per fd, nv.c
+    /// Daemon: the CARD_INFO list taken at open (ATTACH_GPUS_TO_FD works once per fd, nv.c
     /// 620.85.02). Err: the RM status.
     fn gpu_ids(&self, out: &mut [u32; MAX_GPUS]) -> Result<usize, u32>;
-    /// Kernel: `open_gpu` + `alloc_stack`. Helper: open /dev/nvidiaN + NV_ESC_REGISTER_FD. Err: a
-    /// negative errno; `-EINTR` ([`EINTR`]) when a stop request ended it (the helper's wait for
+    /// Kernel: `open_gpu` + `alloc_stack`. Daemon: open /dev/nvidiaN + NV_ESC_REGISTER_FD. Err: a
+    /// negative errno; `-EINTR` ([`EINTR`]) when a stop request ended it (the daemon's wait for
     /// the device node), which is not a failure to report.
     fn open_gpu(&self, gpu_id: u32) -> Result<Self::Gpu, i32>;
-    /// Kernel: `close_gpu` (the stack frees on drop). Helper: nothing (the fd closes on drop).
+    /// Kernel: `close_gpu` (the stack frees on drop). Daemon: nothing (the fd closes on drop).
     fn close_gpu(&self, gpu_id: u32);
     /// The event object to allocate for `kind` on GPU index `gpu`. Kernel:
-    /// NV01_EVENT_KERNEL_CALLBACK_EX with `data` = &EventCtx.cb. Helper: NV01_EVENT_OS_EVENT with
+    /// NV01_EVENT_KERNEL_CALLBACK_EX with `data` = &EventCtx.cb. Daemon: NV01_EVENT_OS_EVENT with
     /// `data` = ctl fd (after NV_ESC_ALLOC_OS_EVENT at open). None: not available.
     fn event_target(&self, gpu: usize, kind: EventKind) -> Option<EventTarget<Self::EventKeep>>;
 }
@@ -102,7 +102,7 @@ pub(crate) struct EventTarget<K> {
 }
 
 /// Major of an `N.N[.N…]` version string (digits and dots only): the kernel's F17 handshake
-/// string and the helper's `/proc/driver/nvidia/version` token.
+/// string and the daemon's `/proc/driver/nvidia/version` token.
 pub(crate) fn parse_major(v: &[u8]) -> Option<u32> {
     if v.is_empty() || !v.iter().all(|&b| b.is_ascii_digit() || b == b'.') {
         return None;
