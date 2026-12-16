@@ -47,6 +47,26 @@ KASAN, lockdep, ODEBUG) or a new W/D/B/M/L taint.
 | `queue_full` | 22 re-attaches queue 66 requests: 64 kept; enabling refused while full; works after draining |
 | `cycles` | `VMTEST_CYCLES` (20) load, add, configure, remove (with an open monitor), re-attach, unload cycles |
 
+## Upstream CEC core bug B1: `cec-monitor-all.sh`
+
+`tests/vm/cec-monitor-all.sh [KERNEL...]` is a before/after test of `cec-monitor-all.patch`, a
+fix for `drivers/media/cec/core/cec-adap.c`: monitor-all opened on an already enabled adapter
+never reaches the driver, and closing it on a disabled adapter tells the driver again. For each
+kernel it runs the `b1_*` probes of `ctl_client.py` with the kernel's own `cec.ko`, with the
+CEC core of the matching upstream release rebuilt here, and with that source plus the patch
+(`--cec-ko`). The probes PASS only with the fix:
+
+| Probe | Checks |
+|---|---|
+| `b1_late_monitor` | our module: `cec-ctl -M` after `--playback` gives `MONITOR_ALL` 1 |
+| `b1_close_hpd_low` | our module: closing `-M` after the physical address went invalid sends no second `MONITOR_ALL` 0 |
+| `b1_dp_late_monitor` | `drm_dp_cec.c` (amdgpu, i915, nouveau) through `dp-cec-fake/`: `-M` after `--playback` writes `DP_CEC_SNOOPING_ENABLE` to DPCD 0x3001 |
+| `b1_dp_close_hpd_low` | `drm_dp_cec.c`: closing `-M` with HPD low makes no AUX access |
+
+`dp-cec-fake/` is a test module that runs the kernel's `drm_dp_cec.c` on an emulated DPCD and
+logs every access to 0x3001; the DP probes need `CONFIG_DRM_DISPLAY_DP_AUX_CEC` (Debian 6.12
+and the host, not the debug kernel).
+
 ## Requirements and cache
 
 No root. `/dev/kvm`, `curl`, `bsdtar`, `python3`, `make`, gcc and clang (for clang-built
@@ -61,6 +81,7 @@ filesystem read-only). Everything else lives in `$VMTEST_CACHE` (default `~/.cac
 | `kdebug/` | the debug kernel, its modules and external-module tree (the source is deleted after building) |
 | `build/<kernel>/` | the module built for each kernel |
 | `logs/<kernel>.log` | the guest's full output |
+| `b1/` | `cec-monitor-all.sh`: upstream CEC core sources and the `cec.ko`/`dp-cec-fake.ko` builds |
 
 Each part is rebuilt when its pinned versions (or `debug.config`) change; delete the cache to
 start over. The cache holds about 480 MB. On 16 cores, a run from an empty cache downloads about

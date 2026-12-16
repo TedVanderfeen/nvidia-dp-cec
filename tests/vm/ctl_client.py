@@ -164,14 +164,29 @@ def loaded():
     return os.path.exists(f"/sys/module/{MOD}")
 
 
+CEC_KO = None  # --cec-ko: a cec.ko to load instead of the kernel's own
+DP_KO = None  # --dp-ko: tests/vm/dp-cec-fake built for this kernel
+
+
+def load_cec():
+    if os.path.exists("/sys/module/cec"):
+        return
+    if CEC_KO:
+        run("modprobe", "rc_core")  # its dependency with CONFIG_MEDIA_CEC_RC, if present
+        rc, out = run("insmod", CEC_KO)
+        check(rc == 0, f"insmod {CEC_KO}: {out.strip()}")
+    else:
+        rc, out = run("modprobe", "cec")
+        check(rc == 0, f"modprobe cec: {out.strip()}")
+
+
 def insmod(ko):
     # The driver core removes a driver's sysfs directory only at its kobject's release,
     # which CONFIG_DEBUG_KOBJECT_RELEASE delays by up to 4 s after rmmod; registering the
     # auxiliary driver again before that fails with EEXIST.
     wait_until(lambda: not os.path.exists(f"/sys/bus/auxiliary/drivers/{MOD}.cec"), 10,
                "the previous load's auxiliary driver to leave sysfs")
-    rc, out = run("modprobe", "cec")
-    check(rc == 0, f"modprobe cec: {out.strip()}")
+    load_cec()
     rc, out = run("insmod", ko)
     check(rc == 0, f"insmod: {out.strip()}")
     wait_until(lambda: os.path.exists(CTL), 5, CTL)
@@ -413,6 +428,10 @@ def is_req(t, value=None, aid=None, msg=None):
 
 # ------------------------------------------------------------------- scenarios
 
+def info(msg):
+    print(f"    info: {msg}", flush=True)
+
+
 class Ctx:
     def __init__(self, ko, kmsg):
         self.ko = ko
@@ -420,6 +439,7 @@ class Ctx:
         self.helpers = []
         self.procs = []
         self.fds = []
+        self.undo = []  # commands run at cleanup, after the processes and files
 
     def helper(self, **kw):
         h = Helper(**kw)
@@ -447,7 +467,9 @@ class Ctx:
             h.close()
         for fd in self.fds:
             os.close(fd)
-        self.procs, self.helpers, self.fds = [], [], []
+        for cmd in reversed(self.undo):
+            run(*cmd, timeout=60)
+        self.procs, self.helpers, self.fds, self.undo = [], [], [], []
 
 
 def configured(ctx, caps=CAP_SNOOPING, monitor=False):
@@ -1040,6 +1062,134 @@ def sc_cycles(ctx, n):
     check(ctx.kmsg.count(r"nvidia_dp_cec: helper attached") >= n, "cycles missing from log")
 
 
+# ------------------------------------------- upstream CEC core bug B1 (probes)
+#
+# Not part of the default run: they test the kernel's drivers/media/cec/core, and PASS
+# only on a kernel with the fix (tests/vm/cec-monitor-all.sh, tests/vm/cec-monitor-all.patch).
+
+def mon_reqs(h, mark, end=None):
+    return [r.value for r in h.since(mark)[:end if end is None else end - mark]
+            if r.type == REQ_MONITOR_ALL]
+
+
+def sc_b1_late_monitor(ctx):
+    """Monitor-all opened while the adapter is already enabled (configured LA)."""
+    h, aid, dev, _ = configured(ctx)
+    m = h.mark()
+    mon = ctx.proc("cec-ctl", "-d", f"/dev/{dev}", "-M")
+    mon.wait_text(r"Initial Event")
+    time.sleep(0.5)
+    on = mon_reqs(h, m)
+    m2 = h.mark()
+    mon.stop()
+    time.sleep(0.5)
+    off = mon_reqs(h, m2)
+    info(f"MONITOR_ALL requests: opening -M {on}, closing it {off}")
+    check(on == [1], "opening monitor-all on an enabled adapter did not enable it")
+    check(off == [0], "closing it did not disable it once")
+
+
+def sc_b1_close_hpd_low(ctx):
+    """Monitor-all closed while the adapter is disabled (physical address invalid)."""
+    h, aid, dev, mon = configured(ctx, monitor=True)
+    m = h.mark()
+    h.set_pa(aid, 0xffff)
+    h.wait_req(is_req(REQ_ENABLE, 0, aid), mark=m, what="ENABLE 0")
+    time.sleep(0.3)
+    m2 = h.mark()
+    mon.stop()
+    time.sleep(0.5)
+    at_hpd, at_close = mon_reqs(h, m, m2), mon_reqs(h, m2)
+    info(f"MONITOR_ALL requests: physical address invalidated {at_hpd}, -M closed {at_close}")
+    check(at_hpd == [0], "invalidating the physical address did not disable monitor-all")
+    check(at_close == [], "monitor-all disabled again on a disabled adapter")
+
+
+def dp_setup(ctx):
+    """dp-cec-fake: drm_dp_cec.c's adapter on an emulated DPCD, HPD high."""
+    check(DP_KO, "needs --dp-ko")
+    rc, out = run("modprobe", "drm_display_helper")
+    check(rc == 0, f"modprobe drm_display_helper: {out}")
+    before = set(cec_devs())
+    rc, out = run("insmod", DP_KO)
+    check(rc == 0, f"insmod {DP_KO}: {out}")
+    ctx.undo.append(("rmmod", "dp_cec_fake"))
+    with open("/sys/kernel/debug/dp_cec_fake/hpd", "w") as f:
+        f.write("1")
+    devs = wait_until(lambda: set(cec_devs()) - before, 5, "the DP adapter")
+    dev = devs.pop()
+    wait_until(lambda: os.path.exists(f"/dev/{dev}"), 5, f"/dev/{dev}")
+    return dev
+
+
+def dp_hpd(on):
+    with open("/sys/kernel/debug/dp_cec_fake/hpd", "w") as f:
+        f.write("1" if on else "0")
+
+
+def dp_log(ctx, mark):
+    """dp-cec-fake's 0x3001 and HPD-low lines since mark; drm_dp_dpcd_access() retries a
+    failed access 32 times, so a run of equal lines becomes one "line (xN)"."""
+    out = []
+    for line in ctx.kmsg.poll()[mark:]:
+        if not line.startswith("dp_cec_fake: ") or not ("0x3001" in line or "HPD low:" in line):
+            continue
+        line = line.split(": ", 1)[1]
+        if out and out[-1][0] == line:
+            out[-1][1] += 1
+        else:
+            out.append([line, 1])
+    return [line if n == 1 else f"{line} (x{n})" for line, n in out]
+
+
+def sc_b1_dp_late_monitor(ctx):
+    """drm_dp_cec.c (amdgpu, i915, nouveau): monitor-all opened on an enabled adapter."""
+    dev = dp_setup(ctx)
+    rc, out = cec_ctl(dev, "--playback")
+    check(rc == 0 and "Logical Address          : 4" in out, f"--playback:\n{out}")
+    m = ctx.kmsg.mark()
+    mon = ctx.proc("cec-ctl", "-d", f"/dev/{dev}", "-M")
+    mon.wait_text(r"Initial Event")
+    time.sleep(0.5)
+    on = dp_log(ctx, m)
+    m2 = ctx.kmsg.mark()
+    mon.stop()
+    time.sleep(0.5)
+    off = dp_log(ctx, m2)
+    info(f"DPCD 0x3001 opening -M: {on or 'nothing'}; closing it: {off or 'nothing'}")
+    check(any("snooping on" in line for line in on), "DP_CEC_SNOOPING_ENABLE never written")
+    check(any("snooping off" in line for line in off), "snooping not turned off at close")
+
+
+def sc_b1_dp_close_hpd_low(ctx):
+    """drm_dp_cec.c: monitor-all closed while HPD is low."""
+    dev = dp_setup(ctx)
+    m0 = ctx.kmsg.mark()
+    mon = ctx.proc("cec-ctl", "-d", f"/dev/{dev}", "-M")
+    mon.wait_text(r"Initial Event")
+    wait_until(lambda: any("snooping on" in line for line in dp_log(ctx, m0)), 3,
+               "snooping on (adapter enabled by monitor-all)")
+    m = ctx.kmsg.mark()
+    dp_hpd(False)
+    ctx.kmsg.wait(r"dp_cec_fake: HPD low")
+    time.sleep(0.3)
+    at_hpd = dp_log(ctx, m)
+    m2 = ctx.kmsg.mark()
+    mon.stop()
+    time.sleep(0.5)
+    at_close = dp_log(ctx, m2)
+    info(f"DPCD at HPD low: {at_hpd or 'nothing'}; at -M close: {at_close or 'nothing'}")
+    check(at_close == [], "AUX access to the absent sink when monitor-all closed")
+
+
+PROBES = [
+    ("b1_late_monitor", sc_b1_late_monitor),
+    ("b1_close_hpd_low", sc_b1_close_hpd_low),
+    ("b1_dp_late_monitor", sc_b1_dp_late_monitor),
+    ("b1_dp_close_hpd_low", sc_b1_dp_close_hpd_low),
+]
+
+
 SCENARIOS = [
     ("load_unload", sc_load_unload),
     ("hello_version", sc_hello),
@@ -1125,17 +1275,23 @@ def main():
     ap.add_argument("--ko", required=True)
     ap.add_argument("--label", required=True)
     ap.add_argument("--cycles", type=int, default=0)
-    ap.add_argument("--only", nargs="*")
+    ap.add_argument("--only", nargs="*", help="scenarios; the b1_* probes run only if named")
+    ap.add_argument("--cec-ko", help="load this cec.ko instead of the kernel's own")
+    ap.add_argument("--dp-ko", help="tests/vm/dp-cec-fake built for this kernel")
     args = ap.parse_args()
+    global CEC_KO, DP_KO
+    CEC_KO, DP_KO = args.cec_ko, args.dp_ko
     if not os.path.ismount("/sys/kernel/debug"):
         subprocess.run(["mount", "-t", "debugfs", "debugfs", "/sys/kernel/debug"], check=True)
     boot_log = run("dmesg")[1]
     debug = [name for name, line in (("KASAN", "KernelAddressSanitizer initialized"),
                                      ("lockdep", "Lock dependency validator"))
              if line in boot_log]
+    debug.append(f"cec={CEC_KO or 'stock'}")
     print(f"VMTEST-START {args.label} {os.uname().release} {' '.join(debug)}", flush=True)
     ok = True
     todo = [(n, f) for n, f in SCENARIOS if not args.only or n in args.only]
+    todo += [(n, f) for n, f in PROBES if args.only and n in args.only]
     for name, fn in todo:
         ok &= run_one(args.label, name, fn, args.ko)
     if args.cycles and (not args.only or "cycles" in args.only):

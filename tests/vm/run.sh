@@ -62,11 +62,12 @@ MAINLINE=7.3.7
 MAINLINE_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$MAINLINE.tar.xz
 DEBUG_REL=$MAINLINE-vmtest-debug
 
-# Modules a distro kernel keeps in the cache: what vng's guest needs, and cec. The rest of
-# the module tree is deleted after unpacking.
+# Modules a distro kernel keeps in the cache: what vng's guest needs, cec, and
+# drm_display_helper for dp-cec-fake (cec-monitor-all.sh). The rest of the module tree is
+# deleted after unpacking.
 KEEP_MODS=(cec virtiofs 9p 9pnet_virtio overlay fuse virtio_pci virtio_mmio virtio_console
 	virtio_blk virtio_net virtio_rng vmw_vsock_virtio_transport vsock unix i8042 atkbd
-	serio_raw crc32c_generic)
+	serio_raw crc32c_generic drm_display_helper)
 
 log() { printf '== %s\n' "$*" >&2; }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 1; }
@@ -131,7 +132,7 @@ prune_mods() { # ROOT RELEASE
 distro() { # LABEL URL RELEASE DEBS...
 	local label=$1 url=$2 rel=$3 k=$C/k/$1 d
 	shift 3
-	stamp_ok "$k/.stamp" "$*" && return
+	stamp_ok "$k/.stamp" "$* ${KEEP_MODS[*]}" && return
 	log "$label: kernel, modules and headers from $url"
 	rm -rf "$k/root"
 	mkdir -p "$k/debs" "$k/root"
@@ -145,7 +146,7 @@ distro() { # LABEL URL RELEASE DEBS...
 		xargs -r sed -i "s|^include /usr/src/|include $k/root/usr/src/|"
 	prune_mods "$k/root" "$rel"
 	rm -rf "$k/debs" "$k/root/usr/share"
-	echo "$*" >"$k/.stamp"
+	echo "$* ${KEEP_MODS[*]}" >"$k/.stamp"
 }
 
 debug_kernel() {
@@ -217,13 +218,13 @@ build_module() { # LABEL KDIR
 	echo "$b/kmod/nvidia-dp-cec.ko"
 }
 
-boot() { # LABEL IMAGE KO
-	local cmd="python3 $VM/ctl_client.py --ko $3 --label $1 --cycles $CYCLES"
+boot() { # LABEL IMAGE KO [CTL_CLIENT_ARGS...]
+	local cmd="python3 $VM/ctl_client.py --ko $3 --label $1 --cycles $CYCLES ${*:4}"
 	[ -n "${VMTEST_ONLY:-}" ] && cmd+=" --only $VMTEST_ONLY"
 	# a scratch cwd: vng shares the cwd with the guest. vng's default 1 GiB of memory:
 	# with --memory 2G the CachyOS 7.3 kernel hangs in ACPI init under this QEMU.
 	(cd "$C/logs" && timeout 1800 vng -r "$2" --cpus 2 --exec "$cmd") 2>&1 |
-		tee "$C/logs/$1.log" | grep --line-buffered -E '^VMTEST|^    kmsg' || true
+		tee "$C/logs/$1.log" | grep --line-buffered -E '^VMTEST|^    (kmsg|info)' || true
 }
 
 matrix() {
@@ -277,4 +278,5 @@ main() {
 	matrix "${labels[@]}"
 }
 
-main "$@"
+# cec-monitor-all.sh sources this file for its functions
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"

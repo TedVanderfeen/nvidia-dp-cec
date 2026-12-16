@@ -1,0 +1,86 @@
+From 8601799e2a06a79d1ee25b52c9b500c61c22b848 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <EMAIL>
+Date: Wed, 16 Dec 2026 12:59:59 +1000
+Subject: [PATCH] media: cec: core: enable monitor modes on an already enabled
+ adapter
+
+Since commit f9222f8ca18b ("media: cec-adap.c: drop activate_cnt, use
+state info instead"), cec_monitor_all_cnt_inc() only calls
+cec_adap_enable(), which calls adap_monitor_all_enable(true) only when
+the adapter goes from disabled to enabled. So if the adapter is already
+enabled, e.g. because it has claimed a logical address, the first
+CEC_MODE_MONITOR_ALL filehandle never turns on monitor-all mode in the
+driver, and messages between other devices stay invisible until the
+adapter is disabled and enabled again (e.g. by an HPD toggle).
+cec_monitor_pin_cnt_inc() has the same problem.
+
+The decrement paths call adap_monitor_all/pin_enable(false) even when the
+adapter is disabled, after cec_adap_enable() has already turned the mode
+off, so the driver may touch hardware that is unpowered (needs_hpd).
+
+Call the op directly when the adapter is already enabled, and call it
+with false only while the adapter is enabled.
+
+Found with an AI coding assistant (Claude) while testing a DP
+CEC-Tunneling-over-AUX driver.
+
+Fixes: f9222f8ca18b ("media: cec-adap.c: drop activate_cnt, use state info instead")
+Cc: stable@vger.kernel.org
+---
+ drivers/media/cec/core/cec-adap.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/cec/core/cec-adap.c b/drivers/media/cec/core/cec-adap.c
+index ee8a200b9803..b345592e6165 100644
+--- a/drivers/media/cec/core/cec-adap.c
++++ b/drivers/media/cec/core/cec-adap.c
+@@ -2282,7 +2282,14 @@ int cec_monitor_all_cnt_inc(struct cec_adapter *adap)
+ 	if (adap->monitor_all_cnt++)
+ 		return 0;
+ 
+-	ret = cec_adap_enable(adap);
++	/*
++	 * An enabled adapter is not enabled again, so cec_adap_enable()
++	 * would not turn on monitor-all mode: do it here.
++	 */
++	if (adap->is_enabled)
++		ret = call_op(adap, adap_monitor_all_enable, true);
++	else
++		ret = cec_adap_enable(adap);
+ 	if (ret)
+ 		adap->monitor_all_cnt--;
+ 	return ret;
+@@ -2294,7 +2301,9 @@ void cec_monitor_all_cnt_dec(struct cec_adapter *adap)
+ 		return;
+ 	if (--adap->monitor_all_cnt)
+ 		return;
+-	WARN_ON(call_op(adap, adap_monitor_all_enable, false));
++	/* Monitor-all mode is already off while the adapter is disabled */
++	if (adap->is_enabled)
++		WARN_ON(call_op(adap, adap_monitor_all_enable, false));
+ 	cec_adap_enable(adap);
+ }
+ 
+@@ -2310,7 +2319,11 @@ int cec_monitor_pin_cnt_inc(struct cec_adapter *adap)
+ 	if (adap->monitor_pin_cnt++)
+ 		return 0;
+ 
+-	ret = cec_adap_enable(adap);
++	/* As in cec_monitor_all_cnt_inc() */
++	if (adap->is_enabled)
++		ret = call_op(adap, adap_monitor_pin_enable, true);
++	else
++		ret = cec_adap_enable(adap);
+ 	if (ret)
+ 		adap->monitor_pin_cnt--;
+ 	return ret;
+@@ -2322,7 +2335,8 @@ void cec_monitor_pin_cnt_dec(struct cec_adapter *adap)
+ 		return;
+ 	if (--adap->monitor_pin_cnt)
+ 		return;
+-	WARN_ON(call_op(adap, adap_monitor_pin_enable, false));
++	if (adap->is_enabled)
++		WARN_ON(call_op(adap, adap_monitor_pin_enable, false));
+ 	cec_adap_enable(adap);
+ }
+ 
