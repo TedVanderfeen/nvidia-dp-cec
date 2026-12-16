@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The pump's timing rules (`daemon/src/pump.rs`, tracker D17; review E3a), the run after a system
-//! resume (design §5.2) and the fallback to polling. Which adapters an IRQ polls is the engine's
-//! (`test_engine.rs`).
+//! The pump's timing rules (`daemon/src/pump.rs`, tracker D17; review E3a): the flat 5 s check
+//! with DP IRQ events, the check at once after a hotplug event or a resume (design §5.2), 20 ms
+//! while a transmit is pending, and the fallback to polling. Which adapters an IRQ polls is the
+//! engine's (`test_engine.rs`).
 
 use crate::pump::*;
 
-const IDLE: Activity = Activity { any_enabled: false, tx_since: None, written: 0 };
-const ON: Activity = Activity { any_enabled: true, tx_since: None, written: 0 };
+const IDLE: Activity = Activity { any_enabled: false, tx_since: None };
+const ON: Activity = Activity { any_enabled: true, tx_since: None };
+/// The check interval with DP IRQ events.
+const C: u64 = IRQ_CHECK_MS;
 
 /// Enabled, with a transmit pending since `t`.
 const fn tx(t: u64) -> Activity {
-    Activity { any_enabled: true, tx_since: Some(t), written: 0 }
+    Activity { any_enabled: true, tx_since: Some(t) }
 }
 
 fn due(scan: bool, poll: bool, check: bool) -> Due {
@@ -37,32 +40,34 @@ fn first_run_does_everything() {
 }
 
 #[test]
-fn events_armed_safety_poll_every_second() {
+fn events_armed_safety_poll_and_check_every_five_seconds() {
+    assert_eq!(C, 5000);
     let mut p = started(ON);
-    assert_eq!(p.next_wake(0, ON), IRQ_SAFETY_MS);
-    assert!(!p.begin(500, ON, false).poll);
-    assert!(!p.begin(999, ON, false).poll);
-    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
+    assert_eq!(p.next_wake(0, ON), C);
+    assert!(!p.begin(1000, ON, false).poll);
+    assert!(!p.begin(C - 1, ON, false).poll);
+    // the rescan has the same interval
+    assert_eq!(p.begin(C, ON, false), due(true, true, true));
     assert_eq!(p.polled(false), Verdict::Fine);
-    assert_eq!(p.next_wake(1000, ON), 2000);
+    assert_eq!(p.next_wake(C, ON), 2 * C);
 }
 
 #[test]
-fn idle_is_one_poll_per_second_even_after_an_irq() {
+fn idle_is_one_poll_per_check_even_after_an_irq() {
     // The state check rides on the safety poll; an IRQ poll must not pull the
-    // two timers apart (2 reads/s).
+    // two timers apart (two reads per interval).
     let mut p = started(ON);
     assert_eq!(p.begin(300, ON, true), IRQ_POLL);
-    assert_eq!(p.next_wake(300, ON), STATE_CHECK_MS);
-    let mut polls = 0;
+    assert_eq!(p.next_wake(300, ON), C);
+    let mut polls = Vec::new();
     let mut t = 300;
-    while t < 5000 {
+    while t < 4 * C {
         t = p.next_wake(t, ON);
         let d = p.begin(t, ON, false);
         assert!(d.poll && d.check, "at {t}: {d:?}");
-        polls += 1;
+        polls.push(t);
     }
-    assert_eq!(polls, 5); // 1000, 2000, 3000, 4000, 5000
+    assert_eq!(polls, [C, 2 * C, 3 * C, 4 * C]);
 }
 
 #[test]
@@ -70,8 +75,9 @@ fn irq_polls_at_once() {
     let mut p = started(ON);
     assert_eq!(p.begin(300, ON, true), IRQ_POLL);
     assert_eq!(p.polled(true), Verdict::Fine);
-    // the check (and with it the safety poll) stays at 1000
-    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
+    // the check (and with it the safety poll) stays at C
+    assert_eq!(p.next_wake(300, ON), C);
+    assert_eq!(p.begin(C, ON, false), due(true, true, true));
 }
 
 #[test]
@@ -88,8 +94,9 @@ fn transmit_wake_polls_nothing_before_poll_ms() {
         assert_eq!(p.next_wake(t, tx(500)), t + POLL_MS);
     }
     assert!(p.irq_mode());
-    // transmit done: the state check (and safety poll) at 1000 comes next
-    assert_eq!(p.next_wake(560, ON), STATE_CHECK_MS);
+    // transmit done: the state check at C comes next; the transmit's polls don't move it
+    assert_eq!(p.next_wake(560, ON), C);
+    assert_eq!(p.begin(C, ON, false), due(true, true, true));
 }
 
 #[test]
@@ -117,10 +124,24 @@ fn poll_every_20ms_without_events() {
 }
 
 #[test]
+fn without_events_a_check_every_second_and_a_poll_every_20ms() {
+    let mut p = Pump::new(false);
+    p.begin(0, ON, false);
+    let mut checks = 0;
+    for t in (POLL_MS..=30_000).step_by(POLL_MS as usize) {
+        assert_eq!(p.next_wake(t - POLL_MS, ON), t);
+        let d = p.begin(t, ON, false);
+        assert!(d.poll);
+        checks += u32::from(d.check);
+    }
+    assert_eq!(checks, 30);
+}
+
+#[test]
 fn gpu_without_events_after_start_switches_to_polling() {
     // Started with events (no GPU yet); a GPU without DP IRQ events appears.
     let mut p = started(ON);
-    assert_eq!(p.next_wake(0, ON), IRQ_SAFETY_MS);
+    assert_eq!(p.next_wake(0, ON), C);
     p.events_unavailable();
     assert!(!p.irq_mode());
     assert_eq!(p.next_wake(0, ON), POLL_MS);
@@ -142,50 +163,70 @@ fn nothing_enabled_nothing_polled() {
 }
 
 #[test]
-fn resume_scans_polls_and_checks_at_once() {
+fn hotplug_or_resume_scans_polls_and_checks_at_once() {
     let mut p = started(ON);
     assert_eq!(p.begin(500, ON, false), Due::default());
-    p.on_resume();
+    p.check_now();
     assert_eq!(p.next_wake(501, ON), 501);
     assert_eq!(p.begin(501, ON, false), due(true, true, true));
-    // The timed poll, the check and the scan count from the resume.
-    assert_eq!(p.next_wake(501, ON), 501 + IRQ_SAFETY_MS);
+    // The timed poll, the check and the scan count from it.
+    assert_eq!(p.next_wake(501, ON), 501 + C);
     assert_eq!(p.next_wake(501, IDLE), 501 + RESCAN_MS);
-    // Nothing enabled: the resume run scans only.
+    assert!(!p.begin(C, ON, false).poll);
+    assert_eq!(p.begin(501 + C, ON, false), due(true, true, true));
+    // Nothing enabled: that run scans only.
     let mut p = started(IDLE);
-    p.on_resume();
+    p.check_now();
     assert_eq!(p.begin(700, IDLE, false), due(true, false, false));
+    // Without DP IRQ events too: the next run checks, then every STATE_CHECK_MS.
+    let mut p = Pump::new(false);
+    p.begin(0, ON, false);
+    p.begin(500, ON, false);
+    p.check_now();
+    assert_eq!(p.begin(510, ON, false), due(true, true, true));
+    assert!(!p.begin(510 + POLL_MS, ON, false).check);
+    assert!(p.begin(510 + STATE_CHECK_MS, ON, false).check);
 }
 
 #[test]
-fn resume_keeps_the_irq_counts_and_mode() {
+fn a_rescan_request_neither_polls_nor_checks() {
+    // A holder port's death: the scan at once, the check at its time.
+    let mut p = started(ON);
+    p.request_scan();
+    assert_eq!(p.next_wake(500, ON), 500);
+    assert_eq!(p.begin(500, ON, false), due(true, false, false));
+    assert_eq!(p.next_wake(500, ON), C);
+}
+
+#[test]
+fn check_now_keeps_the_irq_counts_and_mode() {
     // Two safety polls found unannounced events; a resume does not reset that count.
     let mut p = started(ON);
-    for t in [1000, 2000] {
+    for t in [C, 2 * C] {
         assert!(p.begin(t, ON, false).poll);
         assert_eq!(p.polled(true), Verdict::Fine);
     }
-    p.on_resume();
-    assert_eq!(p.begin(2500, ON, false), due(true, true, true));
+    p.check_now();
+    assert_eq!(p.begin(2 * C + 500, ON, false), due(true, true, true));
     assert_eq!(p.polled(true), Verdict::Polling);
     // Fallen back to polling: a resume does not bring the events back.
-    p.on_resume();
-    p.begin(2600, ON, false);
+    p.check_now();
+    p.begin(2 * C + 600, ON, false);
     assert!(!p.irq_mode());
-    assert_eq!(p.next_wake(2600, ON), 2600 + POLL_MS);
+    assert_eq!(p.next_wake(2 * C + 600, ON), 2 * C + 600 + POLL_MS);
 }
 
 #[test]
 fn three_unannounced_events_fall_back_to_polling() {
     let mut p = started(ON);
-    for (i, t) in [1000, 2000, 3000].into_iter().enumerate() {
+    for (i, t) in [C, 2 * C, 3 * C].into_iter().enumerate() {
         assert!(p.begin(t, ON, false).poll);
         let want = if i == 2 { Verdict::Polling } else { Verdict::Fine };
         assert_eq!(p.polled(true), want, "miss {}", i + 1);
     }
     assert!(!p.irq_mode());
-    assert_eq!(p.next_wake(3000, ON), 3000 + POLL_MS);
-    assert!(p.begin(3020, ON, false).poll);
+    assert_eq!(p.next_wake(3 * C, ON), 3 * C + POLL_MS);
+    assert!(p.begin(3 * C + POLL_MS, ON, false).poll);
     // no way back, and later misses don't report again
     assert_eq!(p.polled(true), Verdict::Fine);
     assert!(!p.irq_mode());
@@ -194,7 +235,7 @@ fn three_unannounced_events_fall_back_to_polling() {
 #[test]
 fn safety_polls_without_events_are_not_misses() {
     let mut p = started(ON);
-    for t in [1000, 2000, 3000, 4000] {
+    for t in [C, 2 * C, 3 * C, 4 * C] {
         assert!(p.begin(t, ON, false).poll);
         assert_eq!(p.polled(false), Verdict::Fine);
     }
@@ -204,18 +245,18 @@ fn safety_polls_without_events_are_not_misses() {
 #[test]
 fn announced_event_resets_the_miss_counter() {
     let mut p = started(ON);
-    for t in [1000, 2000] {
+    for t in [C, 2 * C] {
         p.begin(t, ON, false);
         p.polled(true);
     }
-    p.begin(2100, ON, true);
+    p.begin(2 * C + 100, ON, true);
     assert_eq!(p.polled(true), Verdict::Fine);
-    for t in [3000, 4000] {
+    for t in [3 * C, 4 * C] {
         p.begin(t, ON, false);
         assert_eq!(p.polled(true), Verdict::Fine);
     }
     assert!(p.irq_mode());
-    p.begin(5000, ON, false);
+    p.begin(5 * C, ON, false);
     assert_eq!(p.polled(true), Verdict::Polling);
 }
 
@@ -223,30 +264,30 @@ fn announced_event_resets_the_miss_counter() {
 fn irq_without_event_keeps_the_miss_count() {
     // Only an IRQ poll that finds something resets the count.
     let mut p = started(ON);
-    for t in [1000, 2000] {
+    for t in [C, 2 * C] {
         p.begin(t, ON, false);
         p.polled(true);
     }
-    p.begin(2100, ON, true);
+    p.begin(2 * C + 100, ON, true);
     assert_eq!(p.polled(false), Verdict::Fine);
-    p.begin(3000, ON, false);
+    p.begin(3 * C, ON, false);
     assert_eq!(p.polled(true), Verdict::Polling);
 }
 
 #[test]
-fn state_check_every_second_and_always_with_a_poll() {
+fn state_check_always_with_a_poll() {
     let mut p = started(ON);
-    assert!(!p.begin(999, ON, false).check);
-    assert_eq!(p.begin(1000, ON, false), due(false, true, true));
-    assert!(!p.begin(1500, ON, false).check);
-    assert_eq!(p.begin(2000, ON, false), due(false, true, true));
+    assert!(!p.begin(C - 1, ON, false).check);
+    assert_eq!(p.begin(C, ON, false), due(true, true, true));
+    assert!(!p.begin(C + 1000, ON, false).check);
     // an IRQ poll is no state check
-    assert!(!p.begin(2100, ON, true).check);
-    // deadline counts even in polling mode
+    assert!(!p.begin(C + 2000, ON, true).check);
+    assert!(p.begin(2 * C, ON, false).check);
+    // without events every STATE_CHECK_MS, and the deadline counts in polling mode
     let mut p = Pump::new(false);
     p.begin(0, ON, false);
     assert!(!p.begin(980, ON, false).check);
-    assert!(p.begin(1000, ON, false).check);
+    assert!(p.begin(STATE_CHECK_MS, ON, false).check);
 }
 
 #[test]
@@ -291,121 +332,16 @@ fn scan_by_brings_the_rescan_forward_only() {
 #[test]
 fn next_wake_takes_the_earliest_deadline() {
     let mut p = started(ON);
-    assert_eq!(p.next_wake(0, ON), 1000);
+    assert_eq!(p.next_wake(0, ON), C);
     p.begin(400, ON, true);
-    assert_eq!(p.next_wake(400, ON), 1000);
+    assert_eq!(p.next_wake(400, ON), C);
     // a pending transmit comes first
     assert_eq!(p.next_wake(400, tx(395)), 420);
     // a past deadline means now
-    assert_eq!(p.next_wake(1500, ON), 1500);
-    // rescan before anything else
-    p.begin(4990, ON, false);
-    assert_eq!(p.next_wake(4990, ON), 5000);
-}
-
-/// The times of the timed polls (each with a check) from `from` up to `to`, waking at
-/// [`Pump::next_wake`] with `act`.
-fn timed_polls(p: &mut Pump, act: Activity, from: u64, to: u64) -> Vec<u64> {
-    let mut polls = Vec::new();
-    let mut t = from;
-    loop {
-        t = p.next_wake(t, act);
-        if t > to {
-            return polls;
-        }
-        let d = p.begin(t, act, false);
-        if d.poll {
-            assert!(d.check, "at {t}: {d:?}");
-            assert_eq!(p.polled(false), Verdict::Fine);
-            polls.push(t);
-        }
-        t += 1;
-    }
-}
-
-#[test]
-fn idle_after_the_active_window_checks_every_five_seconds() {
-    // The start is activity: 1 s checks until ACTIVE_MS, then IDLE_CHECK_MS.
-    let mut p = started(ON);
-    assert_eq!(
-        timed_polls(&mut p, ON, 0, 30_000),
-        [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 14_000, 19_000, 24_000, 29_000]
-    );
-    // without DP IRQ events nothing changes: a check every second, a poll every POLL_MS
-    let mut p = Pump::new(false);
-    p.begin(0, ON, false);
-    let mut checks = 0;
-    for t in (POLL_MS..=30_000).step_by(POLL_MS as usize) {
-        assert_eq!(p.next_wake(t - POLL_MS, ON), t);
-        let d = p.begin(t, ON, false);
-        assert!(d.poll);
-        checks += u32::from(d.check);
-    }
-    assert_eq!(checks, 30);
-}
-
-/// An event-mode pump idle since its start, its last check at 9000 (the next at 14_000).
-fn idle() -> Pump {
-    let mut p = started(ON);
-    assert_eq!(timed_polls(&mut p, ON, 0, 10_000).last(), Some(&9000));
-    assert_eq!(p.next_wake(10_000, ON), 14_000);
-    p
-}
-
-#[test]
-fn an_irq_polls_at_once_and_makes_the_pump_active() {
-    let mut p = idle();
-    // the IRQ's own poll is at once; the first check of the window a second later
-    assert_eq!(p.begin(11_500, ON, true), IRQ_POLL);
-    assert_eq!(p.polled(false), Verdict::Fine);
-    // active until 21_500, idle after
-    assert_eq!(
-        timed_polls(&mut p, ON, 11_500, 32_000),
-        [12_500, 13_500, 14_500, 15_500, 16_500, 17_500, 18_500, 19_500, 20_500, 25_500, 30_500]
-    );
-}
-
-#[test]
-fn a_transmit_makes_the_pump_active() {
-    let mut p = idle();
-    // E3a holds: nothing before the first transmit poll, which is no check
-    assert_eq!(p.begin(11_000, tx(11_000), false), Due::default());
-    assert_eq!(p.next_wake(11_000, tx(11_000)), 11_000 + POLL_MS);
-    assert_eq!(p.begin(11_020, tx(11_000), false), due(false, true, false));
-    assert_eq!(p.polled(true), Verdict::Fine);
-    // done: 1 s checks from a second after the transmit to ACTIVE_MS after its result
-    assert_eq!(timed_polls(&mut p, ON, 11_020, 27_000), [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 26].map(|s| s * 1000));
-}
-
-#[test]
-fn a_received_frame_makes_the_pump_active() {
-    // A safety poll at 14_000 finds a frame no IRQ announced (one miss).
-    let mut p = idle();
-    assert_eq!(p.begin(14_000, ON, false), due(false, true, true));
-    assert_eq!(p.polled(true), Verdict::Fine);
-    assert_eq!(timed_polls(&mut p, ON, 14_000, 20_000), [15, 16, 17, 18, 19, 20].map(|s| s * 1000));
-    // without one it stays idle
-    let mut p = idle();
-    p.begin(14_000, ON, false);
-    assert_eq!(p.polled(false), Verdict::Fine);
-    assert_eq!(timed_polls(&mut p, ON, 14_000, 20_000), [19_000]);
-}
-
-#[test]
-fn an_aux_error_or_a_state_write_makes_the_pump_active() {
-    // An AUX error or a re-arm the engine saw in the poll at 14_000.
-    let mut p = idle();
-    p.begin(14_000, ON, false);
-    p.polled(false);
-    p.active(14_000);
-    assert_eq!(timed_polls(&mut p, ON, 14_000, 30_000), [15_000, 16_000, 17_000, 18_000, 19_000, 20_000, 21_000, 22_000, 23_000, 28_000]);
-    // A state write at 12_000 (an enable or logical address request): 1 s checks from 13_000.
-    let mut p = idle();
-    let written = Activity { written: 12_000, ..ON };
-    assert_eq!(p.next_wake(12_000, ON), 14_000);
-    assert_eq!(p.next_wake(12_000, written), 13_000);
-    assert_eq!(p.begin(12_000, written, false), Due::default());
-    assert_eq!(timed_polls(&mut p, written, 12_000, 27_000), [13, 14, 15, 16, 17, 18, 19, 20, 21, 26].map(|s| s * 1000));
+    assert_eq!(p.next_wake(C + 500, ON), C + 500);
+    // a rescan brought forward before the check
+    p.scan_by(3000);
+    assert_eq!(p.next_wake(400, ON), 3000);
 }
 
 #[test]

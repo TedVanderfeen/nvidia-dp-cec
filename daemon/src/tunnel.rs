@@ -300,8 +300,8 @@ pub(crate) struct Serviced {
 /// [`poll`], and with `check` its state compared with `c` and re-armed as
 /// [`ensure_state`] does (F11, F13), from one block read (module
 /// documentation). `check` is the pump's state check cadence
-/// ([`crate::pump::STATE_CHECK_MS`], [`crate::pump::IDLE_CHECK_MS`] while
-/// idle) and the stale-readback guard
+/// ([`crate::pump::IRQ_CHECK_MS`], [`crate::pump::STATE_CHECK_MS`] without
+/// DP IRQ events) and the stale-readback guard
 /// ([`crate::pump::AdapterClock::check_due`]) together.
 pub(crate) fn service<B: AuxBackend + ?Sized>(
     b: &mut B,

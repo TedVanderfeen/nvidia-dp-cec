@@ -20,7 +20,7 @@ use crate::engine::{
     adapter_release, adapter_request, adapter_transmit, AdapterId, CecPort, DisplayFacts, Engine, Request, Signals,
 };
 use crate::host::{Level, PciAddr};
-use crate::pump::{ACTIVE_MS, IDLE_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, STATE_CHECK_MS, TX_TIMEOUT_MS};
+use crate::pump::{IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, TX_TIMEOUT_MS};
 use crate::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
 use crate::rm::session::Session;
 use crate::rm::EventKind;
@@ -34,6 +34,8 @@ const BUS: u16 = 0x01;
 const PCI: PciAddr = PciAddr { domain: 0, bus: BUS as u32, devfn: 0 };
 const TV_EDID: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\x00tv edid";
 const IDENT: &[u8; DP_DEVICE_ID_LEN] = b"\x00\x1c\xf87218\0\0\x10\x01\x02";
+/// The state check (and safety poll) interval with DP IRQ events.
+const C: u64 = IRQ_CHECK_MS;
 
 /// A DP→HDMI adapter with CEC tunnelling (CH7218-like) and an EDID.
 fn cec_display(id: u32) -> FakeDisplay {
@@ -279,7 +281,7 @@ fn transmit_result_is_reported_once() {
     assert_eq!(r.tx_done(), [TX_OK]);
     // no transmit pending any more: a later result is not reported
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(100 + 2 * STATE_CHECK_MS);
+    r.run_at(C);
     assert_eq!(r.tx_done(), [TX_OK]);
 }
 
@@ -423,26 +425,29 @@ fn resume_rescans_probes_again_and_polls_at_once() {
     let lists = |r: &Rig| r.rm.calls().iter().filter(|c| matches!(c, Call::Control { cmd, .. } if *cmd == supported)).count();
     let probes = |r: &Rig| r.dpcd(TV, |f| f.reads.iter().filter(|&&(a, _)| a == DP_CEC_TUNNELING_CAPABILITY).count());
     let (listed, probed) = (lists(&r), probes(&r));
-    // A message waits, but nothing is due before the safety poll at 1010: a run at 500 does
-    // nothing.
+    // A message waits, but nothing is due before the check at C: a run at 1500 does nothing.
     r.dpcd(TV, |f| {
         f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
         f.set(DP_CEC_RX_MESSAGE_INFO, DP_CEC_RX_MESSAGE_ENDED | 1);
         f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
         f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x36);
     });
-    r.run_at(500);
+    r.run_at(1500);
     assert!(r.take_reports().is_empty());
+    // The adapter lost its state during the sleep (its state has been stable for a second).
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
     // After a resume the next run scans with the caches forgotten (the display list is queried
-    // and the display probed again), and polls.
+    // and the display probed again), polls and checks.
     r.sig.resume();
-    assert_eq!(r.run_at(501), STATE_CHECK_MS, "the next timed poll and check count from the resume");
+    assert_eq!(r.run_at(1501), C, "the next timed poll and check count from the resume");
+    assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
     let id = r.id(TV);
     assert_eq!(
         r.take_reports(),
         [
             Report::DisplaySeen {
-                now: 501,
+                now: 1501,
                 gpu: 0,
                 facts: DisplayFacts {
                     pci: PCI,
@@ -455,14 +460,14 @@ fn resume_rescans_probes_again_and_polls_at_once() {
                 edid: Some(TV_EDID.to_vec()),
                 id: Some(id),
             },
-            Report::ScanDone { now: 501, rescan_by: None },
+            Report::ScanDone { now: 1501, rescan_by: None },
             Report::Received { id, msg: vec![0x04, 0x36] },
         ]
     );
     assert!(lists(&r) > listed);
     assert!(probes(&r) > probed);
     // The resume is taken once.
-    r.run_at(502);
+    r.run_at(1502);
     assert!(r.take_reports().is_empty());
 }
 
@@ -500,7 +505,7 @@ fn a_lone_poll_failure_is_debug_and_the_recovery_counted() {
         Level::Debug,
         "GPU 0000:01:00.0 display 0x100: poll failed (EIO: RM status 0xffff; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
     ));
-    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(10 + C);
     assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 1 errors"));
     assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
 }
@@ -515,7 +520,7 @@ fn fail_once_then_recover(r: &mut Rig, at: u64) {
     r.dpcd(TV, |f| f.script(&[NACK; 2]));
     r.run_at(at);
     r.dpcd(TV, |f| f.script.clear());
-    r.run_at(at + STATE_CHECK_MS);
+    r.run_at(at + C);
 }
 
 /// After a lone RM_AUX_DEAD failure, the display went and came back, then
@@ -544,9 +549,9 @@ fn a_lone_poll_failure_before_the_display_goes_logs_no_warning() {
     // back and re-enabled
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug();
-    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(10 + C);
     r.enable(TV);
-    fail_once_then_recover(&mut r, 10 + 2 * STATE_CHECK_MS);
+    fail_once_then_recover(&mut r, 10 + 2 * C);
     assert_new_run_after_the_display_went(&r.host);
 }
 
@@ -561,12 +566,12 @@ fn the_scan_dropping_the_display_ends_the_run_of_poll_errors() {
     // gone and back within the unregister delay, with tunnelling left enabled
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug();
-    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(10 + C);
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug();
-    r.run_at(10 + 2 * STATE_CHECK_MS);
+    r.run_at(10 + 2 * C);
     assert_eq!(logs_with(&r.host, "polling recovered"), Vec::<String>::new());
-    fail_once_then_recover(&mut r, 10 + 3 * STATE_CHECK_MS);
+    fail_once_then_recover(&mut r, 10 + 3 * C);
     assert_new_run_after_the_display_went(&r.host);
 }
 
@@ -580,7 +585,7 @@ fn disabling_the_adapter_ends_the_run_of_poll_errors() {
     r.run_at(10);
     r.request(TV, Request::Enable(false)).unwrap();
     r.enable(TV);
-    fail_once_then_recover(&mut r, 10 + STATE_CHECK_MS);
+    fail_once_then_recover(&mut r, 10 + C);
     assert_new_run_after_the_display_went(&r.host);
 }
 
@@ -593,8 +598,8 @@ fn poll_failures_warn_at_the_second_in_a_row_and_the_recovery_counted() {
     r.dpcd(TV, |f| f.script(&[rm(RM_AUX_DEAD, 0), NACK, NACK, NACK, NACK]));
     r.run_at(10);
     assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
-    r.run_at(10 + STATE_CHECK_MS);
-    r.run_at(10 + 2 * STATE_CHECK_MS);
+    r.run_at(10 + C);
+    r.run_at(10 + 2 * C);
     assert_eq!(
         poll_warnings(&r.host),
         [
@@ -603,7 +608,7 @@ fn poll_failures_warn_at_the_second_in_a_row_and_the_recovery_counted() {
              second: EIO: reply NACK; 1 attempt, 0 RM retry hints, 0.0 ms slept)"
         ]
     );
-    r.run_at(10 + 3 * STATE_CHECK_MS);
+    r.run_at(10 + 3 * C);
     assert!(r.host.logged(Level::Info, "display 0x100: polling recovered after 3 errors"));
 }
 
@@ -614,13 +619,13 @@ fn refused_block_reads_switch_to_single_reads_once() {
     r.enable(TV);
     r.run_at(10);
     // two state checks whose block read is refused while single reads work
-    for t in [2 * STATE_CHECK_MS, 3 * STATE_CHECK_MS] {
+    for t in [C, 2 * C] {
         r.dpcd(TV, |f| f.script(&[NACK]));
         r.run_at(t);
     }
     let text = "display 0x100: the adapter refuses one-transaction reads of 0x3001..0x300f";
     assert!(r.host.logged(Level::Warn, text));
-    r.run_at(4 * STATE_CHECK_MS);
+    r.run_at(3 * C);
     assert_eq!(r.host.logs.borrow().iter().filter(|(_, m)| m.contains(text)).count(), 1);
     assert!(r.dpcd(TV, |f| f.lens.iter().rev().take(4).all(|&n| n <= 2)));
 }
@@ -632,7 +637,7 @@ fn lost_state_is_rearmed_and_logged() {
     r.enable(TV);
     r.run_at(10);
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
-    r.run_at(2 * STATE_CHECK_MS);
+    r.run_at(C);
     assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
 }
@@ -690,13 +695,15 @@ fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     assert!(matches!(&effects(&mut reg)[..], [Effect::Register { gpu: 0, name, .. }] if name == "NVIDIA DP-1"));
     r.registry_request(&reg, 1, Request::Enable(true)).unwrap();
 
-    // Unplugged: the adapter is still serviced during the unregister delay.
+    // Unplugged: the adapter is still serviced during the unregister delay (by a poll between
+    // the scans that find it missing: an IRQ's).
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug();
     let gone = 1_000;
     r.run_registry(&mut reg, gone);
     let calls = r.dpcd(TV, |f| f.calls);
-    r.run_registry(&mut reg, gone + STATE_CHECK_MS);
+    let at = r.sig.dp_irq(0, gone + 100);
+    r.run_registry(&mut reg, at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert_eq!(effects(&mut reg), []);
     // The first scan after the delay unregisters it, without idle, and the engine stops polling.
@@ -706,14 +713,16 @@ fn registry_registers_in_the_first_scan_and_unregisters_a_gone_display() {
     assert!(matches!(&effects(&mut reg)[..], [Effect::Unregister { serial: 1, idle: false, .. }]));
     let calls = r.dpcd(TV, |f| f.calls);
     for n in 1..=3 {
-        r.run_registry(&mut reg, t + n * STATE_CHECK_MS);
+        let at = r.sig.dp_irq(0, t + n * C - 100);
+        r.run_registry(&mut reg, at);
+        r.run_registry(&mut reg, t + n * C);
     }
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
 
     // Plugged in again: probed again and registered under a fresh id.
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug();
-    r.run_registry(&mut reg, t + 4 * STATE_CHECK_MS);
+    r.run_registry(&mut reg, t + 4 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert!(matches!(&effects(&mut reg)[..], [Effect::Register { id, serial: 2, .. }] if id.0.get() == 2));
 }
@@ -754,14 +763,17 @@ fn a_display_the_scan_finds_missing_is_not_polled_in_that_run() {
     r.run_at(10); // the first poll of an enabled adapter
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug();
-    // The run at 1010 scans (hotplug) and is due to poll and check: the scan's GPU listed its
-    // displays without TV, so TV's AUX, which fails while it is gone, is left alone.
+    // The hotplug's run scans, polls and checks at once: the scan's GPU listed its displays
+    // without TV, so TV's AUX, which fails while it is gone, is left alone. So does every run
+    // whose scan finds it missing; the checks come with the rescans (both every 5 s).
     let calls = r.dpcd(TV, |f| f.calls);
-    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(20);
+    r.run_at(20 + C);
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
-    // The next run services it again while the port keeps the adapter (the framework's disable
-    // comes from the registry's side meanwhile).
-    r.run_at(10 + 2 * STATE_CHECK_MS);
+    // A poll between the scans services it again while the port keeps the adapter (the
+    // framework's disable comes from the registry's side meanwhile).
+    let at = r.sig.dp_irq(0, 20 + C + 100);
+    r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
 }
 
@@ -775,7 +787,7 @@ fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
     r.rm.fail(Op::Control(system_ctrl_ids(620).1), 0x1f);
     r.sig.hotplug();
     let calls = r.dpcd(TV, |f| f.calls);
-    r.run_at(10 + STATE_CHECK_MS);
+    r.run_at(20);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
 }
 
@@ -968,7 +980,8 @@ fn rm_calls(r: &Rig) -> (usize, usize, usize) {
 #[test]
 fn ten_idle_minutes_cost_24_rm_calls_per_minute() {
     // F100's rig: one enabled CEC display, DP IRQ and hotplug events armed, nothing happening.
-    // The first minute (the start's active window) is left out.
+    // The first minute (start-up: the first scan's EDID reads and probes, the first poll) is
+    // left out.
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
@@ -977,32 +990,23 @@ fn ten_idle_minutes_cost_24_rm_calls_per_minute() {
     run_through(&mut r, t, t + 600_000 - 1);
     let (aux, connect, edid) = rm_calls(&r);
     println!("10 idle minutes: AUX {aux}, connect state {connect}, EDID {edid}: {} per minute", (aux + connect + edid) / 10);
-    // a state check every IDLE_CHECK_MS, a scan every RESCAN_MS, no EDID
+    // a state check every IRQ_CHECK_MS, a scan every RESCAN_MS, no EDID
     assert_eq!((aux, connect, edid), (120, 120, 0));
-    assert_eq!(IDLE_CHECK_MS, RESCAN_MS);
+    assert_eq!(C, RESCAN_MS);
 }
 
 #[test]
-fn an_aux_error_or_an_irq_brings_back_the_one_second_checks() {
+fn checks_stay_five_seconds_apart_and_a_hotplug_event_checks_at_once() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
     r.enable(TV);
-    let calls = |r: &Rig| r.dpcd(TV, |f| f.calls);
-    // idle at `t`, a check due
-    let t = run_through(&mut r, 1, 2 * ACTIVE_MS);
-    let before = calls(&r);
-    r.run_at(t);
-    let idle_check = calls(&r) - before;
-    // that check fails: a check every second for ACTIVE_MS, then idle again
+    // a check due at `t`
+    let t = run_through(&mut r, 1, 3 * C);
+    // it fails: the next check is C later all the same
     r.dpcd(TV, |f| f.script(&[NACK; 2]));
-    assert_eq!(r.run_at(t + IDLE_CHECK_MS), STATE_CHECK_MS);
+    assert_eq!(r.run_at(t), C);
     r.dpcd(TV, |f| f.script.clear());
-    let t = t + IDLE_CHECK_MS;
-    let before = calls(&r);
-    let next = run_through(&mut r, t + 1, t + ACTIVE_MS + IDLE_CHECK_MS - 1);
-    assert_eq!(calls(&r) - before, 10 * idle_check, "9 checks a second apart, then one IDLE_CHECK_MS later");
-    // an IRQ (a frame): polled at once, then checks every second again
-    let t = next;
+    // an IRQ (a frame): polled at once; the check stays at its time
     let at = r.sig.dp_irq(0, t + 100);
     r.dpcd(TV, |f| {
         f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_RX_MESSAGE_INFO_VALID);
@@ -1010,8 +1014,15 @@ fn an_aux_error_or_an_irq_brings_back_the_one_second_checks() {
         f.set(DP_CEC_RX_MESSAGE_BUFFER, 0x04);
         f.set(DP_CEC_RX_MESSAGE_BUFFER + 1, 0x8f);
     });
-    assert_eq!(r.run_at(at), STATE_CHECK_MS);
+    assert_eq!(r.run_at(at), t + C - at);
     assert!(matches!(r.take_reports().last(), Some(Report::Received { .. })));
+    // The adapter lost its state, which raises no DP IRQ: RM's hotplug event (an HPD bounce)
+    // has it re-armed at once.
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
+    r.sig.hotplug();
+    assert_eq!(r.run_at(t + 200), C);
+    assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
 }
 
 #[test]
@@ -1024,21 +1035,26 @@ fn a_gone_display_is_serviced_until_its_adapter_goes() {
     r.sig.hotplug();
     r.run_at(10);
     assert_eq!(r.take_reports(), [Report::ScanDone { now: 10, rescan_by: None }]);
-    // still serviced while the module keeps the adapter (its unregister delay)
+    // still serviced while the module keeps the adapter (its unregister delay), by the polls
+    // between the scans that find it missing
     let calls = r.dpcd(TV, |f| f.calls);
-    r.run_at(10 + STATE_CHECK_MS);
+    let at = r.sig.dp_irq(0, 100);
+    r.run_at(at);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     // the module unregistered it: no more polls
     let id = r.id(TV);
     r.port.remove(id);
-    r.run_at(10 + 2 * STATE_CHECK_MS);
+    r.run_at(10 + C);
     let calls = r.dpcd(TV, |f| f.calls);
-    r.run_at(10 + 3 * STATE_CHECK_MS);
+    let at = r.sig.dp_irq(0, 10 + C + 100);
+    r.run_at(at);
+    r.run_at(10 + 2 * C);
     assert_eq!(r.dpcd(TV, |f| f.calls), calls);
     // plugged in again: probed and reported again
+    r.take_reports();
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug();
-    r.run_at(10 + 4 * STATE_CHECK_MS);
+    r.run_at(10 + 3 * C);
     assert!(r.dpcd(TV, |f| f.calls) > calls);
     assert!(matches!(r.take_reports()[0], Report::DisplaySeen { id: Some(_), .. }));
 }

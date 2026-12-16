@@ -446,7 +446,7 @@ The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 |`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept|
 |`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm (rewrite the tunneling control `0x3001` and the mask `0x300E` when the adapter reset them), idle (tunneling off, mask broadcast-only), the capability probe, and the transmit results `TX_OK`, `TX_NACK`, `TX_ERROR`|
 |`edid.rs`|Physical address and manufacturer from the EDID|
-|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 1 s safety poll that also checks the tunneling control and mask, a 5 s rescan, a 2 s transmit timeout, the per-GPU IRQ filter and coalescing, the resume reset|
+|`pump.rs`|Timing: 20 ms polling only while a transmit is pending or IRQ events are missing, a 5 s safety poll that also checks the tunneling control and mask (1 s without IRQ events), a check at once after an RM hotplug event or a resume, a 5 s rescan, a 2 s transmit timeout, which GPUs' adapters an IRQ polls, and coalescing|
 |`scan.rs`|The per-GPU display cache: `0x3000` read first, no AUX to known displays, re-probe on an EDID change and when a dropped display is listed again|
 |`attach.rs`|Which of the GPUs RM lists (`NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS`) to set up, each tried once, and what to log while none has a display|
 |`rm/`|`RmCall`, `RmClient`, the RM ABI (`abi.rs`), `Gpu` (object tree, display discovery, EDID, `GpuAux`, event handles), `Session` (the client and its GPUs)|
@@ -457,10 +457,10 @@ sees, the end of each scan, received messages and transmit results. It makes
 no registration decisions and knows no adapter names, so its log lines name
 the GPU and display ([troubleshooting](install.md#troubleshooting)). The
 first failed poll of a run logs at debug; a second in a row warns once with
-both failures' AUX details. The idle cost is the RM calls: one state check
-per second and two calls per 5 s rescan, about 84 calls per minute at about
-1 ms of CPU each (F86); the timers stay as they are until the rig
-measurements decide otherwise (D50).
+both failures' AUX details. The idle cost is the RM calls: with DP IRQ and
+hotplug events one state check per enabled adapter and one connect-state
+read per 5 s, about 24 calls per minute at about 1 ms of CPU each (F86; 84
+before, F100; D56).
 
 Traits exist only where there are two real implementations, the real one
 and a test fake:

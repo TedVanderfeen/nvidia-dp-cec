@@ -30,10 +30,12 @@
 //! [`CecPort::scan_done`] ends the scan and may ask for an earlier rescan (connector wait). A
 //! display the scan no longer reports keeps being serviced while [`CecPort::io`] still has its
 //! adapter (the registry keeps it through its unregister delay); its entry goes when `io` returns
-//! None or when it never had an adapter. It is not polled in the run whose scan found it missing:
+//! None or when it never had an adapter. It is not polled in a run whose scan found it missing:
 //! its AUX fails there, and the framework's disable (after the registry took the physical
 //! address) arrives only after the run. That run, like a disable, ends its run of poll errors
-//! without a recovery.
+//! without a recovery. With DP IRQ events the timed checks come with the rescans (both every
+//! 5 s, from the same start, a hotplug event or a resume), so a missing display is polled by
+//! IRQs and by checks a daemon-requested rescan moved apart from the scans.
 //!
 //! # Borrow order
 //!
@@ -211,7 +213,8 @@ impl Signals {
     }
 
     /// RM's hotplug notification: a display was connected or disconnected. The caller runs the
-    /// engine at once, which rescans, reads every EDID and probes every display again, and counts
+    /// engine at once, which rescans, reads every EDID and probes every display again, polls and
+    /// checks every enabled adapter (an adapter that lost its state raises no DP IRQ), and counts
     /// the notification as working ([`GpuDisplays::hotplug`]).
     pub(crate) fn hotplug(&mut self) {
         self.hotplug = true;
@@ -277,8 +280,6 @@ struct Serviced {
     rx: Option<tunnel::Event>,
     tx: Option<u32>,
     found: bool,
-    /// The poll failed or re-armed the adapter ([`Pump::active`]).
-    busy: bool,
 }
 
 /// The log prefix of an adapter: `GPU 0000:01:00.0 display 0x100`.
@@ -401,11 +402,12 @@ impl<R: RmClient> Engine<R> {
     pub(crate) fn run<C: CecPort, H: Host>(&mut self, s: &Session<R>, sig: &mut Signals, cec: &mut C, host: &H) -> u64 {
         let now = host.now_ms();
         let resumed = core::mem::take(&mut sig.resumed);
-        if resumed {
-            self.pump.on_resume();
-        }
         let hotplug = core::mem::take(&mut sig.hotplug);
         let rescan = core::mem::take(&mut sig.rescan);
+        if hotplug | resumed {
+            // An adapter that lost its state raises no DP IRQ: check them all at once.
+            self.pump.check_now();
+        }
         if hotplug | rescan | resumed {
             self.pump.request_scan();
             for g in self.gpus.iter_mut() {
@@ -426,7 +428,7 @@ impl<R: RmClient> Engine<R> {
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
         let irqs = if due.poll { core::mem::take(&mut sig.irq_gpus) } else { 0 };
-        let (mut found, mut busy) = (false, false);
+        let mut found = false;
         let Self { pump, gpus: known, slots, .. } = self;
         for slot in slots.iter_mut() {
             let Some(e) = slot else {
@@ -459,7 +461,6 @@ impl<R: RmClient> Engine<R> {
                 service(gpu, &mut io, who, now, poll, due.check, host)
             };
             found |= out.found;
-            busy |= out.busy;
             // `io` is released: the framework's adapter lock may be taken now.
             if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
                 debug(host, format_args!("{}: rx {}", who, Hex(msg)));
@@ -475,9 +476,6 @@ impl<R: RmClient> Engine<R> {
                 Level::Warn,
                 format_args!("DisplayPort IRQ events are not arriving; polling every {} ms", pump::POLL_MS),
             );
-        }
-        if busy {
-            pump.active(now);
         }
         pump.next_wake(now, activity(slots, cec)) - now
     }
@@ -607,7 +605,6 @@ fn activity<C: CecPort>(slots: &[Option<Entry>; MAX_ADAPTERS], cec: &C) -> Activ
             if let Some(t) = io.clock.tx_since() {
                 act.tx_since = Some(act.tx_since.map_or(t, |a| a.min(t)));
             }
-            act.written = act.written.max(io.clock.written());
         }
     }
     act
@@ -623,7 +620,7 @@ fn service<R: RmClient, H: Host>(
     check: bool,
     host: &H,
 ) -> Serviced {
-    let mut out = Serviced { rx: None, tx: None, found: false, busy: false };
+    let mut out = Serviced { rx: None, tx: None, found: false };
     if core::mem::take(&mut io.tx_abort) {
         out.tx = Some(TX_ERROR);
     }
@@ -657,7 +654,6 @@ fn service<R: RmClient, H: Host>(
                     host.log(Level::Info, format_args!("{}: adapter lost its CEC state, re-armed", who));
                     // The guard against stale readback applies to our own writes too.
                     io.clock.state_written(now);
-                    out.busy = true;
                 }
                 if io.poll_errors != 0 {
                     host.log(
@@ -702,7 +698,6 @@ fn service<R: RmClient, H: Host>(
                     _ => {}
                 }
                 io.poll_errors = io.poll_errors.saturating_add(1);
-                out.busy = true;
             }
         }
     }
