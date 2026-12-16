@@ -43,6 +43,10 @@ mod version;
 mod cmd;
 
 #[allow(dead_code)]
+#[path = "../../daemon/src/exit.rs"]
+mod exit;
+
+#[allow(dead_code)]
 #[path = "../../daemon/src/holder.rs"]
 mod holder;
 #[allow(dead_code)]

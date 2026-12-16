@@ -45,26 +45,9 @@ mod holder_link;
 mod holder_proto;
 #[allow(dead_code)]
 mod pulse8;
-
-/// Exit codes of `run` (design `docs/reports/serio-cec-design.md` §7.3); the unit restarts on 1
-/// and 4 (`RestartPreventExitStatus=2 3`).
 // The `allow` goes when `run` returns them (§12 step 5).
 #[allow(dead_code)]
-mod exit {
-    /// Stopped by SIGTERM or SIGINT.
-    pub(crate) const STOPPED: u8 = 0;
-    /// Runtime failure: `poll()` error, `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hung up
-    /// or broke the protocol, an outbound buffer over its cap.
-    pub(crate) const FAILURE: u8 = 1;
-    /// Permanent, this system can't be served: not root or no `CAP_SYS_ADMIN`, bad command line,
-    /// unsupported NVIDIA driver, no NVIDIA GPU at all.
-    pub(crate) const PERMANENT: u8 = 2;
-    /// The holder's protocol major differs (§2.4).
-    pub(crate) const PROTOCOL: u8 = 3;
-    /// Transient, not ready yet: NVIDIA nodes still missing after the node wait, no GPU drives a
-    /// display yet, the holder's socket missing or refusing.
-    pub(crate) const TRANSIENT: u8 = 4;
-}
+mod exit;
 
 use std::io::{self, Write};
 use std::path::Path;
