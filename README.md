@@ -119,6 +119,12 @@ HDMI replug at the adapter, with the logical address back without
 restarting cecd; an idle cost of 24 RM calls per minute with the TV in
 standby; no kernel warning.
 
+Without a GPU, in VMs of Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux and
+Fedora CoreOS (read-only `/usr` and SELinux enforcing, as on Bazzite), a
+release installs with the installer: the holder runs, the daemon stops
+cleanly without an NVIDIA driver, an upgrade keeps the running holder, and
+the uninstall leaves nothing behind.
+
 Not tested on hardware: round-trip times; several HDMI displays; suspend
 through `nvidia-suspend.service`; a prebuilt release; the installer on
 Bazzite, Fedora, Debian, Ubuntu, Arch and CachyOS, and the Arch package on

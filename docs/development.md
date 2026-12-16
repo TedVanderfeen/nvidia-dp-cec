@@ -787,10 +787,11 @@ follows `HEAD`. It stays a source build.
 
 A release is a tag `vX.Y.Z` pushed to GitHub: `.github/workflows/release.yml`
 runs `make test` and `make dist VERSION=<tag>` on `ubuntu-latest` (rustup's
-Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and publishes the two files of `dist/` as the
-release of that tag with `gh release create --generate-notes`, a
-prerelease for `v0.*`. While the repository is public it also attests their
-build provenance (`actions/attest-build-provenance`; `gh attestation verify
+Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and
+publishes the two files of `dist/` as the release of that tag with
+`gh release create --generate-notes`, a prerelease for `v0.*`. While the
+repository is public it also attests their build provenance
+(`actions/attest-build-provenance`; `gh attestation verify
 nvidia-dp-cec-x86_64.tar.gz --repo TedVanderfeen/nvidia-dp-cec` checks it).
 Run by hand (`workflow_dispatch`), the workflow builds and uploads `dist/` as
 a workflow artifact for a week, and publishes nothing. Every action is

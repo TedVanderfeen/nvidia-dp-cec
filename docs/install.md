@@ -145,17 +145,15 @@ Every system needs the kernel modules `serport` and `pulse8-cec`; the
 installer checks for them with `modinfo -n serport pulse8-cec` (see
 [Check your adapter](#check-your-adapter)) and stops when one is missing.
 Some distributions ship part of their kernel's modules in a separate
-package; when the check fails, install the one for your running kernel. The
-packages below follow from where these distributions put such drivers, not
-from a test on each:
+package; when the check fails, install the one for your running kernel:
 
 |System|Install with|What the module check may need|
 |---|---|---|
 |SteamOS|the installer|nothing: SteamOS's kernel has both|
 |Bazzite, Fedora Atomic|the installer|Bazzite builds its own kernel; if the check fails, the modules are missing from that kernel|
-|Fedora|the installer|`kernel-modules` (or `kernel-modules-extra`) for the running kernel|
+|Fedora|the installer|`kernel-modules-$(uname -r)` (the Cloud and minimal images lack it)|
 |Debian|the installer|nothing: Debian's `linux-image` packages carry every module|
-|Ubuntu|the installer|`linux-modules-extra-$(uname -r)`|
+|Ubuntu|the installer|`linux-modules-extra-$(uname -r)` (the cloud images lack it)|
 |Arch Linux, CachyOS|the [package](#arch-linux-and-cachyos) or the installer|nothing with Arch's `linux` or CachyOS's kernels|
 
 Only SteamOS has been tested on hardware ([Status](../README.md#status)).
