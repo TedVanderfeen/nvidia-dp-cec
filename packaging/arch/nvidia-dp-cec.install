@@ -27,8 +27,17 @@ _volume_hint() {
 	echo "      sudo systemctl enable --now nvidia-dp-cec-volume@USER.service"
 }
 
+# Warn if an install.sh install in /etc/systemd/system shadows the package's units
+_shadow_warn() {
+	[ -e /etc/systemd/system/nvidia-dp-cec-holder.service ] || return 0
+	echo "==> WARNING: /etc/systemd/system/nvidia-dp-cec-holder.service exists (likely from install.sh)"
+	echo "    and shadows this package's units. Remove it with install.sh --uninstall,"
+	echo "    then reinstall or run: sudo systemctl enable --now nvidia-dp-cec-holder nvidia-dp-cecd"
+}
+
 post_install() {
 	_kernel_check
+	_shadow_warn
 	# shellcheck disable=SC2046 # two unit names
 	systemctl enable $(_units)
 	if _booted; then
@@ -58,6 +67,7 @@ pre_upgrade() {
 # Never re-enables units the user disabled
 post_upgrade() {
 	_kernel_check
+	_shadow_warn
 	if ! systemctl is-enabled -q nvidia-dp-cec-holder.service 2>/dev/null; then
 		echo "==> nvidia-dp-cec-holder.service is not enabled. To run nvidia-dp-cec:"
 		echo "      sudo systemctl enable --now nvidia-dp-cec-holder.service nvidia-dp-cecd.service"
@@ -79,5 +89,8 @@ pre_remove() {
 }
 
 post_remove() {
+	if _booted; then
+		systemctl reset-failed 'nvidia-dp-cec*' 2>/dev/null || true
+	fi
 	echo "==> serport and pulse8-cec stay loaded until reboot or: sudo modprobe -r pulse8-cec serport"
 }

@@ -46,7 +46,7 @@ prepare() {
 
 build() {
 	cd "$pkgname"
-	# the daemon, dynamic: Arch has glibc and libgcc (P1)
+	# the daemon, dynamic: Arch has glibc and libgcc
 	make
 }
 
