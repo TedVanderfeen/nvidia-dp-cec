@@ -341,12 +341,19 @@ drive `Core` directly.
   because `pulse8-cec` drops `FAILED_ACK` for broadcasts. Exactly one result
   per transmit (`pulse8-cec` WARNs on a second); late results are dropped by
   `seq`.
-  - A transmit the daemon hasn't answered 1.5 s after `TRANSMIT_EOM` fails
+  - A transmit the daemon hasn't answered 1.0 s after `TRANSMIT_EOM` fails
     with `TRANSMIT_FAILED_LINE`, and the daemon gets `K seq` so it never sends
-    that frame late. 1.5 s is above one attempt of a 16-byte frame (about
-    0.45 s) and below `drivers/media/cec`'s own 2.1 s timeout.
+    that frame late; `drivers/media/cec` then retries it. 1.0 s is above one
+    attempt of a 16-byte frame (about 0.45 s) and the longest successful
+    transmit measured at a TV power-on (600 ms), and below
+    `drivers/media/cec`'s own 2.1 s timeout, after which it drops the message
+    instead of retrying. The bound matters at a TV power-on or an HDMI
+    replug: the CH7218 can lose a transmit started during the bus's power-on
+    burst and report no result for it (`DP_CEC_TX_MESSAGE_SEND` stays set,
+    no flag in `DP_CEC_TUNNELING_IRQ_FLAGS`), so that one message reaches the
+    bus about 1.1 s late, through the retry.
   - A transmit no daemon took yet (none connected, or the port not yet
-    re-opened by a restarted daemon) waits up to the same 1.5 s for a daemon
+    re-opened by a restarted daemon) waits up to the same 1.0 s for a daemon
     when one was connected within the last 10 s, and fails at once
     otherwise. A daemon restart is then invisible on the bus.
   - A transmit a daemon took fails with `TRANSMIT_FAILED_LINE` when that

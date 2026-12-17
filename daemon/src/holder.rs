@@ -16,7 +16,7 @@
 //! - **Discovery without polling** (§2.5, R6, R8): inotify on `/dev` (new `cecN`, matched to its
 //!   port through the serio tag in sysfs) and `/run/systemd/seats` (seat0's `ACTIVE=`). No timer
 //!   at idle.
-//! - **Transmits** (§2.3): the 1.5 s bound with `K seq`; the hold while a daemon is expected
+//! - **Transmits** (§2.3): the 1.0 s bound with `K seq`; the hold while a daemon is expected
 //!   (Decision 5: one was connected within the last 10 s) for transmits no daemon took yet; a
 //!   transmit a daemon took fails when it disconnects (never sent twice, AGENTS.md rule 8); `K`
 //!   for a transmit a new one replaces; `K` before `D` at a death (R7).
@@ -87,8 +87,12 @@ pub(crate) const BUILD_ID: [u8; 8] = hex_id(env!("HOLDER_BUILD_ID"));
 /// Milliseconds of `CLOCK_MONOTONIC` (an `Instant`): it stops while the system is suspended.
 pub(crate) type Ms = u64;
 
-/// A transmit the daemon hasn't answered this long after `TRANSMIT_EOM` fails (§2.3).
-pub(crate) const TX_BOUND_MS: Ms = 1500;
+/// A transmit the daemon hasn't answered this long after `TRANSMIT_EOM` fails (§2.3). Above the
+/// longest successful transmit seen at a TV power-on (600 ms; one attempt of a 16-byte frame is
+/// about 0.45 s), below `drivers/media/cec`'s 2.1 s timeout, after which it would drop the
+/// message instead of retrying. The CH7218 can lose a transmit started during the bus's
+/// power-on burst without any result (docs/development.md, "Transmits").
+pub(crate) const TX_BOUND_MS: Ms = 1000;
 /// A daemon is expected this long after the last one disconnected: transmits are held meanwhile
 /// (Decision 5).
 pub(crate) const DAEMON_EXPECTED_MS: Ms = 10_000;

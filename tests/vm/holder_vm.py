@@ -55,6 +55,7 @@ LIBCEC = None  # an unpacked libcec package: usr/bin/cec-client, usr/lib/libcec.
 LABEL = "?"
 CYCLES = 25
 SLOW = 1.0  # timeouts' factor: 3 on a KASAN kernel
+TX_BOUND = 1.0  # holder.rs TX_BOUND_MS, in seconds
 KOBJ_DELAY = False  # CONFIG_DEBUG_KOBJECT_RELEASE: a devnode's minor is freed seconds late
 
 
@@ -683,8 +684,8 @@ def sc_daemon_restarts():
 
 @scenario("tx_bound_late_result")
 def sc_tx_bound_late_result():
-    """§2.3: a transmit the daemon answers after 2 s fails at 1.5 s with K; the core retries;
-    the late result is dropped; no WARN."""
+    """§2.3: a transmit the daemon answers after 2 s fails at TX_BOUND (1.0 s) with K; the core
+    retries; the late result is dropped; no WARN."""
     node = live(la4=True)
     d = G.daemon
     m, h0 = d.mark(), len(G.holder.text())
@@ -697,11 +698,14 @@ def sc_tx_bound_late_result():
     check(K, "no K for the slow transmit")
     bound = K[0] - X[0][0]
     info(f"X -> K {bound * 1000:.0f} ms; reply after {took * 1000:.0f} ms")
-    check(1.45 <= bound <= 1.5 + 0.3 * SLOW, f"bound {bound:.3f} s")
+    check(TX_BOUND - 0.05 <= bound <= TX_BOUND + 0.3 * SLOW, f"bound {bound:.3f} s")
     check(ok, f"no reply after the retry: {out[-300:]}")
     t = G.holder.text()[h0:]
-    check(re.search(r"unanswered by the daemon for 1500 ms: failed", t), "holder log: bound")
-    check(re.search(rf"late result of transmit {X[0][3][0]} dropped", t), "holder log: late result")
+    check(re.search(rf"unanswered by the daemon for {TX_BOUND * 1000:.0f} ms: failed", t),
+          "holder log: bound")
+    # the late result comes 2 s after X, which is after K now that the bound is 1.0 s
+    check(G.holder.wait_log(rf"late result of transmit {X[0][3][0]} dropped", h0, 2),
+          "holder log: late result")
 
 
 @scenario("tx_disconnect_fails_taken")
@@ -732,20 +736,21 @@ def sc_tx_disconnect_fails_taken():
 
 @scenario("tx_held_without_daemon")
 def sc_tx_held_without_daemon():
-    """Decision 5: within 10 s of a disconnect a transmit is held up to 1.5 s and fails when
-    no daemon comes; later it fails at once."""
+    """Decision 5: within 10 s of a disconnect a transmit is held up to TX_BOUND (1.0 s) and
+    fails when no daemon comes; later it fails at once."""
     node = live(la4=True)
     h0 = len(G.holder.text())
     stop_daemon()
     t0 = time.monotonic()
     ok, took, out = power_query(node)
-    check(not ok and took >= 1.4, f"held transmit: reply {ok} after {took:.3f} s")
-    check(re.search(r"held without a daemon for 1500 ms: failed", G.holder.text()[h0:]),
+    check(not ok and took >= TX_BOUND - 0.1, f"held transmit: reply {ok} after {took:.3f} s")
+    check(re.search(rf"held without a daemon for {TX_BOUND * 1000:.0f} ms: failed",
+                    G.holder.text()[h0:]),
           "holder log: held transmit")
     time.sleep(max(0.0, t0 + 10.5 - time.monotonic()))
     ok2, took2, out2 = power_query(node)
     info(f"within 10 s: failed after {took * 1000:.0f} ms; after 10 s: after {took2 * 1000:.0f} ms")
-    check(not ok2 and took2 < 1.0, f"after 10 s: reply {ok2} after {took2:.3f} s")
+    check(not ok2 and took2 < TX_BOUND - 0.2, f"after 10 s: reply {ok2} after {took2:.3f} s")
     check(re.search(r"failed: no daemon", G.holder.text()[h0:]), "holder log: no daemon")
 
 

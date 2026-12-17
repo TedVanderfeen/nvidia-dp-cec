@@ -39,9 +39,9 @@ Main suite:
 | `node_pa` | the daemon's `O` creates `/dev/cec0` (`A` new), driver `pulse8-cec`, PA 2.0.0.0 from `P`; `status` shows `idle`: the holder's own fd and PA ioctl configure nothing |
 | `playback_round_trip` | `cec-ctl --playback`: `E` on, `M` 0x0010, LA 4; `<Give Device Power Status>` answered |
 | `daemon_restarts` | 12 restarts: same node, ctime, adapter and LA 4, an fd opened before still works; `A` existing, `E`, `M`, `N` replayed; a transmit sent while no daemon is attached is held and answered through the next one (Decision 5) |
-| `tx_bound_late_result` | a result 2 s late: `K` 1.5 s after `X`, the core's retry answered, the late result dropped |
+| `tx_bound_late_result` | a result 2 s late: `K` 1.0 s after `X`, the core's retry answered, the late result dropped |
 | `tx_disconnect_fails_taken` | a transmit a daemon took fails when it disconnects and is never given to the next daemon |
-| `tx_held_without_daemon` | within 10 s of a disconnect a transmit is held 1.5 s and fails; after 10 s it fails at once |
+| `tx_held_without_daemon` | within 10 s of a disconnect a transmit is held 1.0 s and fails; after 10 s it fails at once |
 | `hpd_bounce` | `VMTEST_CYCLES` TV-wake sequences: the TV's `<Give Physical Address>` and vendor id, PA invalid 15 ms after the framework's reply reached the bus, back after 1 s; same node, LA 4 back |
 | `close_ends_reader` | `C`: the node goes, the reader thread ends on the master's hang-up without reporting a death; a new `O` gets `/dev/cec0` again |
 | `freezes` | `VMTEST_CYCLES` freezes (`pm_test=freezer`): `D` with the next generation, the node back on `/dev/cec0` with PA 2.0.0.0 (the kept fd closed at the death), LA 4 claimed again |

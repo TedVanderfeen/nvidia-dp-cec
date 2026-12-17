@@ -163,7 +163,7 @@ git history. File-level detail:
    - A transmit a daemon took is never sent again: when that daemon
      disconnects, the holder fails it (`TRANSMIT_FAILED_LINE`), and a
      restarted daemon never gets it (D51). The holder holds only transmits no
-     daemon took yet, up to the 1.5 s bound (D43). A transmit the daemon took
+     daemon took yet, up to the 1.0 s bound (D43). A transmit the daemon took
      before a detected resume, or that the holder cancelled with `K`, is
      dropped, never sent late.
    - The holder answers `pulse8-cec`'s own commands (set-up, ping, ack mask,

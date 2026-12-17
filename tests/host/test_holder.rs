@@ -2,7 +2,7 @@
 //! The port holder's state core (`daemon/src/holder.rs`; `docs/development.md`, "The holder"
 //! and "Suspend and resume"), driven with a recording `PortIo`, the clock
 //! in ms, encoded socket messages and Pulse-Eight command bytes: the hello, handles and `F`
-//! (R4), the 1.5 s bound with `K`, the hold while a daemon is expected (Decision 5), `K` for a
+//! (R4), the 1.0 s bound with `K`, the hold while a daemon is expected (Decision 5), `K` for a
 //! replaced transmit, `K` before `D` at a death (R7), the kept fd's lifecycle, the seat gate
 //! (R3) and the daemon gate with its generations (§3.3, Revision 1's races), a close during a
 //! gate (R9), orphans, every barrier row, the status lines, no deadline at idle (R8); a
