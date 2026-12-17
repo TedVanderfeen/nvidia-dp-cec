@@ -4,6 +4,181 @@ For contributors. What users do is in [`install.md`](install.md); what is
 built and verified is in the README's
 [Status](../README.md#status).
 
+One Rust binary, `nvidia-dp-cecd`, runs as two processes. The port holder
+plays a Pulse-Eight USB CEC dongle on a pseudo-terminal, so the kernel's
+`serport` and `pulse8-cec` register a `/dev/cecN` for it; it never touches
+the GPU. The daemon finds the DisplayPort displays whose adapter tunnels
+CEC and carries each one's CEC messages between the holder and the adapter,
+over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
+`/dev/nvidiactl`. The details are in [Architecture](#architecture).
+
+## Contents
+
+- [Layout](#layout)
+- [Building](#building): [the development
+  environment](#the-development-environment), [running by
+  hand](#running-by-hand)
+- [Tests](#tests)
+- [Architecture](#architecture): [the gap](#the-gap), [the two
+  processes](#the-two-processes), [why this shape](#why-this-shape), [the
+  holder](#the-holder), [the holder protocol](#the-holder-protocol),
+  [suspend and resume](#suspend-and-resume), [restarts and
+  upgrades](#restarts-and-upgrades), [the daemon](#the-daemon),
+  [commands](#commands), [the engine](#the-engine), [MST](#mst)
+- [Sharing the AUX channel with NVIDIA's DisplayPort
+  library](#sharing-the-aux-channel-with-nvidias-displayport-library)
+- [Packaging](#packaging): [releases](#releases)
+- [Further reading](#further-reading)
+
+## Layout
+
+|Path|Contents|
+|---|---|
+|`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([The daemon](#the-daemon))|
+|`tests/host/`|The host test crate, with every fake|
+|`tests/vm/`|The holder's VM test (`make vmtest`)|
+|`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build) ([packaging](#packaging))|
+|`.github/workflows/`|`ci.yml` (the checks on code pushes) and `release.yml` (releases) ([Releases](#releases))|
+|`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
+|`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
+|`pixi.toml`, `pixi.lock`|The development environment ([Building](#building))|
+|`docs/`|`install.md` and this file|
+
+## Building
+
+```bash
+pixi run check        # build, host tests, clippy, shellcheck, probe help: the everyday checks
+make                  # build/nvidia-dp-cecd
+make static           # the same, statically linked (musl)
+make dist             # the release tarball and its .sha256 in dist/ (Releases)
+make test             # host tests
+make vmtest           # the holder in VMs (tests/vm/README.md)
+make clean            # build/ and target/
+```
+
+`make` runs `cargo build --release --locked --offline -p nvidia-dp-cecd` and
+copies the binary to `build/` (`CARGO` and `CARGO_TARGET_DIR` are honoured).
+It needs Rust 1.81 or newer and no network: there are no dependencies.
+`make static` builds for `$(uname -m)-unknown-linux-musl`, which links
+statically by default; the static binary copies to any distribution as a
+single file. Releases and SteamOS's source build use it; Arch's package uses
+the dynamic one (glibc and `libgcc_s`).
+
+### The development environment
+
+`pixi.toml` pins the everyday tools from conda-forge: Rust, a C compiler
+(the linker), `make`, Python and shellcheck. `pixi run check` runs `make`,
+`make test`, `cargo clippy --workspace --all-targets -- -D warnings`, the
+shellcheck lint of the packaging scripts and
+`python3 tools/nvaux-probe.py --help`; the single tasks are `build`, `test`,
+`lint-rust`, `lint-shell` and `probe-help`. Binaries pixi builds carry an
+RPATH into `.pixi/`, so they are for development only: the Arch package and
+the SteamOS build use the system's or Valve's toolchain.
+
+Outside pixi, from the system:
+
+- the musl target for `make static` and `make dist` (Arch: `rust-musl`; rustup:
+  `rustup target add "$(uname -m)-unknown-linux-musl"`);
+- QEMU and virtme-ng for `make vmtest`
+  ([`tests/vm/README.md`](../tests/vm/README.md));
+- `makepkg` and `namcap` for the Arch package.
+
+### Running by hand
+
+```bash
+sudo modprobe -a serport pulse8-cec
+sudo ./build/nvidia-dp-cecd hold &                 # creates /run/nvidia-dp-cec/holder.sock
+sudo ./build/nvidia-dp-cecd run
+sudo ./build/nvidia-dp-cecd status                 # in another terminal
+cec-ctl -d0 --playback                             # claim a logical address
+cec-ctl -d0 --to 0 --give-device-power-status      # ask the TV
+```
+
+Stopping the holder removes every `/dev/cecN`. On SteamOS, cecd configures
+the device itself, following Steam's HDMI-CEC settings.
+
+## Tests
+
+```bash
+make test
+```
+
+`RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline`, no GPU and
+no root needed. `tests/host/` is the one test crate. It includes the
+daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
+over a socket pair, and the parts of `sys.rs` and `nvctl.rs` that run
+unprivileged), and the fakes live only there: `fake.rs` (a DPCD that refuses
+writes outside `0x3000`–`0x30FF` and transfers over 16 bytes, and `Host`),
+`fake_rm.rs` (RM that panics on a second call within one transaction),
+`fake_holder.rs` (the holder's end of a socket pair whose other end is a
+real `HolderLink`), `fake_drm.rs` (a temporary `/sys/class/drm` tree).
+`build.rs` sets a fixed holder build id.
+
+|File|Covers|
+|---|---|
+|`test_holder.rs`|The holder's state core: hello, handles, the transmit bound and `K`, the kept fd, the seat and daemon gates, every barrier row, consumers, the PA set back, `status` lines|
+|`test_holder_proto.rs`|The holder protocol: every kind both ways, partial reads, malformed input, the hello across majors, the bounded buffer|
+|`test_pulse8.rs`|The emulated firmware: a rig capture's command sequences replayed byte for byte, framing and escapes, transmit results, the sysfs match of a `cecN` to its pts tag|
+|`test_holder_link.rs`|The daemon's end of the holder protocol: the hello with its deadline and exit codes, handles, `K` checks, `U gen`, the output cap|
+|`test_registry.rs`|The adapter table over a fake holder: when ports are registered and unregistered, and what the holder is sent|
+|`test_discover.rs`|Adapter names, port keys, physical addresses, the unregister delay|
+|`test_engine.rs`|Whole engine runs over `FakeRm` and the adapter table: what each scan registers and reads, and what reaches the holder|
+|`test_aux.rs`|AUX chunking, partial replies, DEFER and timeout retries, the write window|
+|`test_tunnel.rs`|The tunneling registers: control, mask, transmit, receive, transmit results, the capability probe|
+|`test_dpcd.rs`|The DPCD register map against `drm_dp.h`|
+|`test_edid.rs`|The physical address from the EDID|
+|`test_pump.rs`|The pump's timing rules|
+|`test_scan.rs`|The per-GPU display cache|
+|`test_rm_gpu.rs`|GPU set-up, display discovery and event handles over `FakeRm`|
+|`test_nvctl.rs`|The RM event drain and the wait for the NVIDIA device nodes|
+|`test_drm.rs`|The sysfs DRM connector lookup over temporary trees|
+|`test_sys.rs`|The `EINTR` rule, resume detection and the holder's unprivileged platform calls (pty, `poll`, signal masks, inotify, `sd_notify`)|
+|`test_cmd.rs`|`probe` and `test-tx` against `FakeRm`|
+|`test_version.rs`|The driver version from `/proc/driver/nvidia/version`|
+
+The root-only calls (`TIOCSETD`, `SPIOCSTYPE`, `CEC_ADAP_S_PHYS_ADDR`),
+`CEC_DQEVENT` and the kernel's side have no host test; the VM test covers
+them.
+
+```bash
+make vmtest
+```
+
+`tests/vm/` builds the daemon and boots four kernels with virtme-ng: the
+host kernel, a debug kernel (mainline with KASAN, lockdep,
+`CONFIG_DEBUG_KOBJECT_RELEASE`), Debian 13's 6.12 and Ubuntu 22.04's 5.15
+(the floor). Each runs two suites on the host's userspace:
+
+- the main suite: the real `nvidia-dp-cecd hold` against the kernel's
+  `serport` and `pulse8-cec`, with a fake daemon and a fake CEC bus in place
+  of the GPU, and `cec-ctl` and libcec's `cec-client` as CEC applications;
+- the systemd suite (`vng --systemd`): the units from `packaging/` as
+  written, a real `systemctl suspend` with the barrier drop-in, and the real
+  daemon without a GPU.
+
+Any kernel warning or new taint fails the run. No root needed; everything
+is fetched or built under `~/.cache/vmtest`. Kernels, scenarios and timings:
+[`tests/vm/README.md`](../tests/vm/README.md).
+
+Also:
+
+- `python3 tools/nvaux-probe.py --help` must run anywhere.
+- `shellcheck -x packaging/install.sh packaging/lib/*.sh
+  packaging/steamos/*.sh packaging/PKGBUILD` and `shellcheck -s bash
+  packaging/arch/*.install`, from the repository root (`pixi run
+  lint-shell`).
+- In `packaging/`, `makepkg -f` (its `check()` runs `make test`) and
+  `namcap` on the result.
+- `packaging/install.sh --dry-run` prints the build plan, the files and
+  every step for this system's layout and changes nothing;
+  `NVDPCEC_LAYOUT=steamos` (or `local`) shows the other layout, in a dry run
+  only. For the release path: `make dist`, then a copy of `install.sh`
+  outside the tree, `bash /tmp/install.sh --dry-run --archive
+  dist/nvidia-dp-cec-x86_64.tar.gz`.
+- CI (`.github/workflows/ci.yml`) runs `pixi run check` and `make static`
+  on pushes to `main` and pull requests that change more than docs.
+- On hardware: `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.
+
 ## Architecture
 
 ### The gap
@@ -57,7 +232,8 @@ Who does the CEC protocol:
   as `<Give Physical Address>`, retries a transmit that wasn't acknowledged,
   and provides `/dev/cecN`. `pulse8-cec` passes it no attempt count, so the
   daemon puts each transmit on the bus once and `drivers/media/cec` retries
-  in software.
+  in software: a message nobody acknowledges goes on the bus up to 4 times,
+  each a round trip through the holder and the daemon.
 - `pulse8-cec` translates the framework's calls into Pulse-Eight commands on
   the pty and the holder's answers back.
 - The adapter's firmware does the bit timing on the HDMI CEC line, with the
@@ -72,23 +248,22 @@ libcec need no changes.
 
 ### Why this shape
 
-The project went through three shapes before this one (D7, D18, D23, D27,
-D39):
+The project went through three shapes before this one:
 
-- A C module and a C helper (M1–M3) worked (F31), but the C helper and the
-  later Rust module duplicated the AUX, tunneling and scan logic.
+- A C kernel module and a C helper worked, but the C helper and the later
+  Rust module duplicated the AUX, tunneling and scan logic.
 - A Rust kernel module that called RM itself through `nvidia_get_rm_ops()`
-  (D18) worked on the test rig, but needed Linux 6.17 with Rust support, the
+  worked on the test rig, but needed Linux 6.17 with Rust support, the
   exact rustc that built the kernel and the kernel's Rust metadata; it had to
   allowlist NVIDIA branches, because nothing checks the layout of the
   in-kernel RM ops table; and a panic in it was a kernel bug.
 - A small C module that only registered `/dev/cecN` (one C file, built with
   DKMS on Arch and in a chroot on SteamOS), with this daemon doing all RM
-  access (D27). It worked on the rig, but every install still built a kernel
+  access. It worked on the rig, but every install still built a kernel
   module per kernel, which meant kernel headers, Secure Boot signing and a
   rebuild after every SteamOS update. The module (`kmod/`, `include/uapi/`)
   was then deleted; it is in git history.
-- The dongle emulation removes the kernel build (D39–D50). A prototype
+- The dongle emulation removes the kernel build. A prototype
   measured the same round trips as the C module within the TV's jitter
   (`<Give Device Power Status>` 189–200 ms against 185–194 ms), a holder at 0
   ticks per minute idle, and the same `/dev/cecN` across daemon restarts.
@@ -135,7 +310,7 @@ drive `Core` directly.
   when the port goes, because an open fd keeps the old adapter's minor, and
   the re-created adapter would come back as `/dev/cec1` instead of
   `/dev/cec0`.
-- **Consumers, from `pulse8-cec` alone (D55):** a consumer is a process
+- **Consumers, from `pulse8-cec` alone:** a consumer is a process
   that configured the adapter. `pulse8-cec` sends `SET_CONTROLLED 1` or a
   non-zero `SET_ACK_MASK` only then (logical addresses or monitor-all; the
   holder's PA ioctl claims nothing), so a port whose adapter was configured
@@ -144,7 +319,7 @@ drive `Core` directly.
   A process that only opens the node (`cec-ctl -d0`, a reader) doesn't
   count. The mark stays until the death: the dying adapter unconfigures
   itself through the pty first.
-- **A truthful physical address** (F103): while the daemon's last PA for a
+- **A truthful physical address:** while the daemon's last PA for a
   port is f.f.f.f (its display is gone), a valid PA that another process
   sets on the node is set back to f.f.f.f through the PA worker, with one
   info line. cecd writes the PA itself for an adapter without connector
@@ -173,10 +348,11 @@ drive `Core` directly.
   - A transmit no daemon took yet (none connected, or the port not yet
     re-opened by a restarted daemon) waits up to the same 1.5 s for a daemon
     when one was connected within the last 10 s, and fails at once
-    otherwise (D43). A daemon restart is then invisible on the bus.
+    otherwise. A daemon restart is then invisible on the bus.
   - A transmit a daemon took fails with `TRANSMIT_FAILED_LINE` when that
     daemon disconnects: it may already be on the bus, and sending it again
-    would be a retry decision (D51, [`AGENTS.md`](../AGENTS.md) rule 8).
+    would be a retry decision, which is `drivers/media/cec`'s
+    ([`AGENTS.md`](../AGENTS.md#hard-rules), hard rule 8).
   - A new transmit replaces one still in flight; the holder sends `K` for
     the old one.
 - **Clients:** one daemon at a time (a second is refused); the daemon picks
@@ -276,7 +452,7 @@ once without a holder. The holder answers:
 |A new node no consumer configured within 300 ms|After those 300 ms|
 |Otherwise|1.5 s after `W`|
 
-"Died" includes a death still on its way (D55): `W` comes from the sleep
+"Died" includes a death still on its way: `W` comes from the sleep
 services' `ExecStartPost=`, after `systemd-sleep` returned, so a thawed
 reader's wake reaches the holder within milliseconds. While a port is still
 live (no death since the last barrier, no gate), the barrier waits up to
@@ -287,13 +463,23 @@ cecd subscribes the device's task to `PrepareForSleep` before it configures
 the device (`cecd/src/dbus.rs:458`, then `configure_dev` in
 `cecd/src/device.rs:107-111`), so a configured node is one its wake
 reaches; on the rig `SET_CONTROLLED 1` reached the holder 1.2 ms after cecd
-found the node (F102's `wake2.txt`). The holder logs one line per barrier
+found the node. The holder logs one line per barrier
 with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
 after the resume, so the barrier then answers at once in the normal case; it
 ships until SteamOS's cecd has that replay and takes nodes whose ACL arrives
-late (D45). The cecd problems users see are in the README's
+late. The cecd problems users see are in the README's
 [Limits](../README.md#limits).
+
+**cecd's logical address at suspend entry.** cecd 0.3.0 treats a DRM
+connector property uevent (nvidia-drm changes "Content Protection" at every
+suspend entry) as a hotplug of its connector, and clears and claims its
+logical address again. That claim can fail: nvidia.ko suspends the GPU from
+its suspend notifier before user space is frozen, so the claim's poll gets
+no answer through the AUX channel and `drivers/media/cec` fails it after its
+2.1 s transmit timeout, leaving the adapter unconfigured; cecd never retries
+a failed claim. The re-created node is what makes this harmless: cecd
+configures the new `/dev/cecN` at resume and claims again.
 
 **The daemon at a suspend.** nvidia.ko takes `nv_system_pm_lock` for read
 around every RM ioctl, `/dev/nvidiactl` included, and for write around
@@ -320,11 +506,11 @@ send.
   ports are gone with it, so every `/dev/cecN` is re-created. The daemon's
   `Requires=` stops the daemon, which then exits 0 and would not be restarted
   by its own `Restart=on-failure`; the holder's `Wants=nvidia-dp-cecd.service`
-  starts it again with the holder's restart (D52).
+  starts it again with the holder's restart.
 - **Upgrades:** an install replaces the one binary and the units, and runs
   `packaging/lib/restart.sh if-changed`. The holder is restarted only when
   its unit changed, or its build id or its protocol major differs from the
-  running holder's (D42); otherwise only the daemon restarts, when its unit
+  running holder's; otherwise only the daemon restarts, when its unit
   or the binary changed, and `/dev/cecN` stays. Changed units are compared
   against a copy taken before the install (`restart.sh save-units` on
   SteamOS, the scriptlet's `pre_upgrade` on Arch). The build id is
@@ -382,15 +568,15 @@ appears or the CEC capabilities change. The port key is the GPU's PCI address
 and RM's display id (`0000:01:00.0/0x00000200`), stable across daemon
 restarts. The DRM connector whose `edid` in `/sys/class/drm/cardN-*` equals
 RM's EDID byte for byte, on a card whose `device` link is the GPU, names the
-adapter in the log (`NVIDIA DP-1`, D47). The physical address comes from the
+adapter in the log (`NVIDIA DP-1`). The physical address comes from the
 EDID's HDMI VSDB and is invalid while the display is missing. A display the
 scans have missed for the unregister delay (`run --unregister-delay`, 60 s by
-default, D44) loses its port, and with it its `/dev/cecN`.
+default) loses its port, and with it its `/dev/cecN`.
 
 **DP IRQ events:** each RM OS event carries the handle of the event object
 it was posted for, and the daemon allocates one per GPU, so it polls only
 the adapters of that GPU; an unknown handle polls every adapter. OS events
-carry no display id (F16), so with several CEC displays on one GPU each IRQ
+carry no display id, so with several CEC displays on one GPU each IRQ
 polls all of them.
 
 **Hotplug events:** RM's hotplug notification runs the engine at once: it
@@ -428,7 +614,7 @@ All need root.
 |`test-tx`|Debug: ask the TV for its power status through the first CEC-capable adapter, then restore the adapter's tunneling control and logical-address mask|
 
 `-v` turns on debug logging, `-h` prints usage. `run`'s exit status, which
-the unit's `RestartPreventExitStatus=2 3` follows (D53):
+the unit's `RestartPreventExitStatus=2 3` follows:
 
 |Status|Meaning|Unit|
 |---|---|---|
@@ -449,7 +635,7 @@ The engine and the RM, AUX and tunneling logic, in `daemon/src/`:
 
 |File|Contents|
 |---|---|
-|`dpcd.rs`|The DPCD addresses and bits (names as in `drm_dp.h`) and `writable()`, the rule-1 window|
+|`dpcd.rs`|The DPCD addresses and bits (names as in `drm_dp.h`) and `writable()`, the write window `0x3000`–`0x30FF` ([`AGENTS.md`](../AGENTS.md#hard-rules), hard rule 1)|
 |`aux.rs`|Chunked AUX (≤16 bytes per transaction) over the `AuxBackend` trait. Per chunk, when the sink replies DEFER or RM returns `NV_ERR_TIMEOUT(_RETRY)`, it retries 16 times, 500 µs apart; a reply TIMEOUT ends the transfer at the third unless the sink replied DEFER first in that chunk; a NACK ends it at once. When RM returns a retry hint with any failing status, it waits the hint, at most 50 ms, up to 3 times per transfer. A failed transfer carries the first and last RM status or reply type, the attempts, the RM hints and the time slept|
 |`tunnel.rs`|The tunneling registers: enable, monitor-all, logical-address mask, transmit, receive, the block read of `0x3001`–`0x300F`, re-arm (rewrite the tunneling control `0x3001` and the mask `0x300E` when the adapter reset them), idle (tunneling off, mask broadcast-only), the capability probe, and the transmit results `TX_OK`, `TX_NACK`, `TX_ERROR`|
 |`edid.rs`|Physical address and manufacturer from the EDID|
@@ -466,8 +652,7 @@ name the GPU and display ([troubleshooting](install.md#troubleshooting)). The
 first failed poll of a run logs at debug; a second in a row warns once with
 both failures' AUX details. The idle cost is the RM calls: with DP IRQ and
 hotplug events one state check per enabled adapter and one connect-state
-read per 5 s, about 24 calls per minute at about 1 ms of CPU each (F86; 84
-before, F100; D56).
+read per 5 s, about 24 calls per minute at about 1 ms of CPU each.
 
 Traits exist only where there are two real implementations, the real one
 and a test fake:
@@ -518,177 +703,6 @@ only. RM structure layouts come from the headers of each NVIDIA driver
 branch they are used with. The hard rules behind this are in
 [`AGENTS.md`](../AGENTS.md#hard-rules).
 
-## Layout
-
-|Path|Contents|
-|---|---|
-|`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([above](#the-daemon))|
-|`tests/host/`|The host test crate, with every fake|
-|`tests/vm/`|The holder's VM test (`make vmtest`)|
-|`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build) ([packaging](#packaging))|
-|`.github/workflows/`|`ci.yml` (the checks on code pushes) and `release.yml` (releases) ([Releases](#releases))|
-|`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
-|`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
-|`pixi.toml`, `pixi.lock`|The development environment ([Building](#building))|
-|`docs/`|`install.md` and this file|
-
-## Building
-
-```bash
-pixi run check        # build, host tests, clippy, shellcheck, probe help: the everyday checks
-make                  # build/nvidia-dp-cecd
-make static           # the same, statically linked (musl)
-make dist             # the release tarball and its .sha256 in dist/ (Releases)
-make test             # host tests
-make vmtest           # the holder in VMs (tests/vm/README.md)
-make clean            # build/ and target/
-```
-
-`make` runs `cargo build --release --locked --offline -p nvidia-dp-cecd` and
-copies the binary to `build/` (`CARGO` and `CARGO_TARGET_DIR` are honoured).
-It needs Rust 1.81 or newer and no network: there are no dependencies.
-`make static` builds for `$(uname -m)-unknown-linux-musl`, which links
-statically by default; the static binary copies to any distribution as a
-single file. Releases and SteamOS's source build use it; Arch's package uses
-the dynamic one (glibc and `libgcc_s`).
-
-### The development environment
-
-`pixi.toml` pins the everyday tools from conda-forge: Rust, a C compiler
-(the linker), `make`, Python and shellcheck. `pixi run check` runs `make`,
-`make test`, `cargo clippy --workspace --all-targets -- -D warnings`, the
-shellcheck lint of the packaging scripts and
-`python3 tools/nvaux-probe.py --help`; the single tasks are `build`, `test`,
-`lint-rust`, `lint-shell` and `probe-help`. Binaries pixi builds carry an RPATH into
-`.pixi/`, so they are for development only: the Arch package and the SteamOS
-build use the system's or Valve's toolchain.
-
-Outside pixi, from the system:
-
-- the musl target for `make static` and `make dist` (Arch: `rust-musl`; rustup:
-  `rustup target add "$(uname -m)-unknown-linux-musl"`);
-- QEMU and virtme-ng for `make vmtest`
-  ([`tests/vm/README.md`](../tests/vm/README.md));
-- `makepkg` and `namcap` for the Arch package.
-
-### Running by hand
-
-```bash
-sudo modprobe -a serport pulse8-cec
-sudo ./build/nvidia-dp-cecd hold &                 # creates /run/nvidia-dp-cec/holder.sock
-sudo ./build/nvidia-dp-cecd run
-sudo ./build/nvidia-dp-cecd status                 # in another terminal
-cec-ctl -d0 --playback                             # claim a logical address
-cec-ctl -d0 --to 0 --give-device-power-status      # ask the TV
-```
-
-Stopping the holder removes every `/dev/cecN`. On SteamOS, cecd configures
-the device itself, following Steam's HDMI-CEC settings.
-
-## Tests
-
-```bash
-make test
-```
-
-`RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline`, no GPU and
-no root needed. `tests/host/` is the one test crate. It includes the
-daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
-over a socket pair, and the parts of `sys.rs` and `nvctl.rs` that run
-unprivileged), and the fakes live only there: `fake.rs` (a DPCD that enforces
-rule 1 and the 16-byte limit, and `Host`), `fake_rm.rs` (RM that panics on a
-second call within one transaction), `fake_holder.rs` (the holder's end of a
-socket pair whose other end is a real `HolderLink`), `fake_drm.rs` (a
-temporary `/sys/class/drm` tree).
-`build.rs` sets a fixed holder build id. The `test_*.rs` files cover:
-
-- the holder's state core (`test_holder.rs`): the hello, handles and `F`,
-  the 1.5 s bound with `K`, the hold while a daemon is expected, a taken
-  transmit failed at disconnect, `K` for a replaced transmit, `K` before `D`
-  at a death, the kept fd's lifecycle, the seat gate and the daemon gate with
-  their generations and races, a close during a gate, orphans, every barrier
-  row, the barrier's 100 ms grace for a live port's death (a `W` before the
-  death, deaths split around the `W`, no death), a consumer known by its
-  configuration (D55), a valid PA from elsewhere set back only while the
-  daemon's is f.f.f.f, the status lines, no deadline at idle;
-- the protocol (`test_holder_proto.rs`): every kind both ways, partial reads
-  at every byte boundary, bad `len`, unknown kinds, malformed payloads, the
-  hello's major across versions, the bounded buffer against writers that
-  take 0, 1 or k bytes;
-- the emulator (`test_pulse8.rs`): command sequences from rig logs replayed
-  byte for byte, framing and escapes, one result per transmit, broadcast
-  NACK, late results, the sysfs match of a `cecN` to its pts tag;
-- the daemon's end (`test_holder_link.rs`): the hello, its one deadline and
-  its exit codes, handles, a `K` before or while a transmit is taken, `U gen`
-  only after an RM call returned after the `D`, the output cap;
-- the adapter table (`test_registry.rs`, `test_discover.rs`): registration
-  in the scan that finds a display, never again for a connector, names,
-  keys, physical addresses, fresh handles, the holder's `F` retried with one
-  log line, the unregister delay, a full table, the level of a failing
-  disable;
-- the AUX layer, the tunneling registers, DPCD, EDID, pump timing, the scan
-  cache, GPU set-up and RM discovery (`test_rm_gpu.rs`), whole engine runs
-  over the adapter table with what reaches the holder and the holder's `E`,
-  `M`, `X`, `K` and `D` (`test_engine.rs`), the sysfs connector lookup on
-  temporary trees (`test_drm.rs`), the RM event and node-wait logic
-  (`test_nvctl.rs`), the
-  `EINTR` and resume rules and the holder's unprivileged platform calls (pty,
-  `poll`, signal masks, inotify, `sd_notify`; `test_sys.rs`), `probe` and
-  `test-tx` against `FakeRm` (`test_cmd.rs`), and driver version parsing.
-
-The root-only calls (`TIOCSETD`, `SPIOCSTYPE`, `CEC_ADAP_S_PHYS_ADDR`),
-`CEC_DQEVENT` and the kernel's side have no host test; the VM test covers
-them.
-
-```bash
-make vmtest
-```
-
-`tests/vm/` builds the daemon and boots four kernels with virtme-ng: the
-host kernel, a debug kernel (mainline with KASAN, lockdep,
-`CONFIG_DEBUG_KOBJECT_RELEASE`), Debian 13's 6.12 and Ubuntu 22.04's 5.15
-(the floor). Each runs two suites on the host's userspace:
-
-- the main suite: the real `nvidia-dp-cecd hold` against the kernel's
-  `serport` and `pulse8-cec`, with a fake daemon and a fake CEC bus in place
-  of the GPU, and `cec-ctl` as the CEC application: node creation and
-  physical address, a logical-address claim and round trip, daemon restarts
-  on the same node, HPD bounces, freezes (`pm_test=freezer`) with
-  re-creation on the same minor (not checked on the debug kernel, whose
-  `DEBUG_KOBJECT_RELEASE` frees minors late), the daemon gate and its
-  races, the transmit bound, the hold and a taken transmit at disconnect,
-  the 64 KiB client cap, `status`, every `resume-barrier` row and the seat
-  gate, a passive opener against a configuring consumer, a PA set from
-  elsewhere while the display is gone, no `poll()` spin at a freeze, and
-  libcec's `cec-client` across a daemon restart and a freeze;
-- the systemd suite (`vng --systemd`), with the units from `packaging/` as
-  written: the modules loaded by the holder unit, start order, a real
-  `systemctl suspend` with the barrier drop-in, holder crash recovery
-  through `Wants=`, the exit codes, and the real daemon without a GPU.
-
-Any kernel warning or new taint fails the run. No root needed; everything
-is fetched or built under `~/.cache/vmtest`. Kernels, scenarios and timings:
-[`tests/vm/README.md`](../tests/vm/README.md).
-
-Also:
-
-- `python3 tools/nvaux-probe.py --help` must run anywhere.
-- `shellcheck -x packaging/install.sh packaging/lib/*.sh
-  packaging/steamos/*.sh packaging/PKGBUILD` and `shellcheck -s bash
-  packaging/arch/*.install`, from the repository root (`pixi run
-  lint-shell`).
-- In `packaging/`, `makepkg -f` (its `check()` runs `make test`) and
-  `namcap` on the result.
-- `packaging/install.sh --dry-run` prints the build plan, the files and
-  every step for this system's layout and changes nothing;
-  `NVDPCEC_LAYOUT=steamos` (or `local`) shows the other layout, in a dry run
-  only. For the release path: `make dist`, then a copy of `install.sh`
-  outside the tree, `bash /tmp/install.sh --dry-run --archive
-  dist/nvidia-dp-cec-x86_64.tar.gz`.
-- CI (`.github/workflows/ci.yml`) runs `pixi run check` and `make static`
-  on pushes to `main` and pull requests that change more than docs.
-- On hardware: `cec-ctl`, `cec-compliance` and, on SteamOS, cecd.
-
 ## Packaging
 
 The binary, both units and the resume barrier ship together. The install
@@ -702,11 +716,11 @@ them everywhere else. Nothing is built per kernel.
   is bound and the watches set, so the daemon's `After=` means the socket
   exists); `ExecStartPre=+modprobe -a serport pulse8-cec` (`+` runs it
   outside the sandbox; no path, so systemd finds `modprobe` in `/usr/bin` or
-  `/usr/sbin`; D41); `Restart=on-failure`, `RestartSec=1`;
+  `/usr/sbin`); `Restart=on-failure`, `RestartSec=1`;
   `RuntimeDirectory=nvidia-dp-cec` (0700); `Wants=` and `Before=` the
   daemon; `Wants=` and `After=` `modprobe@cec.service`, because systemd
   resolves `DeviceAllow=char-cec` from `/proc/devices` when the unit
-  starts, before `ExecStartPre=` (F95). Confined to `CAP_SYS_ADMIN` (for
+  starts, before `ExecStartPre=`. Confined to `CAP_SYS_ADMIN` (for
   `TIOCSETD`), `DevicePolicy=closed` with only `/dev/ptmx`, `char-pts` and
   `char-cec`, `AF_UNIX` only, `PrivateNetwork=yes`, `ProtectSystem=strict`,
   `ProtectKernelModules=yes` and a `@system-service` syscall filter.
@@ -717,11 +731,11 @@ them everywhere else. Nothing is built per kernel.
   `DevicePolicy=closed` with only `char-nvidia` and
   `char-nvidia-frontend`, `AF_UNIX` only (the holder's socket), the same
   sandbox otherwise.
-- Both `WantedBy=multi-user.target`, enabled by the installers (D49).
+- Both `WantedBy=multi-user.target`, enabled by the installers.
 - `90-nvidia-dp-cec.conf`: the resume barrier, `ExecStartPost=-@DAEMON@
   resume-barrier`, installed in the `.service.d` directory of
   `systemd-suspend`, `systemd-hibernate`, `systemd-hybrid-sleep` and
-  `systemd-suspend-then-hibernate.service` (D45).
+  `systemd-suspend-then-hibernate.service`.
 - `nvidia-dp-cec-volume@.service` and `90-nvidia-dp-cec-volume.conf`: the
   [TV volume](install.md#tv-volume) drop-in and its template.
 
@@ -742,7 +756,7 @@ elsewhere):
 |Binary|`/usr/bin/nvidia-dp-cecd`|`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`|`/usr/local/bin/nvidia-dp-cecd`|
 |Install logic, volume template, version|`/usr/lib/nvidia-dp-cec/`, `/usr/share/nvidia-dp-cec/`, the package's|`/home/.nvidia-dp-cec/{lib,share,version}`|`/usr/local/lib/nvidia-dp-cec/{lib,share,version}`|
 |Units|`/usr/lib/systemd/system/`, enabled and started by `arch/nvidia-dp-cec.install`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|`/etc/systemd/system/`, enabled|
-|Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`, F50)|`/etc/systemd/system/<sleep service>.d/`|
+|Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`)|`/etc/systemd/system/<sleep service>.d/`|
 |Volume unit|`/usr/lib/systemd/system/`|`/etc/systemd/system/`|`/etc/systemd/system/`|
 |SELinux|—|`restorecon -R` on the installed paths when `selinuxenabled` succeeds|The same|
 |Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|The same|
@@ -763,7 +777,7 @@ cap), an overlay of `/` on it
 (`lowerdir=/`, upper and work on the tmpfs, so nothing of it reaches the
 disk) with `/proc`, `/sys` and `/dev`, copies in the running `resolv.conf`,
 `pacman.conf` and mirrorlist, and installs `gcc`, `make`, `rust` and
-`rust-musl` from Valve's repositories (D48). It builds a copy of the source
+`rust-musl` from Valve's repositories. It builds a copy of the source
 with `make static`, copies out the daemon, and undoes every mount on exit,
 failure and Ctrl-C included; the tmpfs takes the chroot with it. One build
 runs at a time (`flock` on `/run/nvidia-dp-cec-build.lock`). No `make test`
@@ -791,9 +805,10 @@ Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and
 publishes the two files of `dist/` as the release of that tag with
 `gh release create --generate-notes`; a tag with a suffix (`v0.2.0-rc.1`)
 makes a prerelease, which `releases/latest` (the installer's default) skips.
-While the repository is public it also attests their build provenance
-(`actions/attest-build-provenance`; `gh attestation verify
-nvidia-dp-cec-x86_64.tar.gz --repo TedVanderfeen/nvidia-dp-cec` checks it).
+It also attests their build provenance (`actions/attest-build-provenance`,
+a step that runs only while the repository is public; `gh attestation
+verify nvidia-dp-cec-x86_64.tar.gz --repo TedVanderfeen/nvidia-dp-cec`
+checks it).
 Run by hand (`workflow_dispatch`), the workflow builds and uploads `dist/` as
 a workflow artifact for a week, and publishes nothing. Every action is
 pinned to a commit, with its version in a comment.
@@ -823,7 +838,6 @@ vmtest` (it needs KVM) nor any hardware test: run those before tagging.
 ## Further reading
 
 - [`tests/vm/README.md`](../tests/vm/README.md): the VM test's kernels and
-  scenarios, and the before/after test of a kernel CEC core fix in
-  monitor-all for drivers with `adap_monitor_all_enable`.
+  scenarios.
 - [`AGENTS.md`](../AGENTS.md): the rules for AI agents, including the hard
   rules.

@@ -13,6 +13,9 @@ Ubuntu, Arch Linux and CachyOS (x86_64). Requirements, options, building
 from source, the Arch package and uninstalling:
 [`docs/install.md`](docs/install.md).
 
+It needs a DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX, and many
+adapters lack it: [check yours](docs/install.md#check-your-adapter) first.
+
 The Linux kernel supports CEC over these adapters (`drm_dp_cec.c`), but only
 for display drivers that give it a `struct drm_dp_aux`, the object that
 performs DisplayPort AUX transfers: amdgpu, i915 and nouveau do, NVIDIA's
@@ -82,11 +85,12 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
 
 ## Limits
 
-- **No DRM connector info** on `/dev/cecN`: `pulse8-cec` can't carry it. cecd
-  then sets the physical address itself from its own EDID lookup, which with
-  one HDMI display agrees with the daemon's. With several HDMI displays cecd
-  can pick another display's address, or none; set `physical_address` in
-  cecd's configuration until cecd handles it.
+- **Several HDMI displays on SteamOS (cecd):** cecd can pick another
+  display's physical address, or none; set `physical_address` in cecd's
+  configuration until cecd handles it. The cause: `/dev/cecN` has no DRM
+  connector info, because `pulse8-cec` can't carry it, so cecd sets the
+  physical address itself from its own EDID lookup. With one HDMI display
+  that lookup agrees with the daemon's.
 - **One logical address** per adapter, as `pulse8-cec` registers.
 - **Monitor-all** (`cec-ctl -M`) shows other devices' traffic only when the
   daemon runs with `run --snoop`, a debugging switch, off by default
@@ -97,13 +101,6 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
   seat0's active session before re-creating a node after suspend, but a node
   created while no session is active (a holder restart during a VT switch)
   stays unused until cecd restarts.
-- **Logical address at suspend:** cecd re-claims its logical address on a DRM
-  property change that nvidia-drm makes at suspend entry, and that claim can
-  fail while the NVIDIA driver suspends; the `/dev/cecN` re-created at resume
-  makes cecd configure it and claim again.
-- **Retries** happen in `drivers/media/cec`, not in the adapter: a message
-  nobody acknowledges goes on the bus up to 4 times, each a round trip
-  through the daemon.
 - **No CEC through DisplayPort MST hubs.**
 
 ## Status
@@ -115,32 +112,54 @@ kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 `cec-client`, and both units under systemd, on four kernels from Ubuntu
 22.04's 5.15 to 7.3. Neither needs a GPU.
 
+### Tested on hardware
+
 On the test rig (RTX 5060, open driver 620.85.02 with
 `NVreg_UseKernelSuspendNotifiers=1`, SteamOS 3.9.8 with kernel 7.2.15,
-Chrontel CH7218 adapter, TCL TV) it passed: uninstall and re-install with
-`install.sh` from a git checkout, and an in-place upgrade; both units
-confined with no denials; starting at boot, with cecd claiming its
-logical address on the new `/dev/cec0`; daemon restarts and a daemon-only
-upgrade on the same `/dev/cec0`; holder restarts; suspends with the resume
-barrier and the TV wake sent after each, and the logical address back
-after a suspend with the TV in standby; Steam's "Sleep when turning off
-the TV" and the wake that follows; the TV remote's keys and TV volume; an
-HDMI replug at the adapter, with the logical address back without
-restarting cecd; an idle cost of 24 RM calls per minute with the TV in
-standby; no kernel warning.
+Chrontel CH7218 adapter, TCL TV), these pass:
 
-Without a GPU, in VMs of Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux and
-Fedora CoreOS (read-only `/usr` and SELinux enforcing, as on Bazzite), a
-release installs with the installer: the holder runs, the daemon stops
+- Uninstall and re-install with `install.sh` from a git checkout, and an
+  in-place upgrade
+- Both units confined, with no denials
+- Starting at boot, with cecd claiming its logical address on the new
+  `/dev/cec0`
+- Daemon restarts and a daemon-only upgrade on the same `/dev/cec0`
+- Holder restarts
+- Suspends, with the resume barrier and the TV wake sent after each, and
+  the logical address back after a suspend with the TV in standby
+- Steam's "Sleep when turning off the TV" and the wake that follows
+- The TV remote's keys and TV volume
+- An HDMI replug at the adapter, with the logical address back without
+  restarting cecd
+- An idle cost of 24 RM calls per minute with the TV in standby
+- No kernel warning
+
+### Tested in VMs (no GPU)
+
+A release installs with the installer, the holder runs, the daemon stops
 cleanly without an NVIDIA driver, an upgrade keeps the running holder, and
-the uninstall leaves nothing behind.
+the uninstall leaves nothing behind, on:
 
-Not tested on hardware: round-trip times; several HDMI displays; suspend
-through `nvidia-suspend.service`; a prebuilt release; the installer on
-Bazzite, Fedora, Debian, Ubuntu, Arch and CachyOS, and the Arch package on
-a machine; the closed driver; drivers 535–550; more than one GPU;
-`cec-compliance`; long-running use; adapters without DisplayPort IRQ
-events (polling).
+- Debian 13
+- Ubuntu 24.04
+- Fedora 45
+- Arch Linux
+- Fedora CoreOS (read-only `/usr` and SELinux enforcing, as on Bazzite)
+
+### Not yet tested on hardware
+
+- Round-trip times
+- Several HDMI displays
+- Suspend through `nvidia-suspend.service`
+- A prebuilt release
+- The installer on Bazzite, Fedora, Debian, Ubuntu, Arch and CachyOS
+- The Arch package
+- The closed driver
+- Drivers 535–550
+- More than one GPU
+- `cec-compliance`
+- Long-running use
+- Adapters without DisplayPort IRQ events (polling)
 
 ## Further reading
 

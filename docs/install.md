@@ -4,32 +4,33 @@ Requirements (kernel, NVIDIA driver, adapter, toolchain) are in the
 [README](../README.md#requirements). How the parts fit together, and building
 by hand: [`development.md`](development.md).
 
-Every install has the same parts, all from the one binary `nvidia-dp-cecd`:
-
-- `nvidia-dp-cec-holder.service`, the port holder: it loads the kernel's
-  `serport` and `pulse8-cec` modules and keeps an emulated Pulse-Eight dongle,
-  and with it a `/dev/cecN`, for each display the daemon asks for;
-- `nvidia-dp-cecd.service`, the daemon: it finds the CEC-capable displays
-  and carries their CEC traffic through the NVIDIA driver;
-- the resume barrier, a drop-in for `systemd-suspend.service`,
-  `systemd-hibernate.service`, `systemd-hybrid-sleep.service` and
-  `systemd-suspend-then-hibernate.service`: after a system sleep, logind
-  announces the resume only once cecd has configured the re-created `/dev/cecN`
-  (at most 1.5 s later), so cecd's wake request reaches the TV;
-- `nvidia-dp-cec-volume@.service`, for [TV volume](#tv-volume).
-
-Both services are enabled and start at boot.
-
 ## Check your adapter
 
 Many DisplayPort→HDMI adapters don't pass CEC through. The daemon's `probe`
-command reports, read-only, whether yours does; it needs root, because RM's
-AUX control, `NV0073_CTRL_CMD_DP_AUXCH_CTRL`, is privileged. From an unpacked
-release tarball, or after `make` in a git checkout:
+command reports, read-only, whether yours does. It needs the NVIDIA driver
+loaded and root, because RM's AUX control,
+`NV0073_CTRL_CMD_DP_AUXCH_CTRL`, is privileged; nothing of nvidia-dp-cec
+has to be installed or running.
+
+**Before installing,** with the latest release's static binary, which runs
+on any x86_64 distribution. This unpacks the release into
+`nvidia-dp-cec-<version>/` in the current directory; delete that afterwards:
 
 ```bash
-sudo ./build/nvidia-dp-cecd probe
+curl -fsSL https://github.com/TedVanderfeen/nvidia-dp-cec/releases/latest/download/nvidia-dp-cec-x86_64.tar.gz | tar -xz
+sudo nvidia-dp-cec-*/build/nvidia-dp-cecd probe
 ```
+
+From a git checkout, after `make`: `sudo ./build/nvidia-dp-cecd probe`.
+
+**After installing:**
+
+```bash
+sudo nvidia-dp-cecd probe                            # /usr/local/bin, or /usr/bin from the Arch package
+sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd probe   # SteamOS
+```
+
+The output:
 
 ```
 NVIDIA driver 620.85.02
@@ -43,11 +44,18 @@ GPU 0000:01:00.0 [10de:2d05]
 
 `CEC tunneling: yes` means the adapter works. The `DRM connector:` line says
 which connector shows the display, or why none was found; the daemon uses it
-only to name the display in its log. Without a Rust toolchain,
-`sudo python3 tools/nvaux-probe.py` prints the raw DPCD bytes instead:
-receiver capabilities (`0x0000`), sink and branch OUI/ID (`0x0400`,
-`0x0500`) and `0x3000`–`0x3004`; bit 0 of `0x3000` set means the adapter
-tunnels CEC.
+only to name the display in its log.
+
+**With Python instead,** `tools/nvaux-probe.py` needs only Python 3 and
+prints the raw DPCD bytes: receiver capabilities (`0x0000`), sink and branch
+OUI/ID (`0x0400`, `0x0500`) and `0x3000`–`0x3004`; bit 0 of `0x3000` set
+means the adapter tunnels CEC. Without a checkout:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/tools/nvaux-probe.py | sudo python3 -
+```
+
+In a checkout: `sudo python3 tools/nvaux-probe.py`.
 
 The kernel must have `serport` and `pulse8-cec`; this prints the path of each
 module, or `(builtin)`, and fails when one is missing:
@@ -219,6 +227,25 @@ then restarts the holder when its unit or its part of the binary changed
 unit or the binary changed, and `/dev/cecN` stays. By hand: `sudo
 /usr/lib/nvidia-dp-cec/restart.sh if-changed`.
 
+## What gets installed
+
+Every install, the installer's or the Arch package's, has the same parts,
+all from the one binary `nvidia-dp-cecd`:
+
+- `nvidia-dp-cec-holder.service`, the port holder: it loads the kernel's
+  `serport` and `pulse8-cec` modules and keeps an emulated Pulse-Eight dongle,
+  and with it a `/dev/cecN`, for each display the daemon asks for;
+- `nvidia-dp-cecd.service`, the daemon: it finds the CEC-capable displays
+  and carries their CEC traffic through the NVIDIA driver;
+- the resume barrier, a drop-in for `systemd-suspend.service`,
+  `systemd-hibernate.service`, `systemd-hybrid-sleep.service` and
+  `systemd-suspend-then-hibernate.service`: after a system sleep, logind
+  announces the resume only once cecd has configured the re-created `/dev/cecN`
+  (at most 1.5 s later), so cecd's wake request reaches the TV;
+- `nvidia-dp-cec-volume@.service`, for [TV volume](#tv-volume).
+
+The holder and daemon services are enabled and start at boot.
+
 ## TV volume
 
 SteamOS's WirePlumber profile sends HDMI volume changes to `cec-audio-control`
@@ -302,6 +329,26 @@ systemctl status 'nvidia-dp-cec-volume@*'              # TV volume drop-in
 On SteamOS the binary is `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`, outside
 `PATH`.
 
+Common failures:
+
+|Symptom|Cause and fix|
+|---|---|
+|`nvidia-dp-cec-holder.service` fails with `modprobe: FATAL: Module pulse8-cec not found`|The running kernel lacks `pulse8-cec` (`CONFIG_USB_PULSE8_CEC`) or `serport`: boot a kernel that has them ([Requirements](../README.md#requirements))|
+|At boot the daemon logs `/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes`|Normal: the daemon started before the NVIDIA driver created its device nodes, and goes on once they appear|
+|The daemon exits with status 4, and systemd restarts it after 2 s, growing to 60 s|Not ready yet. `error: /dev/nvidiactl: …` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display yet`: no GPU drives a display yet. `holder /run/nvidia-dp-cec/holder.sock: … (is nvidia-dp-cec-holder.service running?)`: the holder isn't running; see its status|
+|The daemon exits with status 2 and stays stopped|This system can't be served: `must run as root …`, `NVIDIA driver … is too old: 535 or newer is required`, `no NVIDIA GPU found`. Fix the cause, then `sudo systemctl start nvidia-dp-cecd`|
+|The daemon exits with status 3: `holder /run/nvidia-dp-cec/holder.sock: it speaks protocol X.Y, this binary …`|An older holder is still running after an update. The installers restart it; by hand: `sudo systemctl restart nvidia-dp-cec-holder` (every `/dev/cecN` is re-created once)|
+|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or a service isn't running (`systemctl status nvidia-dp-cec-holder nvidia-dp-cecd`)|
+|cecd ignores a `/dev/cecN`; its log says `Could not add device /dev/cecN: … EACCES: Permission denied`|The node was created while no session was active on seat0, so it has no access ACL for the desktop user, and cecd doesn't retry: restart cecd (`systemctl --user restart cecd` as the desktop user). See the README's [Limits](../README.md#limits)|
+|cecd sets another physical address than the daemon's, with several HDMI displays|cecd picks the address itself, because `/dev/cecN` has no DRM connector info. Set `physical_address` in cecd's configuration. See the README's [Limits](../README.md#limits)|
+|No "TV volume" in Steam|The volume instance isn't enabled, or the holder's service wasn't enabled at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
+|The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
+|`/dev/cecN` goes away when the TV has been off for a while, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the daemon gives up its port 60 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
+|`cec-ctl -M` shows only messages to and from this PC|See [Monitoring all CEC traffic](#monitoring-all-cec-traffic)|
+
+<details>
+<summary>Healthy output: <code>status</code> and the logs</summary>
+
 `status` prints the running holder's protocol and build, this binary's, then
 one line per port:
 
@@ -350,22 +397,7 @@ follows`), and the same `/dev/cecN` keeps its configuration. At a suspend the
 holder logs `the serio port died`, then `registering again, N ms after the
 death` and the new `/dev/cecN` after wake-up.
 
-Common failures:
-
-|Symptom|Cause and fix|
-|---|---|
-|`nvidia-dp-cec-holder.service` fails with `modprobe: FATAL: Module pulse8-cec not found`|The running kernel lacks `pulse8-cec` (`CONFIG_USB_PULSE8_CEC`) or `serport`: boot a kernel that has them ([Requirements](../README.md#requirements))|
-|At boot the daemon logs `/dev/nvidiactl does not exist yet; waiting up to 30 s for the NVIDIA driver's device nodes`|Normal: the daemon started before the NVIDIA driver created its device nodes, and goes on once they appear|
-|The daemon exits with status 4, and systemd restarts it after 2 s, growing to 60 s|Not ready yet. `error: /dev/nvidiactl: …` after the 30 s wait: the NVIDIA driver isn't loaded. `no usable NVIDIA GPU with a display yet`: no GPU drives a display yet. `holder /run/nvidia-dp-cec/holder.sock: … (is nvidia-dp-cec-holder.service running?)`: the holder isn't running; see its status|
-|The daemon exits with status 2 and stays stopped|This system can't be served: `must run as root …`, `NVIDIA driver … is too old: 535 or newer is required`, `no NVIDIA GPU found`. Fix the cause, then `sudo systemctl start nvidia-dp-cecd`|
-|The daemon exits with status 3: `holder /run/nvidia-dp-cec/holder.sock: it speaks protocol X.Y, this binary …`|An older holder is still running after an update. The installers restart it; by hand: `sudo systemctl restart nvidia-dp-cec-holder` (every `/dev/cecN` is re-created once)|
-|No `/dev/cecN` on a connected display|The adapter doesn't tunnel CEC ([probe](#check-your-adapter) it), or a service isn't running (`systemctl status nvidia-dp-cec-holder nvidia-dp-cecd`)|
-|cecd ignores a `/dev/cecN`; its log says `Could not add device /dev/cecN: … EACCES: Permission denied`|The node was created while no session was active on seat0, so it has no access ACL for the desktop user, and cecd doesn't retry: restart cecd (`systemctl --user restart cecd` as the desktop user). See the README's [Limits](../README.md#limits)|
-|cecd sets another physical address than the daemon's, with several HDMI displays|cecd picks the address itself, because `/dev/cecN` has no DRM connector info. Set `physical_address` in cecd's configuration. See the README's [Limits](../README.md#limits)|
-|No "TV volume" in Steam|The volume instance isn't enabled, or the holder's service wasn't enabled at boot (`systemctl status 'nvidia-dp-cec-volume@*'`)|
-|The TV doesn't come on after a wake request|Some TVs (for example TCL) get stuck powering on when told to wake while still going into standby, up to about 15 s after it; a second wake request brings it on|
-|`/dev/cecN` goes away when the TV has been off for a while, and cecd or Kodi lose it|The TV drops the HDMI hot-plug signal in standby, so RM reports the display disconnected, and the daemon gives up its port 60 s later. See [Keeping `/dev/cecN` while the display is gone](#keeping-devcecn-while-the-display-is-gone)|
-|`cec-ctl -M` shows only messages to and from this PC|See [Monitoring all CEC traffic](#monitoring-all-cec-traffic)|
+</details>
 
 ### Changing how the daemon runs
 
