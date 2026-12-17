@@ -67,15 +67,26 @@ run() {
 # for the password under sudo's default verifypw=all.
 need_root() {
 	if [ -n "$SUDO" ] && [ "$DRY_RUN" = 0 ]; then
+		if declare -F maybe_set_temp_password >/dev/null; then
+			maybe_set_temp_password
+		fi
 		say "the next steps need root"
-		{ "$SUDO" -n true 2>/dev/null || "$SUDO" -v; } ||
-			die "sudo failed (on SteamOS, set a password with passwd first)"
+		if [ "${TEMP_PASS_SET:-0}" = 1 ]; then
+			printf '%s\n' "${TEMP_PASS-}" | "$SUDO" -S -p '' -v >/dev/null 2>&1 ||
+				die "sudo failed with the temporary password"
+		else
+			{ "$SUDO" -n true 2>/dev/null || "$SUDO" -v; } ||
+				die "sudo failed (on SteamOS, set a password with passwd first)"
+		fi
 	fi
 }
 
 # priv CMD...: run as root
 priv() {
 	if [ -n "$SUDO" ]; then
+		if [ "$DRY_RUN" = 0 ] && [ "${TEMP_PASS_SET:-0}" = 1 ] && ! "$SUDO" -n true 2>/dev/null; then
+			printf '%s\n' "${TEMP_PASS-}" | "$SUDO" -S -p '' -v >/dev/null 2>&1 || true
+		fi
 		run "$SUDO" "$@"
 	else
 		run "$@"

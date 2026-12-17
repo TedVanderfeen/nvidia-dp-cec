@@ -74,6 +74,11 @@ REPO=TedVanderfeen/nvidia-dp-cec
 DEFAULT_REF=main
 # The release asset (make dist); releases are x86_64 only
 ASSET=nvidia-dp-cec-x86_64.tar.gz
+# Temporary password offered on passwordless accounts (e.g. fresh SteamOS),
+# cleared on any exit or signal once set
+TEMP_PASS=nvidia-dp-cec
+TEMP_PASS_SET=0
+FETCH_TMP=
 
 # Empty when the script is piped into bash: then it is always the downloaded
 # script
@@ -122,6 +127,62 @@ verify() {
 	fetch_say "sha256 checked: ${1##*/}"
 }
 
+# clear_temp_password: remove TEMP_PASS if this script set it; safe to call on
+# any exit, error or signal
+clear_temp_password() {
+	[ "$TEMP_PASS_SET" = 1 ] || return 0
+	trap '' INT TERM HUP
+	TEMP_PASS_SET=0
+	local user
+	user=$(id -un)
+	if printf '%s\n' "$TEMP_PASS" | sudo -S -k -p '' passwd -d "$user" >/dev/null 2>&1; then
+		sudo -k 2>/dev/null || true
+		fetch_say "cleared temporary password for $user"
+	else
+		fetch_say "warning: could not clear temporary password '$TEMP_PASS' for $user; run: sudo passwd -d $user"
+	fi
+}
+
+# maybe_set_temp_password: when a non-root user has no password (status NP, as
+# on a fresh SteamOS install) and no NOPASSWD sudo rule, offer to set TEMP_PASS
+# for this run and clear it on exit. Requires an EXIT trap calling
+# clear_temp_password.
+maybe_set_temp_password() {
+	local user status reply=''
+	[ "$(id -u)" != 0 ] || return 0
+	sudo -n true 2>/dev/null && return 0
+	user=$(id -un)
+	status=$(passwd -S "$user" 2>/dev/null | awk '{ print $2 }') || return 0
+	[ "$status" = NP ] || return 0
+	if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+		fetch_die "$user has no password set (no terminal to prompt); run passwd first"
+	fi
+	printf '%s: user %s has no password set, so sudo cannot authenticate.\n' "$PROG" "$user" >/dev/tty
+	printf '%s: temporarily set it to '\''%s'\'' for this run and clear it on exit? [y/N] ' "$PROG" "$TEMP_PASS" >/dev/tty
+	read -r reply </dev/tty || reply=''
+	case $reply in
+	[yY] | [yY][eE][sS]) ;;
+	*) fetch_die "cancelled; set a password with passwd and run again" ;;
+	esac
+	# Mark before calling passwd so even a signal right as passwd finishes
+	# triggers cleanup; reset if passwd failed and status is still NP.
+	TEMP_PASS_SET=1
+	if ! printf '%s\n%s\n' "$TEMP_PASS" "$TEMP_PASS" | passwd >/dev/null 2>&1; then
+		status=$(passwd -S "$user" 2>/dev/null | awk '{ print $2 }') || status=''
+		[ "$status" != NP ] || TEMP_PASS_SET=0
+		fetch_die "could not set temporary password; run passwd manually and try again"
+	fi
+	fetch_say "temporary password set for $user (will be cleared automatically on exit)"
+	printf '%s\n' "$TEMP_PASS" | sudo -S -p '' -v >/dev/null 2>&1 ||
+		fetch_die "sudo failed with the temporary password"
+}
+
+# fetch_cleanup: clean up fetch_and_run's temp password and temp directory
+fetch_cleanup() {
+	clear_temp_password
+	[ -z "$FETCH_TMP" ] || rm -rf "$FETCH_TMP"
+}
+
 # probe_binary BIN DRY_RUN: check kernel modules and run BIN probe (read-only)
 probe_binary() {
 	local bin=$1 dry=$2 cmd=()
@@ -140,8 +201,13 @@ probe_binary() {
 	fi
 	if [ "$(id -u)" != 0 ]; then
 		fetch_say "probing DisplayPort AUX needs root"
-		{ sudo -n true 2>/dev/null || sudo -v; } </dev/null ||
-			fetch_die "sudo failed (on SteamOS, set a password with passwd first)"
+		if [ "$TEMP_PASS_SET" = 1 ]; then
+			printf '%s\n' "$TEMP_PASS" | sudo -S -p '' -v >/dev/null 2>&1 ||
+				fetch_die "sudo failed with the temporary password"
+		else
+			{ sudo -n true 2>/dev/null || sudo -v; } </dev/null ||
+				fetch_die "sudo failed (on SteamOS, set a password with passwd first)"
+		fi
 	fi
 	"${cmd[@]}" </dev/null
 }
@@ -198,7 +264,8 @@ fetch_and_run() {
 		fetch_die "releases are built for x86_64, this is $(uname -m): use --from-source"
 	fi
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvidia-dp-cec.XXXXXX")
-	trap 'rm -rf "$tmp"' EXIT
+	FETCH_TMP=$tmp
+	trap fetch_cleanup EXIT
 	trap 'exit 130' INT TERM HUP
 	mkdir "$tmp/src"
 	if [ -n "$archive" ]; then
@@ -240,6 +307,11 @@ fetch_and_run() {
 	if [ "$from_source" = 0 ] && ! prebuilt "$tmp/src"; then
 		fetch_die "${archive:-${ref:-the release}} is not a release tarball (no build/VERSION and build/nvidia-dp-cecd)"
 	fi
+	# Offer a temporary password on passwordless accounts (e.g. fresh SteamOS)
+	# here so it works for --probe, --uninstall and installs alike — including
+	# against releases whose own install.sh predates this — and is always
+	# cleared by fetch_cleanup even if the child exits with an error.
+	[ "$dry_run" = 1 ] || maybe_set_temp_password
 	# Run --probe directly on a prebuilt release binary so it works even with
 	# releases whose own install.sh predates --probe
 	if [ "$probe" = 1 ] && [ "$from_source" = 0 ]; then
@@ -637,9 +709,11 @@ uninstall_all() {
 	finish "removed $NAME"
 }
 
-# cleanup STATUS: delete $WORK, keeping the build log of a failed run
+# cleanup STATUS: clear any temporary password and delete $WORK, keeping the
+# build log of a failed run
 cleanup() {
 	local log=${TMPDIR:-/tmp}/nvidia-dp-cec-build.log
+	clear_temp_password
 	if [ "$1" != 0 ] && [ -s "$WORK/out/build.log" ] && cp "$WORK/out/build.log" "$log"; then
 		say "build log: $log"
 	fi
@@ -655,6 +729,7 @@ probe_all() {
 	if prebuilt "$SRCDIR" || [ -x "$SRCDIR/build/nvidia-dp-cecd" ]; then
 		BINARY=$SRCDIR/build/nvidia-dp-cecd
 	else
+		[ "$LAYOUT" != steamos ] || need_root
 		build
 	fi
 	if [ -z "$BINARY" ]; then

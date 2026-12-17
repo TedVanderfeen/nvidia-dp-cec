@@ -103,8 +103,10 @@ Fedora, Debian, Ubuntu, Arch Linux, and CachyOS (Arch and CachyOS users can
 also use the [`makepkg` package](#arch-linux-and-cachyos)).
 
 Run it as your desktop user (on SteamOS, `deck`), **not** with `sudo` — it
-prompts for `sudo` for the privileged steps. On SteamOS, set a user password
-with `passwd` first if you have not already.
+prompts for `sudo` for the privileged steps. If your account has no password
+set yet (as on a fresh SteamOS install), the script offers to set a temporary
+password (`nvidia-dp-cec`) for the run and clears it automatically on exit,
+error, or Ctrl-C.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash

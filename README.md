@@ -28,8 +28,9 @@ userspace and gives your system a standard `/dev/cecN` device.
 
 ## Quick start
 
-> **SteamOS note:** On a fresh SteamOS install, run `passwd` once in Desktop
-> Mode (Konsole) to set a password before using `sudo`.
+> **SteamOS note:** If your `deck` user has no password set yet, the script
+> offers to set a temporary password (`nvidia-dp-cec`) for the run and clears it
+> automatically when finished (including on errors or Ctrl-C).
 
 ### 1. Check your adapter
 
