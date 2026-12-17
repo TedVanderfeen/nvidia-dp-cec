@@ -7,7 +7,8 @@
 # the install steps. Nothing is built for the kernel, so a kernel or OS
 # update needs no re-run.
 #
-#   curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh
+#   curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
+#   curl -fsSL …/install.sh | bash -s -- [OPTIONS]      (options when piped)
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] [--user NAME]
 #   bash install.sh [--dry-run] --from-source [--ref REF] [--user NAME]
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] --uninstall
@@ -20,7 +21,7 @@
 #   against FILE.sha256 when that exists. --from-source downloads the source
 #   of REF instead (--ref: a tag, branch or commit; default main) and builds
 #   it. It unpacks the download, runs that tree's install.sh with the other
-#   options, and deletes it afterwards.
+#   options, and deletes it afterwards. Piped into bash, it does the same.
 #   Run from a tree: a release tree (build/VERSION beside the daemon)
 #   installs its daemon as it is; a git checkout or source tree is built as
 #   it is, uncommitted changes included.
@@ -70,7 +71,13 @@ DEFAULT_REF=main
 # The release asset (make dist); releases are x86_64 only
 ASSET=nvidia-dp-cec-x86_64.tar.gz
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
+# Empty when the script is piped into bash: then it is always the downloaded
+# script
+if [ -f "${BASH_SOURCE[0]:-}" ]; then
+	HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+else
+	HERE=
+fi
 
 # in_tree DIR: DIR is the packaging/ of a tree this installer installs: one
 # with the shared install logic and the port holder's unit
@@ -130,7 +137,11 @@ fetch_and_run() {
 			;;
 		--archive=*) archive=${1#--archive=} ;;
 		-h | --help)
-			awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+			if [ -n "$HERE" ]; then
+				awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+			else
+				printf '%s: options: https://github.com/%s/blob/main/docs/install.md\n' "$PROG" "$REPO"
+			fi
 			exit 0
 			;;
 		*) args+=("$1") ;;
@@ -186,7 +197,13 @@ fetch_and_run() {
 	if [ "$from_source" = 0 ] && ! prebuilt "$tmp/src"; then
 		fetch_die "${archive:-${ref:-the release}} is not a release tarball (no build/VERSION and build/nvidia-dp-cecd)"
 	fi
-	bash "$tmp/src/packaging/install.sh" "${args[@]}" || status=$?
+	# Piped into bash, stdin is the rest of this script: the installer must
+	# not read it (sudo asks on the terminal itself)
+	if [ -n "$HERE" ]; then
+		bash "$tmp/src/packaging/install.sh" "${args[@]}" || status=$?
+	else
+		bash "$tmp/src/packaging/install.sh" "${args[@]}" </dev/null || status=$?
+	fi
 	exit "$status"
 }
 

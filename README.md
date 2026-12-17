@@ -3,6 +3,16 @@
 HDMI-CEC on Linux for NVIDIA GPUs, through DisplayPort→HDMI adapters that
 support CEC-Tunneling-over-AUX.
 
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
+```
+
+Run it as your desktop user (on SteamOS `deck`); it asks for sudo. It
+installs the latest prebuilt release on SteamOS, Bazzite, Fedora, Debian,
+Ubuntu, Arch Linux and CachyOS (x86_64). Requirements, options, building
+from source, the Arch package and uninstalling:
+[`docs/install.md`](docs/install.md).
+
 The Linux kernel supports CEC over these adapters (`drm_dp_cec.c`), but only
 for display drivers that give it a `struct drm_dp_aux`, the object that
 performs DisplayPort AUX transfers: amdgpu, i915 and nouveau do, NVIDIA's
@@ -131,13 +141,6 @@ Bazzite, Fedora, Debian, Ubuntu, Arch and CachyOS, and the Arch package on
 a machine; the closed driver; drivers 535–550; more than one GPU;
 `cec-compliance`; long-running use; adapters without DisplayPort IRQ
 events (polling).
-
-## Installing
-
-[`docs/install.md`](docs/install.md): one installer for SteamOS, Bazzite,
-Fedora, Debian, Ubuntu, Arch Linux and CachyOS, which installs a prebuilt
-release (x86_64) or builds from source, and on Arch and CachyOS also a
-package built with `makepkg`. Only SteamOS has been tested on hardware.
 
 ## Further reading
 

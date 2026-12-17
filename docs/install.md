@@ -65,10 +65,18 @@ user (on SteamOS `deck`), not with sudo; it asks for sudo for the install
 steps (on SteamOS set a password with `passwd` first if you have none):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh
-bash install.sh --dry-run
-bash install.sh
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
 ```
+
+Options go after `bash -s --`; for example, to see first what it would do
+(`--dry-run`), or to remove it again (`--uninstall`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --dry-run
+```
+
+To keep the script, download it and run it as a file instead:
+`curl -fsSLO …/install.sh`, then `bash install.sh [OPTIONS]`.
 
 Downloaded on its own like this, `install.sh` installs the latest release:
 it downloads `nvidia-dp-cec-x86_64.tar.gz` from the repository's
@@ -133,7 +141,7 @@ across image updates.
 It ends with `installed nvidia-dp-cec <version>` and the commands to check
 the result.
 
-**To update,** run the downloaded script again (it installs the latest
+**To update,** run the same command again (it installs the latest
 release), or `git pull` in the checkout and run it there. **An OS or kernel
 update needs nothing:** nothing is built for the kernel. A kernel without
 `pulse8-cec` makes `nvidia-dp-cec-holder.service` fail at boot (`systemctl
@@ -193,8 +201,9 @@ It builds one package, `nvidia-dp-cec`; installing it enables and starts
 both services, and warns when the running kernel lacks `serport` or
 `pulse8-cec`. The [installer](#the-installer) is the other way; use one of
 the two. The installer refuses while the package is installed; before
-installing the package, remove an installer's install with `bash install.sh
---uninstall`, whose units in `/etc/systemd/system` would hide the package's.
+installing the package, remove an installer's install
+([Uninstalling](#uninstalling)), whose units in `/etc/systemd/system` would
+hide the package's.
 
 |Part|Where|
 |---|---|
@@ -252,11 +261,18 @@ without Steam (cecd alone), set `allow_standby = false` in a file under
 
 ## Uninstalling
 
-- **The installer:** `bash install.sh --uninstall` (`--dry-run` shows what
-  it would do; the downloaded script downloads a release for it, or takes
-  `--archive FILE`). It stops and disables the volume instances (removing
-  the drop-in), `nvidia-dp-cecd` and the holder (removing every
-  `/dev/cecN`; cecd copes), deletes the units, the resume barrier's
+- **The installer:**
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --uninstall
+  ```
+
+  (or `bash install.sh --uninstall` with a downloaded script; `--dry-run`
+  shows what it would do; the downloaded script downloads a release for
+  it, or takes `--archive FILE`).
+
+  It stops and disables the volume instances (removing the drop-in),
+  `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`; cecd copes), deletes the units, the resume barrier's
   drop-ins and the installed files (`/home/.nvidia-dp-cec` on SteamOS,
   `/usr/local/bin/nvidia-dp-cecd` and `/usr/local/lib/nvidia-dp-cec`
   elsewhere), and unloads `pulse8-cec` and `serport` unless something else
