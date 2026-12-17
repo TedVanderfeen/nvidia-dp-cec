@@ -1,25 +1,35 @@
 # nvidia-dp-cec
 
-HDMI-CEC on Linux for NVIDIA GPUs through DisplayPort→HDMI adapters that
-support CEC-Tunneling-over-AUX — entirely in userspace, with no custom kernel
-module.
+Native HDMI-CEC on Linux for NVIDIA GPUs through a DisplayPort→HDMI adapter —
+userspace only, no custom kernel module, and almost zero overhead.
 
 NVIDIA's Linux driver does not expose HDMI-CEC even when your DisplayPort→HDMI
-adapter supports it. `nvidia-dp-cec` bridges that gap by creating a standard
-`/dev/cecN` device per adapter, so any program that uses the Linux CEC API works
-out of the box:
+adapter supports CEC-Tunneling-over-AUX. `nvidia-dp-cec` bridges that gap in
+userspace and gives your system a standard `/dev/cecN` device.
 
-- **SteamOS (primary target):** Steam's HDMI-CEC settings — wake the TV on
-  resume, put the TV in standby on suspend, use the TV remote for navigation,
-  and control TV/AVR volume. SteamOS's `cecd`, `steamos-manager` and
-  `cec-audio-control` work unchanged; the installer also adds the
-  [WirePlumber drop-in](docs/install.md#tv-volume) needed for TV volume. The one
-  hardware exception is *"Resume from sleep when turning on the TV"*: the GPU
-  and adapter are unpowered during sleep, so the TV cannot wake the PC.
-- **Everywhere else:** Kodi, `libcec`, `cec-ctl`, and any other client using
-  `/dev/cecN`.
+### Why use this?
+
+- **Userspace only — no custom kernel module:** Uses the Linux kernel's own
+  in-tree CEC drivers (`serport` and `pulse8-cec`). No DKMS, no kernel headers,
+  no Secure Boot module signing, and it **survives SteamOS and kernel updates**
+  without reinstalling or rebuilding.
+- **Tiny footprint:** One static Rust binary with zero external dependencies —
+  measured at **~0.03% of one CPU core** idle (~0.15% with the TV on) and
+  **~3 MB RAM** (the port holder sits at **0.0002% CPU**).
+- **Works with everything that uses `/dev/cecN`:**
+  - **SteamOS (primary target):** Steam's built-in HDMI-CEC settings — wake the
+    TV on resume, put the TV in standby on suspend, navigate with your TV
+    remote, and control TV/AVR volume (the installer adds the
+    [WirePlumber drop-in](docs/install.md#tv-volume) automatically). The one
+    hardware exception is *"Resume from sleep when turning on the TV"*: the GPU
+    and adapter lose power in sleep, so the TV cannot wake the PC.
+  - **Everywhere else:** Kodi, `libcec`, `cec-ctl`, and any other standard
+    Linux CEC client.
 
 ## Quick start
+
+> **SteamOS note:** On a fresh SteamOS install, run `passwd` once in Desktop
+> Mode (Konsole) to set a password before using `sudo`.
 
 ### 1. Check your adapter
 

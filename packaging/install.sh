@@ -138,7 +138,11 @@ probe_binary() {
 		printf '\n' >&2
 		return 0
 	fi
-	[ "$(id -u)" = 0 ] || fetch_say "probing DisplayPort AUX needs root"
+	if [ "$(id -u)" != 0 ]; then
+		fetch_say "probing DisplayPort AUX needs root"
+		{ sudo -n true 2>/dev/null || sudo -v; } </dev/null ||
+			fetch_die "sudo failed (on SteamOS, set a password with passwd first)"
+	fi
 	"${cmd[@]}" </dev/null
 }
 
