@@ -21,7 +21,7 @@ curl -fsSL https://github.com/TedVanderfeen/nvidia-dp-cec/releases/latest/downlo
 sudo nvidia-dp-cec-*/build/nvidia-dp-cecd probe
 ```
 
-From a git checkout, after `make`: `sudo ./build/nvidia-dp-cecd probe`.
+From a git checkout, after `pixi run build` (or `make` with a system Rust): `sudo ./build/nvidia-dp-cecd probe`.
 
 **After installing:**
 

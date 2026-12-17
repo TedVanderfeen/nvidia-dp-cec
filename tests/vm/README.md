@@ -1,12 +1,12 @@
 # VM test of the port holder
 
-`make vmtest` (or `tests/vm/run.sh [KERNEL...]`) builds `build/nvidia-dp-cecd` and boots each
-kernel twice in QEMU with virtme-ng, on the host's root filesystem read-only, to run
-`holder_vm.py`. There is no GPU: the real `nvidia-dp-cecd hold` keeps its emulated Pulse-Eight
-dongles on ptys with `serport`, the in-tree
-`pulse8-cec` registers `/dev/cecN`, and a fake daemon in `holder_vm.py` speaks the holder
-protocol and plays a CEC bus (a TV at logical address 0 that answers
-`<Give Device Power Status>`, 50 ms per frame). `cec-ctl` from v4l-utils is the CEC application.
+`pixi run vmtest [KERNEL...]` (or `make vmtest`, or `tests/vm/run.sh [KERNEL...]` after a build)
+builds `build/nvidia-dp-cecd` and boots each kernel twice in QEMU with virtme-ng, on the host's
+root filesystem read-only, to run `holder_vm.py`. There is no GPU: the real `nvidia-dp-cecd
+hold` keeps its emulated Pulse-Eight dongles on ptys with `serport`, the in-tree `pulse8-cec`
+registers `/dev/cecN`, and a fake daemon in `holder_vm.py` speaks the holder protocol and plays
+a CEC bus (a TV at logical address 0 that answers `<Give Device Power Status>`, 50 ms per
+frame). `cec-ctl` from v4l-utils is the CEC application.
 
 - **Main suite**, under vng's own init: one holder process, the fake daemon in the test script.
 - **systemd suite**, with systemd as init (`vng --systemd`): the units of `packaging/` as
@@ -79,9 +79,10 @@ systemd suite:
 
 ## Requirements and cache
 
-No root. `/dev/kvm`, `curl`, `bsdtar`, `python3`, `make`, cargo (for `build/nvidia-dp-cecd`),
-`depmod`/`modprobe`, and `cec-ctl` on the host (the guest uses the host's root filesystem
-read-only). Everything else lives in `$VMTEST_CACHE` (default `~/.cache/vmtest`):
+No root. `/dev/kvm`, `curl`, `bsdtar`, `depmod`/`modprobe` and `cec-ctl` on the host (the guest
+uses the host's root filesystem read-only), and `python3`, `make` and cargo (for
+`build/nvidia-dp-cecd`), which `pixi run vmtest` provides. Everything else lives in
+`$VMTEST_CACHE` (default `~/.cache/vmtest`):
 
 | Path | What |
 |---|---|

@@ -15,9 +15,8 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
 ## Contents
 
 - [Layout](#layout)
-- [Building](#building): [the development
-  environment](#the-development-environment), [running by
-  hand](#running-by-hand)
+- [Building](#building): [release and package
+  builds](#release-and-package-builds), [running by hand](#running-by-hand)
 - [Tests](#tests)
 - [Architecture](#architecture): [the gap](#the-gap), [the two
   processes](#the-two-processes), [why this shape](#why-this-shape), [the
@@ -46,42 +45,50 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
 
 ## Building
 
+Development runs through [pixi](https://pixi.sh), which pins Rust, a C
+compiler (the linker), `make`, Python and shellcheck from conda-forge
+(`pixi.toml`, `pixi.lock`). Nothing else is needed for the everyday work:
+
 ```bash
-pixi run check        # build, host tests, clippy, shellcheck, probe help: the everyday checks
-make                  # build/nvidia-dp-cecd
-make static           # the same, statically linked (musl)
-make dist             # the release tarball and its .sha256 in dist/ (Releases)
-make test             # host tests
-make vmtest           # the holder in VMs (tests/vm/README.md)
-make clean            # build/ and target/
+pixi run check        # the everyday checks: build, test, lint-rust, lint-shell, probe-help
+pixi run build        # build/nvidia-dp-cecd
+pixi run test         # every host test, warnings as errors
+pixi run lint-rust    # cargo clippy on every target, warnings as errors
+pixi run lint-shell   # shellcheck of the packaging scripts
+pixi run vmtest       # the holder in VMs, all four kernels (tests/vm/README.md)
+pixi run vmtest debian-6.12   # one kernel
+pixi run clean        # build/ and target/
 ```
 
-`make` runs `cargo build --release --locked --offline -p nvidia-dp-cecd` and
-copies the binary to `build/` (`CARGO` and `CARGO_TARGET_DIR` are honoured).
-It needs Rust 1.81 or newer and no network: there are no dependencies.
+The tasks call the `Makefile`, which the release and package builds use
+without pixi: `make` runs `cargo build --release --locked --offline -p
+nvidia-dp-cecd` and copies the binary to `build/` (`CARGO` and
+`CARGO_TARGET_DIR` are honoured); it needs Rust 1.81 or newer and no
+network, since there are no dependencies. A binary pixi builds carries an
+RPATH into `.pixi/`, so it is for development only.
+
+### Release and package builds
+
+These run outside pixi, with a system or rustup toolchain:
+
+```bash
+make static           # build/nvidia-dp-cecd, statically linked (musl)
+make dist             # the release tarball and its .sha256 in dist/ (Releases)
+```
+
 `make static` builds for `$(uname -m)-unknown-linux-musl`, which links
-statically by default; the static binary copies to any distribution as a
-single file. Releases and SteamOS's source build use it; Arch's package uses
-the dynamic one (glibc and `libgcc_s`).
+statically; the binary copies to any distribution as a single file.
+conda-forge's Rust has no musl target (its `rust-std-*` packages cover
+Linux gnu, Android, Apple, Windows, wasm and thumb), so this needs Rust's
+musl target from the system: Arch's `rust-musl`, or
+`rustup target add "$(uname -m)-unknown-linux-musl"`. The release workflow
+uses rustup's Rust at the version `pixi.lock` pins ([Releases](#releases)).
+The Arch package (`makepkg` and `namcap`) builds with Arch's own Rust and
+the SteamOS source build with Valve's ([Packaging](#packaging)).
 
-### The development environment
-
-`pixi.toml` pins the everyday tools from conda-forge: Rust, a C compiler
-(the linker), `make`, Python and shellcheck. `pixi run check` runs `make`,
-`make test`, `cargo clippy --workspace --all-targets -- -D warnings`, the
-shellcheck lint of the packaging scripts and
-`python3 tools/nvaux-probe.py --help`; the single tasks are `build`, `test`,
-`lint-rust`, `lint-shell` and `probe-help`. Binaries pixi builds carry an
-RPATH into `.pixi/`, so they are for development only: the Arch package and
-the SteamOS build use the system's or Valve's toolchain.
-
-Outside pixi, from the system:
-
-- the musl target for `make static` and `make dist` (Arch: `rust-musl`; rustup:
-  `rustup target add "$(uname -m)-unknown-linux-musl"`);
-- QEMU and virtme-ng for `make vmtest`
-  ([`tests/vm/README.md`](../tests/vm/README.md));
-- `makepkg` and `namcap` for the Arch package.
+The VM test also needs, outside pixi: `/dev/kvm`, `curl`, `bsdtar` and
+`cec-ctl` on the host; it fetches QEMU and virtme-ng itself
+([`tests/vm/README.md`](../tests/vm/README.md)).
 
 ### Running by hand
 
@@ -100,19 +107,19 @@ the device itself, following Steam's HDMI-CEC settings.
 ## Tests
 
 ```bash
-make test
+pixi run test
 ```
 
-`RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline`, no GPU and
-no root needed. `tests/host/` is the one test crate. It includes the
-daemon's files by `#[path]` (`holder.rs`'s state core, `holder_link.rs`
-over a socket pair, and the parts of `sys.rs` and `nvctl.rs` that run
-unprivileged), and the fakes live only there: `fake.rs` (a DPCD that refuses
-writes outside `0x3000`–`0x30FF` and transfers over 16 bytes, and `Host`),
-`fake_rm.rs` (RM that panics on a second call within one transaction),
-`fake_holder.rs` (the holder's end of a socket pair whose other end is a
-real `HolderLink`), `fake_drm.rs` (a temporary `/sys/class/drm` tree).
-`build.rs` sets a fixed holder build id.
+`make test`: `RUSTFLAGS=-Dwarnings cargo test --workspace --locked
+--offline`, no GPU and no root needed. `tests/host/` is the one test crate.
+It includes the daemon's files by `#[path]` (`holder.rs`'s state core,
+`holder_link.rs` over a socket pair, and the parts of `sys.rs` and
+`nvctl.rs` that run unprivileged), and the fakes live only there: `fake.rs`
+(a DPCD that refuses writes outside `0x3000`–`0x30FF` and transfers over 16
+bytes, and `Host`), `fake_rm.rs` (RM that panics on a second call within one
+transaction), `fake_holder.rs` (the holder's end of a socket pair whose
+other end is a real `HolderLink`), `fake_drm.rs` (a temporary
+`/sys/class/drm` tree). `build.rs` sets a fixed holder build id.
 
 |File|Covers|
 |---|---|
@@ -141,11 +148,11 @@ The root-only calls (`TIOCSETD`, `SPIOCSTYPE`, `CEC_ADAP_S_PHYS_ADDR`),
 them.
 
 ```bash
-make vmtest
+pixi run vmtest
 ```
 
-`tests/vm/` builds the daemon and boots four kernels with virtme-ng: the
-host kernel, a debug kernel (mainline with KASAN, lockdep,
+`tests/vm/run.sh` boots four kernels with virtme-ng, after `pixi run
+build`: the host kernel, a debug kernel (mainline with KASAN, lockdep,
 `CONFIG_DEBUG_KOBJECT_RELEASE`), Debian 13's 6.12 and Ubuntu 22.04's 5.15
 (the floor). Each runs two suites on the host's userspace:
 
@@ -162,11 +169,11 @@ is fetched or built under `~/.cache/vmtest`. Kernels, scenarios and timings:
 
 Also:
 
-- `python3 tools/nvaux-probe.py --help` must run anywhere.
-- `shellcheck -x packaging/install.sh packaging/lib/*.sh
-  packaging/steamos/*.sh packaging/PKGBUILD` and `shellcheck -s bash
-  packaging/arch/*.install`, from the repository root (`pixi run
-  lint-shell`).
+- `python3 tools/nvaux-probe.py --help` must run anywhere (`pixi run
+  probe-help`).
+- `pixi run lint-shell`: `shellcheck -x packaging/install.sh
+  packaging/lib/*.sh packaging/steamos/*.sh packaging/PKGBUILD` and
+  `shellcheck -s bash packaging/arch/*.install`.
 - In `packaging/`, `makepkg -f` (its `check()` runs `make test`) and
   `namcap` on the result.
 - `packaging/install.sh --dry-run` prints the build plan, the files and

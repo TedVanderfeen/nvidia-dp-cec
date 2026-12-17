@@ -105,8 +105,8 @@ only): the NVIDIA driver allows DisplayPort AUX access only to root, and
 
 ## Status
 
-The host tests (`make test`) cover the holder, its protocol, the emulated
-dongle and the daemon; the VM test (`make vmtest`,
+The host tests (`pixi run test`) cover the holder, its protocol, the emulated
+dongle and the daemon; the VM test (`pixi run vmtest`,
 [`tests/vm/README.md`](tests/vm/README.md)) runs the holder against the
 kernel's `serport` and `pulse8-cec`, with `cec-ctl` and libcec's
 `cec-client`, and both units under systemd, on four kernels from Ubuntu

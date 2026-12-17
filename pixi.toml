@@ -22,3 +22,6 @@ lint-shell = "shellcheck -x packaging/install.sh packaging/lib/*.sh packaging/st
 probe-help = "python3 tools/nvaux-probe.py --help > /dev/null"
 lint-rust = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
 check = { depends-on = ["build", "test", "lint-rust", "lint-shell", "probe-help"] }
+# The holder in VMs (tests/vm/README.md); kernels as arguments: pixi run vmtest debian-6.12
+vmtest = { cmd = "tests/vm/run.sh", depends-on = ["build"] }
+clean = "make clean"
