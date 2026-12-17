@@ -1,0 +1,38 @@
+name: Adapter compatibility report
+description: Share whether a DisplayPort→HDMI adapter works with nvidia-dp-cec
+labels: ["adapter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping build the [tested adapters list](https://github.com/TedVanderfeen/nvidia-dp-cec/blob/main/docs/adapters.md)!
+  - type: input
+    id: model
+    attributes:
+      label: Adapter brand and model
+      placeholder: e.g. Cable Matters 102101 / Club3D CAC-1085
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Does CEC work?
+      options:
+        - Yes — works fully
+        - Partially — CEC tunneling detected, some issues
+        - No — probe reports no CEC tunneling
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: "`nvidia-dp-cecd probe` output"
+      description: Paste the full output of `sudo nvidia-dp-cecd probe` (or `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd probe` on SteamOS).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: System and test notes
+      description: Distro, NVIDIA driver version, TV/AVR model, and what you tested (wake, standby, remote keys, TV volume, suspend/resume).

@@ -2,7 +2,8 @@
 
 Rules and facts for AI agents working in this repository. Human
 documentation: [`README.md`](README.md) (overview, requirements, limits,
-status), [`docs/install.md`](docs/install.md) (everything a user does) and
+status), [`docs/install.md`](docs/install.md) (everything a user does),
+[`docs/adapters.md`](docs/adapters.md) (tested DP→HDMI adapters) and
 [`docs/development.md`](docs/development.md) (architecture, layout, building,
 tests, packaging). Read `docs/development.md` before changing code; keep
 human-facing material in those files, not here.
@@ -194,7 +195,8 @@ git history. File-level detail:
 - When behaviour, requirements or status change in a way users see, update
   the docs in the same change. Each fact has one owner and every other place
   links to it: requirements, limits and status in `README.md`, user steps in
-  `docs/install.md`, internals in `docs/development.md`, agent rules here.
+  `docs/install.md`, tested adapters in `docs/adapters.md`, internals in
+  `docs/development.md`, agent rules here.
   `README.md` and `docs/install.md` describe the code as it is, in the
   present tense: no history, earlier builds, re-verification or protocol
   history (a version in a line a user sees, such as `holder protocol 1.0`,

@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug or failure with nvidia-dp-cec
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include the output of `probe`, `status`, and the service journals when possible.
+        See [Troubleshooting](https://github.com/TedVanderfeen/nvidia-dp-cec/blob/main/docs/install.md#troubleshooting) for the commands.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: System details
+      description: Distribution, kernel version (`uname -r`), NVIDIA driver version (`cat /proc/driver/nvidia/version`), GPU, TV/AVR, and DP→HDMI adapter.
+      placeholder: |
+        - Distro:
+        - Kernel:
+        - NVIDIA driver (open or closed):
+        - GPU:
+        - Adapter (brand/model):
+        - TV / AVR:
+        - CEC client (cecd / Kodi / cec-ctl):
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: "`nvidia-dp-cecd probe` and `status` output"
+      description: On SteamOS, use `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Output from `journalctl -b -u nvidia-dp-cec-holder` and `journalctl -b -u nvidia-dp-cecd` (enable `-v` if needed).
+      render: text
