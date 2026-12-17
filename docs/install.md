@@ -272,8 +272,8 @@ without Steam (cecd alone), set `allow_standby = false` in a file under
   it, or takes `--archive FILE`).
 
   It stops and disables the volume instances (removing the drop-in),
-  `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`; cecd copes), deletes the units, the resume barrier's
-  drop-ins and the installed files (`/home/.nvidia-dp-cec` on SteamOS,
+  `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`; cecd copes),
+  deletes the units, the resume barrier's drop-ins and the installed files (`/home/.nvidia-dp-cec` on SteamOS,
   `/usr/local/bin/nvidia-dp-cecd` and `/usr/local/lib/nvidia-dp-cec`
   elsewhere), and unloads `pulse8-cec` and `serport` unless something else
   uses them.
