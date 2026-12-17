@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # A release (docs/development.md, "Releases"): a pushed tag vX.Y.Z runs the
 # host tests, builds make dist and publishes its two files as the release of
-# that tag (a prerelease for v0.*), with a build provenance attestation while
-# the repository is public. Run by hand (workflow_dispatch), it builds and
-# uploads dist/ as a workflow artifact only.
+# that tag (a prerelease for a tag with a suffix, vX.Y.Z-…), with a build
+# provenance attestation while the repository is public. Run by hand
+# (workflow_dispatch), it builds and uploads dist/ as a workflow artifact only.
 name: Release
 
 on:
@@ -57,9 +57,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # releases/latest, which install.sh downloads, skips prereleases
           pre=()
           case $GITHUB_REF_NAME in
-          v0.*) pre=(--prerelease) ;;
+          v*-*) pre=(--prerelease) ;;
           esac
           gh release create "$GITHUB_REF_NAME" dist/nvidia-dp-cec-x86_64.tar.gz \
             dist/nvidia-dp-cec-x86_64.tar.gz.sha256 --verify-tag --generate-notes "${pre[@]}"
