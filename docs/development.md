@@ -27,6 +27,7 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
 - [Sharing the AUX channel with NVIDIA's DisplayPort
   library](#sharing-the-aux-channel-with-nvidias-displayport-library)
 - [Packaging](#packaging): [releases](#releases)
+- [Contributing](#contributing)
 - [Further reading](#further-reading)
 
 ## Layout
@@ -35,13 +36,13 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
 |---|---|
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([The daemon](#the-daemon))|
 |`tests/host/`|The host test crate, with every fake|
-|`tests/vm/`|The holder's VM test (`make vmtest`)|
+|`tests/vm/`|The holder's VM test (`pixi run vmtest`)|
 |`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build) ([packaging](#packaging))|
 |`.github/workflows/`|`ci.yml` (the checks on code pushes) and `release.yml` (releases) ([Releases](#releases))|
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
 |`pixi.toml`, `pixi.lock`|The development environment ([Building](#building))|
-|`docs/`|`install.md` and this file|
+|`docs/`|`install.md`, `adapters.md` and this file|
 
 ## Building
 
@@ -441,8 +442,8 @@ and a port closed meanwhile ends its reader instead.
   sends `U gen`. A `U` for an older generation is ignored. With no daemon
   connected, the gate is open.
 
-With the prototype on the rig, both gates opened about 1.3 s after thaw,
-when NVIDIA's resume switched the VT back. The new adapter starts at
+On the SteamOS test rig, both gates open about 1.3 s after thaw,
+when NVIDIA's resume switches the VT back. The new adapter starts at
 f.f.f.f (autonomous mode off, so `pulse8-cec` reads no stored address); on
 `IN_CREATE` the holder opens the node and its PA worker applies the last
 physical address the daemon sent.
@@ -526,8 +527,8 @@ send.
   its unit changed, or its build id or its protocol major differs from the
   running holder's; otherwise only the daemon restarts, when its unit
   or the binary changed, and `/dev/cecN` stays. Changed units are compared
-  against a copy taken before the install (`restart.sh save-units` on
-  SteamOS, the scriptlet's `pre_upgrade` on Arch). The build id is
+  against a copy taken before the install (`restart.sh save-units` in
+  `install.sh`, the scriptlet's `pre_upgrade` on Arch). The build id is
   `daemon/build.rs`'s 64-bit FNV-1a hash of every file `hold` is built from:
   `main.rs` (the dispatch), `holder.rs`, `holder_proto.rs`, `pulse8.rs`,
   `sys.rs`, `host.rs`, `exit.rs`, the crate's
@@ -763,20 +764,18 @@ elsewhere):
 |`restart.sh`|`save-units`, `if-changed`, with `--dry-run`: the one owner of every holder and daemon restart after an install. `save-units` copies the installed units and drop-ins to `/run/nvidia-dp-cec-units` before the files are replaced (on Arch the scriptlet's `pre_upgrade` does the same). `if-changed` compares against that copy and runs `daemon-reload` if systemd has not yet; it restarts the holder when its unit changed, or when its binary was replaced and its build id or protocol major differs from the running holder's (or `status` gives no answer); else the daemon when its unit changed or its binary was replaced; and the running volume instances when their template changed|
 |`volume.sh`|`start USER`, `stop`, `disable-all`: the WirePlumber drop-in's lifecycle|
 
-|What|Arch (`packaging/PKGBUILD`)|`install.sh`, layout `steamos` (SteamOS)|`install.sh`, layout `local` (every other system)|
-|---|---|---|---|
-|Build|`makepkg`: `git archive HEAD`, `make` (dynamic), `check()` runs `make test`|None from a release; from source `steamos/build.sh` in a throwaway chroot: `make static`|None from a release; from source `make static` as the user if the musl target is installed, else `make`|
-|Checks|The scriptlet warns about the kernel|`install.sh` stops on the kernel or without systemd|The same, and while `pacman -Qq nvidia-dp-cec` finds the package|
-|Binary|`/usr/bin/nvidia-dp-cecd`|`/home/.nvidia-dp-cec/bin/nvidia-dp-cecd`|`/usr/local/bin/nvidia-dp-cecd`|
-|Install logic, volume template, version|`/usr/lib/nvidia-dp-cec/`, `/usr/share/nvidia-dp-cec/`, the package's|`/home/.nvidia-dp-cec/{lib,share,version}`|`/usr/local/lib/nvidia-dp-cec/{lib,share,version}`|
-|Units|`/usr/lib/systemd/system/`, enabled and started by `arch/nvidia-dp-cec.install`|`/etc/systemd/system/`, enabled, with `ProtectHome=tmpfs` and `BindReadOnlyPaths=/home/.nvidia-dp-cec`|`/etc/systemd/system/`, enabled|
-|Resume barrier|`/usr/lib/systemd/system/<sleep service>.d/`|`/etc/systemd/system/<sleep service>.d/` (kept across updates with the rest of `*.service.d`)|`/etc/systemd/system/<sleep service>.d/`|
-|Volume unit|`/usr/lib/systemd/system/`|`/etc/systemd/system/`|`/etc/systemd/system/`|
-|SELinux|—|`restorecon -R` on the installed paths when `selinuxenabled` succeeds|The same|
-|Replacing the files|pacman (`pre_upgrade` first keeps a copy of the installed units)|`install.sh`: `restart.sh save-units`, then each file copied to `NAME.new` and renamed over `NAME` (never missing); what an older layout had in `bin`, `lib` and `share` is deleted|The same|
-|After an install|`arch/95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed`|`install.sh` → `restart.sh if-changed`|The same|
-|Units a user disabled|`post_upgrade` leaves them disabled and says how to enable them|`install.sh` enables both again on every run|The same|
-|Removal|`arch/nvidia-dp-cec.install` `pre_remove` → `volume.sh disable-all`, stop and disable both units|`install.sh --uninstall`|The same, also deleting `/usr/local/bin/nvidia-dp-cecd`|
+| What | Arch (`PKGBUILD`) | `install.sh` (`steamos`) | `install.sh` (`local`) |
+| --- | --- | --- | --- |
+| Build | `makepkg`: `git archive HEAD`, `make`, `check()` runs `make test` | Prebuilt release; from source: `steamos/build.sh` tmpfs chroot (`make static`) | Prebuilt release; from source: `make static` (if musl target installed) else `make` |
+| Checks | Scriptlet warns on missing kernel modules | Stops if kernel lacks modules or systemd isn't running | Same, plus stops if Arch package `nvidia-dp-cec` is installed |
+| Binary | `/usr/bin/nvidia-dp-cecd` | `/home/.nvidia-dp-cec/bin/nvidia-dp-cecd` | `/usr/local/bin/nvidia-dp-cecd` |
+| Helpers, template, version | `/usr/lib/nvidia-dp-cec/`, `/usr/share/nvidia-dp-cec/` | `/home/.nvidia-dp-cec/{lib,share,version}` | `/usr/local/lib/nvidia-dp-cec/{lib,share,version}` |
+| Units & barrier | `/usr/lib/systemd/system/` | `/etc/systemd/system/` (`ProtectHome=tmpfs`, read-only `/home/.nvidia-dp-cec`) | `/etc/systemd/system/` |
+| SELinux | — | `restorecon -R` when `selinuxenabled` | Same |
+| Atomic replace | pacman (`pre_upgrade` saves units) | `restart.sh save-units`, copy to `.new` then rename | Same |
+| Restart on upgrade | `95-nvidia-dp-cec-restart.hook` → `restart.sh if-changed` | `install.sh` → `restart.sh if-changed` | Same |
+| Disabled units | `post_upgrade` keeps them disabled | Re-enabled on every `install.sh` run | Same |
+| Removal | `pre_remove` disables volume + stops/disables units | `install.sh --uninstall` | Same |
 
 The `local` layout keeps everything out of `/usr` proper: `/usr/local` is
 writable on Fedora Atomic and Bazzite (`/var/usrlocal`), and units in
@@ -848,6 +847,32 @@ A tree with `build/VERSION` and an executable `build/nvidia-dp-cecd` is a
 prebuilt tree: `install.sh` installs its daemon without building, and its
 version from `build/VERSION`. The release workflow runs neither `make
 vmtest` (it needs KVM) nor any hardware test: run those before tagging.
+
+## Contributing
+
+- **Checks before opening a PR:** run `pixi run check` (builds the daemon with
+  `#![deny(dead_code)]`, runs all host tests and `cargo clippy --all-targets`
+  with warnings as errors, lints packaging scripts with `shellcheck`, and checks
+  `tools/nvaux-probe.py --help`). Run `make static` outside pixi if you touch
+  platform FFI (`daemon/src/sys.rs`) or release packaging.
+- **When to run `pixi run vmtest`:** any change to the holder
+  (`daemon/src/holder.rs`, `holder_proto.rs`, `pulse8.rs`, `sys.rs`), its
+  protocol, or the systemd units in `packaging/`.
+- **Holder build ID (`daemon/build.rs`):** keep daemon-only code out of the
+  files listed in `HOLDER_SOURCES`, and add any new module that `hold` reaches
+  to `HOLDER_SOURCES` so upgrades know when to restart the holder.
+- **Adding or checking an NVIDIA driver branch:** diff NVIDIA's
+  `open-gpu-kernel-modules` headers (`src/common/sdk/nvidia/inc/`) instead of
+  guessing struct layouts; cite the header and driver tag in
+  `daemon/src/rm/abi.rs`, add a size assertion, and gate branch differences on
+  the running driver major.
+- **Protocol and AUX invariants:** never write outside DPCD `0x3000`–`0x30FF`,
+  keep each AUX transfer to one RM call of at most 16 bytes, never clear
+  `DEVICE_SERVICE_IRQ_VECTOR(_ESI*)`, and keep CEC protocol decisions (address
+  claiming, replies, retries) in `drivers/media/cec` (see
+  [`AGENTS.md`](../AGENTS.md#hard-rules)).
+- **No external Rust crates:** the workspace stays zero-dependency on stable
+  Rust 1.81+.
 
 ## Further reading
 

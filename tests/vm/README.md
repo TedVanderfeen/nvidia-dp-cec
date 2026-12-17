@@ -38,14 +38,14 @@ Main suite:
 |---|---|
 | `node_pa` | the daemon's `O` creates `/dev/cec0` (`A` new), driver `pulse8-cec`, PA 2.0.0.0 from `P`; `status` shows `idle`: the holder's own fd and PA ioctl configure nothing |
 | `playback_round_trip` | `cec-ctl --playback`: `E` on, `M` 0x0010, LA 4; `<Give Device Power Status>` answered |
-| `daemon_restarts` | 12 restarts: same node, ctime, adapter and LA 4, an fd opened before still works; `A` existing, `E`, `M`, `N` replayed; a transmit sent while no daemon is attached is held and answered through the next one (Decision 5) |
+| `daemon_restarts` | 12 restarts: same node, ctime, adapter and LA 4, an fd opened before still works; `A` existing, `E`, `M`, `N` replayed; a transmit sent while no daemon is attached is held and answered through the next one |
 | `tx_bound_late_result` | a result 2 s late: `K` 1.0 s after `X`, the core's retry answered, the late result dropped |
 | `tx_disconnect_fails_taken` | a transmit a daemon took fails when it disconnects and is never given to the next daemon |
 | `tx_held_without_daemon` | within 10 s of a disconnect a transmit is held 1.0 s and fails; after 10 s it fails at once |
 | `hpd_bounce` | `VMTEST_CYCLES` TV-wake sequences: the TV's `<Give Physical Address>` and vendor id, PA invalid 15 ms after the framework's reply reached the bus, back after 1 s; same node, LA 4 back |
 | `close_ends_reader` | `C`: the node goes, the reader thread ends on the master's hang-up without reporting a death; a new `O` gets `/dev/cec0` again |
 | `freezes` | `VMTEST_CYCLES` freezes (`pm_test=freezer`): `D` with the next generation, the node back on `/dev/cec0` with PA 2.0.0.0 (the kept fd closed at the death), LA 4 claimed again |
-| `freeze_k_before_d` | a transmit in flight at the freeze gets `K` before `D` (R7) |
+| `freeze_k_before_d` | a transmit in flight at the freeze gets `K` before `D` |
 | `freezes_without_daemon` | 5 freezes with no daemon: no gate, the holder re-applies its cached PA |
 | `daemon_gate_delayed_up` | `U` 1.3 s after `D`: no node before it (`status`: `waiting-for-daemon`), the node right after it |
 | `daemon_gate_fast_up` | `U` at once (the fast-resume race): the node at once |
@@ -53,14 +53,14 @@ Main suite:
 | `death_without_suspend` | a ptrace attach to the reader thread ends its `read()`: `D`, `U`, the node back at once |
 | `daemon_gate_disconnect` | the daemon disconnects while the gate waits for it: the gate opens |
 | `daemon_gate_cap` | no `U`: the node after 10 s, with a warning |
-| `pa_from_elsewhere_while_gone` | F103, the HDMI replug: the daemon's PA is f.f.f.f and every transmit fails; another process sets 2.0.0.0 with `CEC_ADAP_S_PHYS_ADDR`; the holder sets f.f.f.f back (its log line); the daemon's 2.0.0.0 then claims LA 4 again for the earlier `cec-ctl --playback` configuration, no restart, and a round trip works |
+| `pa_from_elsewhere_while_gone` | HDMI replug physical-address policing: the daemon's PA is f.f.f.f and every transmit fails; another process sets 2.0.0.0 with `CEC_ADAP_S_PHYS_ADDR`; the holder sets f.f.f.f back (its log line); the daemon's 2.0.0.0 then claims LA 4 again for the earlier `cec-ctl --playback` configuration, no restart, and a round trip works |
 | `freeze_kept_fd_no_spin` | 5 freezes: the kept fd's adapter goes before the reader's wake; the holder's CPU time over them stays flat (no `poll()` spin) |
 | `r2_peer_not_reading` | a client that sends 8000 `Q` and reads nothing is dropped at the 64 KiB cap; `pulse8-cec` and the daemon are served meanwhile |
 | `libcec` | libcec 8.1.7's `cec-client`: registers and keeps PA 2.0.0.0, `tx 40:8f` answered; a daemon restart goes unnoticed; a freeze ends its connection and it registers again on the re-created node |
 | `status_live` | `nvidia-dp-cecd status`: both version lines with the same build id, the port line |
-| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_configured`, `barrier_not_configured`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of §3.5's table, with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that configures the node (a playback device) and configures the re-created one 50 ms after it appears |
-| `barrier_passive_opener` | D55: a process that only opens the node is no consumer (`status`: `idle`); the barrier after a freeze answers "no consumer" |
-| `barrier_cec_ctl_consumer` | D55: `cec-ctl --playback` configures the adapter and exits (`status`: `claimed`); after a freeze the barrier waits for the new node's configuration ("not configured within 300 ms") |
+| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_configured`, `barrier_not_configured`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of the [resume barrier table](../../docs/development.md#suspend-and-resume), with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that configures the node (a playback device) and configures the re-created one 50 ms after it appears |
+| `barrier_passive_opener` | a process that only opens the node is no consumer (`status`: `idle`); the barrier after a freeze answers "no consumer" |
+| `barrier_cec_ctl_consumer` | `cec-ctl --playback` configures the adapter and exits (`status`: `claimed`); after a freeze the barrier waits for the new node's configuration ("not configured within 300 ms") |
 | `seat_gate_waits` | seat0 lost just before the freeze: no node until it is active again (`waiting-for-seat0`); the barrier answers after 250 ms meanwhile |
 | `seat_gate_cap` | seat0 never comes back: the node after 10 s, with a warning |
 | `seat_lost_long_before` | seat0 lost more than 30 s before the death: no wait |
