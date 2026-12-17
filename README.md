@@ -3,6 +3,7 @@
 HDMI-CEC on Linux for NVIDIA GPUs, through DisplayPort→HDMI adapters that
 support CEC-Tunneling-over-AUX.
 
+To install:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
 ```
