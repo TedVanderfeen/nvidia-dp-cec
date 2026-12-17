@@ -137,14 +137,12 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
 
 | Scope | Coverage |
 | --- | --- |
-| **Hardware tested** | SteamOS 3.9.8 (kernel 7.2.15), RTX 5060, NVIDIA open driver 620.85.02 (`NVreg_UseKernelSuspendNotifiers=1`), Chrontel CH7218 adapter, TCL TV. Boot, confined units with no denials, daemon and holder restarts, in-place upgrades, suspend/resume with TV wake, "Sleep when turning off the TV", TV remote keys, TV volume, and HDMI replug all pass with no kernel warnings. |
+| **Hardware tested** | SteamOS 3.9.8 (kernel 7.2.15), RTX 5060, NVIDIA open driver 620.85.02 (`NVreg_UseKernelSuspendNotifiers=1`), Chrontel CH7218 adapter, TCL TV. Prebuilt release tarball and source installs, boot, confined units with no denials, daemon and holder restarts, in-place upgrades, suspend/resume with TV wake, "Sleep when turning off the TV", TV remote keys, TV volume, and HDMI replug all pass with no kernel warnings. |
 | **Installer VM tested (no GPU)** | Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux, and Fedora CoreOS (read-only `/usr` + SELinux enforcing, as on Bazzite): release install, confined units, upgrade keeping the running holder, and clean uninstall. |
 | **Automated test suites** | Host unit/integration suite (`pixi run test`) covering holder, protocol, Pulse-Eight emulation, engine, and RM layer; multi-kernel VM suite (`pixi run vmtest`) running the real holder, systemd units, `cec-ctl`, and `libcec` across Linux 5.15, 6.12, host, and debug (KASAN/lockdep) kernels. See [`tests/vm/README.md`](tests/vm/README.md). |
 
 **Not yet tested on real hardware:**
 
-- Prebuilt release tarball install on hardware (tested in distro VMs; hardware
-  was tested via `install.sh` from a git checkout)
 - Distros other than SteamOS (Bazzite, Fedora, Debian, Ubuntu, Arch, CachyOS)
   and the Arch `makepkg` package on hardware
 - Closed NVIDIA driver, drivers 535–550, multi-GPU, and multiple HDMI displays
