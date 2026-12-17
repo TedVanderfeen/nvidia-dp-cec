@@ -35,10 +35,11 @@ or running). It needs the NVIDIA driver loaded and root, because RM's AUX
 control (`NV0073_CTRL_CMD_DP_AUXCH_CTRL`) is privileged.
 
 **Before installing** (downloads the latest static x86_64 release into a
-temporary directory, probes, and cleans up):
+temporary directory, verifies its `.sha256` checksum, checks your kernel
+modules, runs `probe` with `sudo`, and cleans up without installing anything):
 
 ```bash
-tmp=$(mktemp -d) && curl -fsSL https://github.com/TedVanderfeen/nvidia-dp-cec/releases/latest/download/nvidia-dp-cec-x86_64.tar.gz | tar -xz -C "$tmp" --strip-components=1 && sudo "$tmp/build/nvidia-dp-cecd" probe; rm -rf "$tmp"
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --probe
 ```
 
 Example output for a working adapter:
@@ -143,6 +144,7 @@ bash install.sh [OPTIONS]
 | `--archive FILE` | Install from an already-downloaded `nvidia-dp-cec-x86_64.tar.gz` without network access; verifies `FILE.sha256` if present beside it. |
 | `--from-source` | Download source instead of a prebuilt release and build it ([Building from source](#building-from-source)). |
 | `--user NAME` | Desktop user for [TV volume](#tv-volume) (default: the user invoking the script). |
+| `--probe` | Check kernel modules (`serport`, `pulse8-cec`) and run `nvidia-dp-cecd probe` (read-only; asks for `sudo`) without installing anything. |
 | `--uninstall` | Remove everything ([Uninstalling](#uninstalling)). |
 
 `--ref`, `--archive`, and `--from-source` apply only when running the standalone
@@ -246,17 +248,21 @@ holder only when its unit or holder build ID changed; otherwise it restarts only
 
 ## Verify the install
 
-Check that both services are active and that your display got a `/dev/cecN`
-node:
+Check that both services are active and that `/dev/cec0` appeared (no `sudo`
+needed on an active desktop session):
 
 ```bash
 systemctl status nvidia-dp-cec-holder nvidia-dp-cecd
-sudo nvidia-dp-cecd status
 cec-ctl -d0
 ```
 
-> **SteamOS note:** `/home/.nvidia-dp-cec/bin` is not in `PATH`, so run
-> `sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status` instead.
+For detailed port mapping (which GPU display owns each `/dev/cecN`, and whether
+a client has claimed it), run `status` as root:
+
+```bash
+sudo nvidia-dp-cecd status                            # /usr/local/bin or /usr/bin
+sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status   # SteamOS
+```
 
 A healthy `status` output looks like:
 

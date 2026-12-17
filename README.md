@@ -24,15 +24,15 @@ out of the box:
 ### 1. Check your adapter
 
 Many DisplayPort→HDMI cables and adapters (especially passive ones) do **not**
-support CEC-Tunneling-over-AUX. Check yours before installing (read-only;
-requires the NVIDIA driver and `sudo`):
+support CEC-Tunneling-over-AUX. Check your adapter and kernel modules before
+installing (read-only; verifies the release checksum and asks for `sudo`,
+because NVIDIA's DP AUX ioctl requires root):
 
 ```bash
-tmp=$(mktemp -d) && curl -fsSL https://github.com/TedVanderfeen/nvidia-dp-cec/releases/latest/download/nvidia-dp-cec-x86_64.tar.gz | tar -xz -C "$tmp" --strip-components=1 && sudo "$tmp/build/nvidia-dp-cecd" probe; rm -rf "$tmp"
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --probe
 ```
 
-Look for `CEC tunneling: yes` and `1 CEC-capable adapter found`. For other probe
-methods (including the Python probe) and kernel module checks, see
+Look for `CEC tunneling: yes` and `1 CEC-capable adapter found`. See
 [Check your adapter](docs/install.md#check-your-adapter) and
 [Tested adapters](docs/adapters.md).
 
@@ -52,11 +52,11 @@ see [`docs/install.md`](docs/install.md).
 
 ### 3. Verify
 
-Confirm the holder created `/dev/cec0` for your display:
+Confirm both services are running and `/dev/cec0` appeared (no `sudo` needed):
 
 ```bash
-sudo nvidia-dp-cecd status                            # /usr/local/bin or /usr/bin
-sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status   # SteamOS
+systemctl status nvidia-dp-cec-holder nvidia-dp-cecd
+cec-ctl -d0
 ```
 
 On SteamOS, enable the HDMI-CEC options you want under **Settings → Display**.

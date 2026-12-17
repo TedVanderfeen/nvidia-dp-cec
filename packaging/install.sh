@@ -11,6 +11,7 @@
 #   curl -fsSL …/install.sh | bash -s -- [OPTIONS]      (options when piped)
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] [--user NAME]
 #   bash install.sh [--dry-run] --from-source [--ref REF] [--user NAME]
+#   bash install.sh [--dry-run] [--ref TAG | --archive FILE] --probe
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] --uninstall
 #
 # - Source: on its own, as downloaded above, it installs a release: the
@@ -55,6 +56,9 @@
 #   holder's, the holder restarts and every /dev/cecN is re-created once;
 #   otherwise, when the daemon's unit or the binary changed, only
 #   nvidia-dp-cecd restarts, and /dev/cecN stays.
+# --probe checks the running kernel for serport and pulse8-cec and runs
+# `nvidia-dp-cecd probe` (read-only; asks for sudo) without installing
+# anything.
 # --uninstall stops and removes all of it: the units, the drop-ins, the TV
 # volume drop-in and the installed files, then unloads pulse8-cec and
 # serport unless in use.
@@ -118,11 +122,31 @@ verify() {
 	fetch_say "sha256 checked: ${1##*/}"
 }
 
+# probe_binary BIN DRY_RUN: check kernel modules and run BIN probe (read-only)
+probe_binary() {
+	local bin=$1 dry=$2 cmd=()
+	if PATH=$PATH:/usr/sbin:/sbin modinfo -n serport pulse8-cec >/dev/null 2>&1; then
+		fetch_say "kernel modules serport, pulse8-cec: present"
+	else
+		fetch_say "warning: kernel $(uname -r) lacks serport or pulse8-cec (see docs/install.md)"
+	fi
+	[ "$(id -u)" = 0 ] || cmd=(sudo)
+	cmd+=("$bin" probe)
+	if [ "$dry" = 1 ]; then
+		printf '  would run:' >&2
+		printf ' %q' "${cmd[@]}" >&2
+		printf '\n' >&2
+		return 0
+	fi
+	[ "$(id -u)" = 0 ] || fetch_say "probing DisplayPort AUX needs root"
+	"${cmd[@]}" </dev/null
+}
+
 # fetch_and_run ARGS...: download a release (or with --from-source the
 # source of --ref), or take --archive, and run its installer with the other
 # arguments
 fetch_and_run() {
-	local ref='' from_source=0 archive='' args=() tmp url base commit='' status=0
+	local ref='' from_source=0 archive='' probe=0 dry_run=0 uninstall=0 args=() tmp url base commit='' status=0
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--ref)
@@ -136,6 +160,18 @@ fetch_and_run() {
 			shift
 			;;
 		--archive=*) archive=${1#--archive=} ;;
+		--probe)
+			probe=1
+			args+=("$1")
+			;;
+		--dry-run)
+			dry_run=1
+			args+=("$1")
+			;;
+		--uninstall)
+			uninstall=1
+			args+=("$1")
+			;;
 		-h | --help)
 			if [ -n "$HERE" ]; then
 				awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
@@ -148,6 +184,9 @@ fetch_and_run() {
 		esac
 		shift
 	done
+	if [ "$probe" = 1 ] && [ "$uninstall" = 1 ]; then
+		fetch_die "--probe and --uninstall cannot be combined"
+	fi
 	if [ -n "$archive" ] && { [ -n "$ref" ] || [ "$from_source" = 1 ]; }; then
 		fetch_die "--archive installs that tarball: it takes no --ref or --from-source"
 	fi
@@ -197,6 +236,12 @@ fetch_and_run() {
 	if [ "$from_source" = 0 ] && ! prebuilt "$tmp/src"; then
 		fetch_die "${archive:-${ref:-the release}} is not a release tarball (no build/VERSION and build/nvidia-dp-cecd)"
 	fi
+	# Run --probe directly on a prebuilt release binary so it works even with
+	# releases whose own install.sh predates --probe
+	if [ "$probe" = 1 ] && [ "$from_source" = 0 ]; then
+		probe_binary "$tmp/src/build/nvidia-dp-cecd" "$dry_run" || status=$?
+		exit "$status"
+	fi
 	# Piped into bash, stdin is the rest of this script: the installer must
 	# not read it (sudo asks on the terminal itself)
 	if [ -n "$HERE" ]; then
@@ -220,6 +265,7 @@ PATH=$PATH:/usr/sbin:/sbin
 
 UNITS=/etc/systemd/system
 UNINSTALL=0
+PROBE=0
 DESKTOP_USER=
 # The daemon stage() installs: the release tree's or the one build() made;
 # empty in a dry run that would build
@@ -229,6 +275,7 @@ while [ $# -gt 0 ]; do
 	n=2
 	case $1 in
 	--dry-run) DRY_RUN=1 n=1 ;;
+	--probe) PROBE=1 n=1 ;;
 	--uninstall) UNINSTALL=1 n=1 ;;
 	--user)
 		[ -n "${2-}" ] || die "--user takes a user name"
@@ -242,6 +289,7 @@ while [ $# -gt 0 ]; do
 	esac
 	shift "$n"
 done
+[ "$PROBE" = 0 ] || [ "$UNINSTALL" = 0 ] || die "--probe and --uninstall cannot be combined"
 
 # refuse MESSAGE: stop a real run; a dry run warns and goes on
 refuse() {
@@ -594,6 +642,25 @@ cleanup() {
 	rm -rf "$WORK"
 }
 
+probe_all() {
+	if kernel_has_modules; then
+		say "kernel modules serport, pulse8-cec: present"
+	else
+		say "warning: kernel $(uname -r) lacks serport or pulse8-cec (see docs/install.md)"
+	fi
+	if prebuilt "$SRCDIR" || [ -x "$SRCDIR/build/nvidia-dp-cecd" ]; then
+		BINARY=$SRCDIR/build/nvidia-dp-cecd
+	else
+		build
+	fi
+	if [ -z "$BINARY" ]; then
+		say "would run as root: <built nvidia-dp-cecd> probe"
+		return 0
+	fi
+	need_root
+	priv "$BINARY" probe
+}
+
 set_layout
 VERSION=$(source_version)
 resolve_desktop_user
@@ -601,7 +668,9 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/nvidia-dp-cec-install.XXXXXX")
 STAGE=$WORK/stage
 trap 'cleanup $?' EXIT
 trap 'exit 130' INT TERM HUP
-if [ "$UNINSTALL" = 1 ]; then
+if [ "$PROBE" = 1 ]; then
+	probe_all
+elif [ "$UNINSTALL" = 1 ]; then
 	uninstall_all
 else
 	install_all
