@@ -273,14 +273,14 @@ without Steam (cecd alone), set `allow_standby = false` in a file under
 
   It stops and disables the volume instances (removing the drop-in),
   `nvidia-dp-cecd` and the holder (removing every `/dev/cecN`; cecd copes),
-  deletes the units, the resume barrier's drop-ins and the installed files (`/home/.nvidia-dp-cec` on SteamOS,
-  `/usr/local/bin/nvidia-dp-cecd` and `/usr/local/lib/nvidia-dp-cec`
-  elsewhere), and unloads `pulse8-cec` and `serport` unless something else
-  uses them.
-- **The Arch package:** `sudo pacman -R nvidia-dp-cec`. It stops and disables the volume
-  instances (removing the drop-in) and both services; the resume barrier
-  goes with the package. `pulse8-cec` and `serport` stay loaded until reboot
-  or `sudo modprobe -r pulse8-cec serport`.
+  deletes the units, the resume barrier's drop-ins and the installed files
+  (`/home/.nvidia-dp-cec` on SteamOS, `/usr/local/bin/nvidia-dp-cecd` and
+  `/usr/local/lib/nvidia-dp-cec` elsewhere), and unloads `pulse8-cec` and
+  `serport` unless something else uses them.
+- **The Arch package:** `sudo pacman -R nvidia-dp-cec`. It stops and
+  disables the volume instances (removing the drop-in) and both services;
+  the resume barrier goes with the package. `pulse8-cec` and `serport` stay
+  loaded until reboot or `sudo modprobe -r pulse8-cec serport`.
 
 A drop-in you added with `systemctl edit` stays; remove it first with
 `sudo systemctl revert nvidia-dp-cecd`.
