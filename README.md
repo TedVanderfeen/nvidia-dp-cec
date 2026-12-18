@@ -74,6 +74,20 @@ On SteamOS, enable the HDMI-CEC options you want under **Settings → Display**.
 See [Verify the install](docs/install.md#verify-the-install) and
 [Using `/dev/cecN` outside SteamOS](docs/install.md#using-devcecn-outside-steamos).
 
+### Updating
+
+Re-run the install command at any time to update in place to the latest release
+(daemon-only updates keep `/dev/cecN` alive without restarting the holder):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
+```
+
+OS and kernel updates (including SteamOS updates) need nothing — no rebuild or
+reinstall is required. For the Arch `makepkg` package, see
+[Arch Linux and CachyOS](docs/install.md#arch-linux-and-cachyos); to remove
+everything, see [Uninstalling](docs/install.md#uninstalling).
+
 ## Requirements
 
 | Component | Requirement |
