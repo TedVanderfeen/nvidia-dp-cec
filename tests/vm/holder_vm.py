@@ -382,6 +382,15 @@ def fake_daemon_main():
     if mode[0] == "exit":
         print(f"fake daemon: exiting {mode[1]} as told", file=sys.stderr, flush=True)
         return int(mode[1])
+    if mode[0] == "nothing":
+        # Every GPU left to the driver: close the port, tell the holder to stop, exit 0.
+        d = FakeDaemon(verbose=True)
+        d.wait("A", timeout=3)
+        d.send(b"C", 1)
+        d.send(b"S", 0)
+        print("fake daemon: nothing to do, exiting", file=sys.stderr, flush=True)
+        d.close()
+        return 0
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -816,6 +825,26 @@ def sc_hpd_bounce():
     info(f"{CYCLES} bounces, reply in flight at the PA invalidation in {inflight}")
     check(not bad, "; ".join(bad[:3]))
     check(inflight == CYCLES, "the framework's reply was not on the bus in every cycle")
+
+
+@scenario("daemon_stop")
+def sc_daemon_stop():
+    """`S` from the daemon after it closed its port: the holder logs why and exits 0, and the
+    node goes with the port."""
+    node = live()
+    d = G.daemon
+    d.send(b"C", 1)
+    d.send(b"S", 0)
+    h = G.holder
+    exited = wait_for(lambda: not h.alive(), 3 * SLOW)
+    rc = h.stop()
+    G.holder = None
+    stop_daemon()
+    check(exited, "the holder is still running")
+    check(rc == 0, f"exit code {rc}")
+    check(h.has(r"the daemon has nothing to do on this system: stopping"), "holder log")
+    check(not os.path.exists(node), f"{node} still there")
+    check(not os.path.exists(SOCK), "socket still there")
 
 
 @scenario("close_ends_reader")
@@ -1635,6 +1664,32 @@ def sc_systemd_exit_codes():
     if systemd_version() >= 254:
         check(iv[1] > iv[0] + 1.0, f"exit 4 delay not growing: {iv}")
     check(unit_node(), "no node after the daemon came back")
+
+
+@scenario("systemd_nothing_to_do", suite="systemd")
+def sc_systemd_nothing_to_do():
+    """The daemon with nothing to do sends `S` and exits 0: both units end inactive with
+    Result=success and stay so (not restarted; systemd zeroes NRestarts on such an end), no
+    node is left; starting the holder brings both back."""
+    check(unit_node(), "no node")
+    daemon_mode("nothing")
+    sctl("restart", DAEMON_U)
+    stopped = wait_for(lambda: prop(HOLDER_U, "ActiveState") == "inactive"
+                       and prop(DAEMON_U, "ActiveState") == "inactive", 10 * SLOW, 0.1)
+    time.sleep(3)
+    res = {u: (prop(u, "ActiveState"), prop(u, "Result")) for u in (HOLDER_U, DAEMON_U)}
+    nodes = cec_nodes()
+    j = journal(HOLDER_U)
+    daemon_mode("serve")
+    sctl("start", HOLDER_U)
+    back = unit_node()
+    info(f"after 3 s: {res}; started again: node {back}")
+    check(stopped, f"not both inactive: {res}")
+    for u in (HOLDER_U, DAEMON_U):
+        check(res[u] == ("inactive", "success"), f"{u}: {res[u]}")
+    check(not nodes, f"nodes left: {nodes}")
+    check("the daemon has nothing to do on this system: stopping" in j, "holder log")
+    check(back, "no node after starting the holder again")
 
 
 @scenario("systemd_holder_stop", suite="systemd")

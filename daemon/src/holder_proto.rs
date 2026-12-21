@@ -44,7 +44,7 @@ pub(crate) const SOCKET_PATH: &str = "/run/nvidia-dp-cec/holder.sock";
 /// Protocol version in the hello. A different major ends the connection; the daemon then exits 3
 /// (§7.3).
 pub(crate) const VERSION_MAJOR: u8 = 1;
-pub(crate) const VERSION_MINOR: u8 = 0;
+pub(crate) const VERSION_MINOR: u8 = 1;
 
 /// Largest `len`: kind, port and up to 254 payload bytes.
 pub(crate) const MAX_LEN: usize = 256;
@@ -130,6 +130,9 @@ pub(crate) enum Msg<'a> {
     PhysAddr { pa: u16 },
     /// `U`, D → H: an RM call returned after the daemon read `D gen` (§3.3).
     Up { gen: u8 },
+    /// `S`, D → H, since 1.1: the daemon has nothing to do on this system (the NVIDIA driver
+    /// provides CEC on every GPU) and exits; the holder stops too. A 1.0 holder skips it.
+    Stop,
     /// `A`, H → D: the port is attached; for an existing one `E`, `M` and `N` follow.
     Attached { existing: bool },
     /// `F`, H → D: opening the port failed (R4).
@@ -281,6 +284,7 @@ impl Msg<'_> {
             Msg::Hello { .. } | Msg::HelloReply { .. } => b'H',
             Msg::Open { .. } => b'O',
             Msg::Close => b'C',
+            Msg::Stop => b'S',
             Msg::Rx { .. } => b'R',
             Msg::TxResult { .. } => b'T',
             Msg::PhysAddr { .. } => b'P',
@@ -309,7 +313,7 @@ impl Msg<'_> {
             Msg::Open { key } => f.put(key.as_bytes()),
             Msg::Node { path } => f.put(path.as_bytes()),
             Msg::Status { text } => f.put(text.as_bytes()),
-            Msg::Close | Msg::Wait | Msg::Query => &mut f,
+            Msg::Close | Msg::Stop | Msg::Wait | Msg::Query => &mut f,
             Msg::Rx { frame } => f.put(frame),
             Msg::TxResult { seq, status } => f.put(&[seq, status.byte()]),
             Msg::PhysAddr { pa } => f.put(&pa.to_le_bytes()),
@@ -371,6 +375,10 @@ pub(crate) fn decode(frame: Frame<'_>, dir: Dir) -> Result<Msg<'_>, ProtoError> 
         }
         (Dir::ToHolder, b'P') => Msg::PhysAddr { pa: le16(fixed(2)?) },
         (Dir::ToHolder, b'U') => Msg::Up { gen: fixed(1)?[0] },
+        (Dir::ToHolder, b'S') => {
+            fixed(0)?;
+            Msg::Stop
+        }
         (Dir::ToHolder, b'W') => {
             fixed(0)?;
             Msg::Wait

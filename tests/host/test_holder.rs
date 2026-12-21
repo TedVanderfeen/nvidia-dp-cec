@@ -293,6 +293,18 @@ fn second_daemon_is_refused_and_a_message_before_the_hello_is_an_error() {
 }
 
 #[test]
+fn only_the_daemon_stops_the_holder() {
+    let (mut h, d) = H::with_daemon(true);
+    let s = h.client(Role::Status);
+    h.send(s, 0, Msg::Stop);
+    assert!(!h.core.has_client(s), "S from a status client is a protocol error");
+    assert!(!h.core.stopping());
+    h.send(d, 1, Msg::Close);
+    h.send(d, 0, Msg::Stop);
+    assert!(h.core.stopping());
+}
+
+#[test]
 fn failed_create_answers_f_and_frees_the_handle() {
     let (mut h, d) = H::with_daemon(true);
     h.io.fail_create = Some(13);

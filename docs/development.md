@@ -217,9 +217,10 @@ closes the GPU's ports without an AUX write and the scan skips that GPU, with
 no RM call, until the daemon exits. It stays left after the driver's adapter
 goes with its display, since the driver registers it again when the display
 returns. Once every GPU is left (`Engine::all_left_to_driver`), the daemon
-logs why and exits with 0, which `Restart=on-failure` doesn't restart; the
-holder stays, without ports and without a timer. `probe` names the adapter,
-and `test-tx` and `bench` skip the GPU.
+logs why, tells the holder to stop (`S`) and exits with 0. The holder, with
+no port left, exits with 0 too, and `Restart=on-failure` restarts neither;
+both start again at the next boot. `probe` names the adapter, and `test-tx`
+and `bench` skip the GPU.
 
 ### The two processes
 
@@ -399,7 +400,7 @@ drive `Core` directly.
 
 `daemon/src/holder_proto.rs` is both ends of one `SOCK_STREAM` socket,
 `/run/nvidia-dp-cec/holder.sock` (directory 0700, socket 0600, root only).
-Protocol 1.0.
+Protocol 1.1: 1.0 plus `S`, which a 1.0 holder skips.
 
 - **Framing:** `[len: u16 LE][kind: u8][port: u8][payload]`, `len` = 2 +
   payload length, at most 256. Integers are little-endian. A longer `len`,
@@ -422,6 +423,7 @@ Protocol 1.0.
 |D → H|`T`|seq, status|Result of transmit `seq`|
 |D → H|`P`|PA (2 bytes)|Physical address; `ffff` invalid|
 |D → H|`U`|gen|Answer to `D gen`: an RM call returned after the daemon read that `D`|
+|D → H|`S`|–|Stop: the daemon has nothing to do on this system and exits; the holder exits too|
 |H → D|`A`|existing|Port attached; for an existing port `E`, `M` and `N` follow|
 |H → D|`F`|errno|Opening the port failed; the daemon retries at a later scan|
 |H → D|`E`|on|`SET_CONTROLLED` (the driver's `adap_enable`)|
@@ -565,8 +567,8 @@ send.
   `nvidia-dp-cecd status` prints the running holder's and the binary's:
 
   ```
-  holder protocol 1.0 build <16 hex digits>
-  binary protocol 1.0 build <16 hex digits>
+  holder protocol 1.1 build <16 hex digits>
+  binary protocol 1.1 build <16 hex digits>
   ```
 
   `restart.sh` parses exactly these two lines.

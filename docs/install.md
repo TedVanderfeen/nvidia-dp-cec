@@ -272,8 +272,8 @@ sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status   # SteamOS
 A healthy `status` output looks like:
 
 ```text
-holder protocol 1.0 build 9c41d2e07a3b5f18
-binary protocol 1.0 build 9c41d2e07a3b5f18
+holder protocol 1.1 build 9c41d2e07a3b5f18
+binary protocol 1.1 build 9c41d2e07a3b5f18
 0000:01:00.0/0x00000200 node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live claimed
 ```
 
@@ -506,8 +506,8 @@ systemctl status 'nvidia-dp-cec-volume@*'              # TV volume drop-in
 protocol/build ID, and one line per port:
 
 ```text
-holder protocol 1.0 build 9c41d2e07a3b5f18
-binary protocol 1.0 build 9c41d2e07a3b5f18
+holder protocol 1.1 build 9c41d2e07a3b5f18
+binary protocol 1.1 build 9c41d2e07a3b5f18
 0000:01:00.0/0x00000200 node /dev/cec0 adapter serio1 pts 3 pa 2.0.0.0 daemon attached state live claimed
 ```
 
@@ -518,7 +518,7 @@ suspend.
 Healthy holder log:
 
 ```text
-holder protocol 1.0 build 9c41d2e07a3b5f18 on /run/nvidia-dp-cec/holder.sock
+holder protocol 1.1 build 9c41d2e07a3b5f18 on /run/nvidia-dp-cec/holder.sock
 the daemon connected; 0 port(s) to re-open
 0000:01:00.0/0x00000200: Pulse-Eight emulation on /dev/pts/3 (handle 1)
 0000:01:00.0/0x00000200: /dev/cec0 on serio1 (pts 3)
@@ -527,7 +527,7 @@ the daemon connected; 0 port(s) to re-open
 Healthy daemon log:
 
 ```text
-nvidia-dp-cecd running (NVIDIA driver 620.85.02, holder protocol 1.0, unregister delay 60 s)
+nvidia-dp-cecd running (NVIDIA driver 620.85.02, holder protocol 1.1, unregister delay 60 s)
 NVIDIA DP-1: GPU 0000:01:00.0 display 0x200, DRM card0 connector DP-1
 NVIDIA DP-1: holder port new
 NVIDIA DP-1: physical address 2.0.0.0 (TCL)
@@ -577,10 +577,10 @@ wake-up.
   `nvidia-kmod`: Bazzite, and Fedora with negativo17's repository). Use the
   `/dev/cecN` it names, and
   [uninstall](#uninstalling) `nvidia-dp-cec`. Until then the daemon leaves
-  that GPU's adapters to the driver, and once every GPU is left to it,
-  `nvidia-dp-cecd.service` stops (inactive, not failed) after logging "the
-  NVIDIA driver provides DisplayPort CEC itself on every GPU: nothing to do,
-  exiting".
+  that GPU's adapters to the driver, and once every GPU is left to it, both
+  `nvidia-dp-cecd.service` and `nvidia-dp-cec-holder.service` stop
+  (inactive, not failed) after the daemon logs "the NVIDIA driver provides
+  DisplayPort CEC itself on every GPU: nothing to do, exiting".
 - **`/dev/cecN` disappears after the TV has been in standby for a while:**
   Some TVs drop HDMI hot-plug detect in standby, so RM reports the display
   disconnected and the daemon removes `/dev/cecN` after 60 s. Increase or

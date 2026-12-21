@@ -42,7 +42,7 @@ invariants:
     connector only names it in the log, D47). "RM" names only NVIDIA's
     Resource Manager API (`daemon/src/rm/`, `daemon/src/nvctl.rs`).
 - **The holder protocol** (`daemon/src/holder_proto.rs`, both ends) is
-  protocol 1.0 on `/run/nvidia-dp-cec/holder.sock`: little-endian, framed,
+  protocol 1.1 on `/run/nvidia-dp-cec/holder.sock`: little-endian, framed,
   bounded buffers, a hello with role and version. The holder outlives daemon
   restarts, so the two can run different builds: a newer minor only adds
   (bytes appended to the hello, kinds the other end skips after the hello);

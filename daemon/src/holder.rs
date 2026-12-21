@@ -357,6 +357,8 @@ pub(crate) struct Core {
     seat_active: bool,
     /// When seat0 last lost its active session.
     seat_lost: Option<Ms>,
+    /// The daemon sent `S`: it has nothing to do on this system, so neither has the holder.
+    stop: bool,
     scratch: Vec<u8>,
 }
 
@@ -372,8 +374,14 @@ impl Core {
             daemon_left: None,
             seat_active,
             seat_lost: None,
+            stop: false,
             scratch: Vec::new(),
         }
+    }
+
+    /// Whether the daemon told the holder to stop (`S`).
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop
     }
 
     fn port_index(&self, id: u32) -> Option<usize> {
@@ -480,6 +488,10 @@ impl Core {
                 Some(Role::Daemon),
                 Msg::Close | Msg::Rx { .. } | Msg::TxResult { .. } | Msg::PhysAddr { .. } | Msg::Up { .. },
             ) => self.port_message(f.port, msg, now, io),
+            (Some(Role::Daemon), Msg::Stop) => {
+                log(Level::Info, format_args!("the daemon has nothing to do on this system: stopping"));
+                self.stop = true;
+            }
             (Some(Role::Barrier), Msg::Wait) if self.clients[ci].wait.is_none() => self.clients[ci].wait = Some(now),
             (Some(Role::Status), Msg::Query) => self.query(ci),
             (Some(role), m) => self.protocol_error(ci, format_args!("{m:?} from role {role:?}")),
@@ -1331,7 +1343,7 @@ fn serve(
     let mut fds: Vec<PollFd> = Vec::new();
     let mut port_ids: Vec<u32> = Vec::new();
     let mut buf = [0; 512];
-    while !sys::terminated() {
+    while !sys::terminated() && !core.stopping() {
         let now = ms(t0);
         fds.clear();
         port_ids.clear();

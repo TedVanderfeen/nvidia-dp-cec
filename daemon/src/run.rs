@@ -22,7 +22,8 @@
 //! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle; the holder keeps every port
 //!   and `/dev/cecN` for a restarted daemon (§4). A stop during start-up exits at once.
 //! - **Nothing to do:** once every GPU is left to its driver's own CEC adapters
-//!   ([`Engine::all_left_to_driver`]), the daemon exits with 0, which the unit doesn't restart.
+//!   ([`Engine::all_left_to_driver`]), the daemon tells the holder to stop (`S`) and exits
+//!   with 0; neither unit restarts.
 //!
 //! Exit codes (§7.3, `crate::exit`): 0 after SIGINT/SIGTERM or with nothing to do; 1 for a
 //! `poll()` error, `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hanging up or breaking the
@@ -40,7 +41,7 @@ use crate::drm;
 use crate::engine::{Engine, Signals};
 use crate::exit;
 use crate::holder_link::{HolderLink, HELLO_TIMEOUT};
-use crate::holder_proto::{SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
+use crate::holder_proto::{Msg, SOCKET_PATH, VERSION_MAJOR, VERSION_MINOR};
 use crate::host::{Clock, Host, Level, UserHost};
 use crate::nvctl::{self, IoctlRm, NodeWait, OpenError, RmCalls, NODE_WAIT_MS};
 use crate::registry::Registry;
@@ -119,11 +120,14 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
     );
     let rc = serve(&session, &mut engine, &mut registry, host, snoop);
     // Only a clean stop leaves the holder known to be there; after a failure it may be the
-    // holder that went away. With nothing to do, it keeps no port of ours.
-    if rc == exit::STOPPED && !engine.all_left_to_driver(&session, &registry) {
-        host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
-    } else {
+    // holder that went away. With nothing to do, it keeps no port of ours and stops too.
+    if rc != exit::STOPPED {
         host.log(Level::Info, format_args!("stopping"));
+    } else if engine.all_left_to_driver(&session, &registry) {
+        host.log(Level::Info, format_args!("stopping, and so does the holder"));
+        registry.link.send(0, &Msg::Stop);
+    } else {
+        host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
     }
     registry.idle_all(&session, host);
     // Best effort: transmit results and the like still queued.
