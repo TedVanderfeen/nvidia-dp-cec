@@ -98,9 +98,11 @@ In a checkout: `sudo python3 tools/nvaux-probe.py`.
 
 ## The installer
 
-One script installs, updates, and removes `nvidia-dp-cec` on SteamOS, Bazzite,
-Fedora, Debian, Ubuntu, Arch Linux, and CachyOS (Arch and CachyOS users can
-also use the [`makepkg` package](#arch-linux-and-cachyos)).
+One script installs, updates, and removes `nvidia-dp-cec` on SteamOS, Fedora
+(including Atomic desktops), Debian, Ubuntu, Arch Linux, and CachyOS (Arch and
+CachyOS users can also use the [`makepkg` package](#arch-linux-and-cachyos)).
+Bazzite doesn't need it: its NVIDIA driver provides DisplayPort CEC itself
+([below](#a-driver-with-its-own-cec-adapter)).
 
 Run it as your desktop user (on SteamOS, `deck`), **not** with `sudo` — it
 prompts for `sudo` for the privileged steps. If your account has no password
@@ -164,7 +166,7 @@ tree.
    `nvidia-dp-cecd.service` in `/etc/systemd/system/`, adds the resume barrier
    drop-ins to the four systemd sleep services, and enables
    `nvidia-dp-cec-volume@USER.service` if `cec-audio-control` is installed.
-4. Runs `restorecon` on SELinux-enabled systems (Fedora, Bazzite).
+4. Runs `restorecon` on SELinux-enabled systems (Fedora).
 5. Starts or restarts services: if the holder's code or unit changed, it
    restarts `nvidia-dp-cec-holder.service` (re-creating `/dev/cecN` once);
    otherwise it restarts only `nvidia-dp-cecd.service` and `/dev/cecN` stays
@@ -180,7 +182,7 @@ tree.
 
 SteamOS replaces its root filesystem on every OS update and preserves only an
 allowlist of `/etc`, so everything except the units lives in root-owned
-`/home/.nvidia-dp-cec`. On Bazzite and Fedora Atomic, `/usr/local` points to
+`/home/.nvidia-dp-cec`. On Fedora Atomic desktops, `/usr/local` points to
 writable `/var/usrlocal`, which survives image updates.
 
 **Updating:** Run the install command again for the latest release (or
@@ -196,7 +198,8 @@ your running kernel:
 | System | Install with | Extra kernel package if `modinfo` fails |
 | --- | --- | --- |
 | SteamOS | Installer | None (SteamOS's kernel includes both) |
-| Bazzite, Fedora Atomic | Installer, only without a driver that provides DisplayPort CEC itself ([below](#a-driver-with-its-own-cec-adapter)) | Bazzite builds its own kernel; if `modinfo` fails, the modules are absent from that kernel |
+| Fedora Atomic desktops | Installer | `modinfo` failing means the image's kernel lacks the modules |
+| Bazzite | Not needed: its NVIDIA driver provides DisplayPort CEC itself ([below](#a-driver-with-its-own-cec-adapter)) | — |
 | Fedora | Installer | `kernel-modules-$(uname -r)` (Cloud and minimal images omit it) |
 | Debian | Installer | None (`linux-image` includes all modules) |
 | Ubuntu | Installer | `linux-modules-extra-$(uname -r)` (cloud images omit it) |

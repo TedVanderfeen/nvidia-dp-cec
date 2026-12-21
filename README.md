@@ -7,6 +7,11 @@ NVIDIA's Linux driver does not expose HDMI-CEC even when your DisplayPort→HDMI
 adapter supports CEC-Tunneling-over-AUX. `nvidia-dp-cec` bridges that gap in
 userspace and gives your system a standard `/dev/cecN` device.
 
+> **Bazzite:** don't install `nvidia-dp-cec`. Bazzite's NVIDIA driver
+> (negativo17's `nvidia-kmod`) already provides DisplayPort CEC and its own
+> `/dev/cecN`, and `nvidia-dp-cec` would only step aside for it. The same goes
+> for Fedora with negativo17's NVIDIA packages. See [Limits](#limits).
+
 ### Why use this?
 
 - **Userspace only — no custom kernel module:** Uses the Linux kernel's own
@@ -56,10 +61,10 @@ asks for `sudo` when needed:
 curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
 ```
 
-This installs the latest prebuilt static release (x86_64) on SteamOS, Bazzite,
-Fedora, Debian, Ubuntu, Arch Linux, and CachyOS. For options (`--dry-run`,
-`--from-source`, `--uninstall`), the Arch `makepkg` package, or manual installs,
-see [`docs/install.md`](docs/install.md).
+This installs the latest prebuilt static release (x86_64) on SteamOS, Fedora
+(including Atomic desktops), Debian, Ubuntu, Arch Linux, and CachyOS. For
+options (`--dry-run`, `--from-source`, `--uninstall`), the Arch `makepkg`
+package, or manual installs, see [`docs/install.md`](docs/install.md).
 
 ### 3. Verify
 
@@ -157,11 +162,13 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
   suspend, but a node created while no session is active (for example, a holder
   restart during a VT switch) needs `systemctl --user restart cecd`.
 - **Drivers with their own DisplayPort CEC:** negativo17's NVIDIA packages
-  (`nvidia-kmod`: Bazzite, and Fedora with negativo17's repository) patch `nvidia-drm` to
-  run the kernel's own DisplayPort CEC support, which registers a `/dev/cecN`
-  per adapter. Use that one: two drivers can't share an adapter's CEC
-  registers. When the daemon finds the driver's own `/dev/cecN` on a GPU, it
-  removes its own adapters there and leaves that GPU alone, and `probe` says so.
+  (`nvidia-kmod`: Bazzite, and Fedora with negativo17's repository) patch
+  `nvidia-drm` to run the kernel's own DisplayPort CEC support, which registers
+  a `/dev/cecN` per adapter. There is no point installing `nvidia-dp-cec` on
+  those systems: use the driver's `/dev/cecN`. Two drivers can't share an
+  adapter's CEC registers, so when the daemon finds the driver's own
+  `/dev/cecN` on a GPU, it removes its own adapters there and leaves that GPU
+  alone, and `probe` says so.
 - **No CEC through DisplayPort MST hubs.**
 
 ## Status
@@ -169,12 +176,12 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
 | Scope | Coverage |
 | --- | --- |
 | **Hardware tested** | SteamOS 3.9.8 (kernel 7.2.15), RTX 5060, NVIDIA open driver 620.85.02 (`NVreg_UseKernelSuspendNotifiers=1`), Chrontel CH7218 adapter, TCL TV. Prebuilt release tarball and source installs, boot, confined units with no denials, daemon and holder restarts, in-place upgrades, suspend/resume with TV wake, "Sleep when turning off the TV", TV remote keys, TV volume, and HDMI replug all pass with no kernel warnings. |
-| **Installer VM tested (no GPU)** | Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux, and Fedora CoreOS (read-only `/usr` + SELinux enforcing, as on Bazzite): release install, confined units, upgrade keeping the running holder, and clean uninstall. |
+| **Installer VM tested (no GPU)** | Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux, and Fedora CoreOS (read-only `/usr` + SELinux enforcing, as on Fedora Atomic desktops): release install, confined units, upgrade keeping the running holder, and clean uninstall. |
 | **Automated test suites** | Host unit/integration suite (`pixi run test`) covering holder, protocol, Pulse-Eight emulation, engine, and RM layer; multi-kernel VM suite (`pixi run vmtest`) running the real holder, systemd units, `cec-ctl`, and `libcec` across Linux 5.15, 6.12, host, and debug (KASAN/lockdep) kernels. See [`tests/vm/README.md`](tests/vm/README.md). |
 
 **Not yet tested on real hardware:**
 
-- Distros other than SteamOS (Bazzite, Fedora, Debian, Ubuntu, Arch, CachyOS)
+- Distros other than SteamOS (Fedora, Debian, Ubuntu, Arch, CachyOS)
   and the Arch `makepkg` package on hardware
 - Closed NVIDIA driver, drivers 535–550, multi-GPU, and multiple HDMI displays
 - Suspend through `nvidia-suspend.service` (as opposed to kernel suspend
