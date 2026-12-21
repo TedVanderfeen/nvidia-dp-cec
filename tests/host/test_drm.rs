@@ -48,6 +48,17 @@ fn finds_the_lowest_cec_adapter_the_gpus_driver_registered() {
 }
 
 #[test]
+fn a_driver_cec_adapter_deeper_below_the_gpu_counts_another_function_does_not() {
+    let t = DrmTree::new();
+    // a real Pulse-Eight on the USB controller of the GPU's card: another PCI function
+    t.cec_adapter(1, "0000:01:00.2/usb3/3-1/3-1:1.0/tty/ttyACM0/serio5");
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1), None);
+    // an adapter registered under the connector rather than the GPU
+    t.cec_adapter(4, "0000:01:00.0/drm/card0/card0-DP-5");
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1).as_deref(), Some("cec4"));
+}
+
+#[test]
 fn finds_the_one_connector_of_the_gpu_with_the_edid() {
     let t = tree();
     // card1-DP-2 shows the same EDID, but on the other GPU.

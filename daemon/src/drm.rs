@@ -51,8 +51,9 @@ pub(crate) const SYSFS_CEC: &str = "/sys/bus/cec/devices";
 /// A CEC adapter under `root` (normally [`SYSFS_CEC`]) that the NVIDIA driver registered on GPU
 /// `pci` (module documentation). Each `cecN` there links to the adapter's directory under its
 /// parent device: `…/0000:01:00.0/cec0` for the GPU, as `drm_dp_cec.c` registers an adapter
-/// with the DRM device's parent, `…/serio19/cec0` for the holder's. Its node name (`cec0`), the
-/// lowest if several; None without one.
+/// with the DRM device's parent, `…/serio19/cec0` for the holder's. Any directory below the GPU
+/// counts, should a driver register it under the connector (`…/0000:01:00.0/drm/card0/…`). Its
+/// node name (`cec0`), the lowest if several; None without one.
 pub(crate) fn driver_cec_adapter(root: &Path, pci: PciAddr) -> Option<String> {
     let pci = pci.to_string();
     let pci = pci.as_str();
@@ -62,7 +63,7 @@ pub(crate) fn driver_cec_adapter(root: &Path, pci: PciAddr) -> Option<String> {
         .filter_map(|name| {
             let n: u32 = name.strip_prefix("cec")?.parse().ok()?;
             let dir = fs::read_link(root.join(&name)).ok()?;
-            dir.parent()?.file_name().is_some_and(|f| f == pci).then_some((n, name))
+            dir.parent()?.ancestors().any(|a| a.file_name().is_some_and(|f| f == pci)).then_some((n, name))
         })
         .min()
         .map(|(_, name)| name)
