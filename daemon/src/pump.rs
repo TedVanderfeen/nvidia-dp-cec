@@ -7,10 +7,11 @@
 //!
 //! Rules:
 //! - DP IRQ events armed ([`Pump::new`]`(true)`): poll the enabled adapters when
-//!   an IRQ arrived, every [`POLL_MS`] while a transmit is pending (the first
-//!   time [`POLL_MS`] after it started: review E3a), and every
-//!   [`IRQ_CHECK_MS`] with the state check (safety poll). A run woken before
-//!   any of these polls nothing.
+//!   an IRQ arrived, while a transmit is pending from the time its frame should
+//!   have left the wire ([`tx_first_poll_ms`]) and then every [`POLL_MS`], and
+//!   every [`IRQ_CHECK_MS`] with the state check (safety poll). A run woken
+//!   before any of these polls nothing. An IRQ brings nearly every transmit
+//!   result; the timed polls are for the few that come without one.
 //! - A poll that only an IRQ asked for ([`Due::irq_only`]) covers the
 //!   adapters of the GPUs the IRQs named: RM's OS events name the GPU by
 //!   their event object's handle but no display (F16), and an event whose
@@ -38,7 +39,7 @@
 //! one work item that is never run concurrently with itself:
 //!
 //! ```ignore
-//! let act = Activity { any_enabled, tx_since };  // over all adapters
+//! let act = Activity { any_enabled, tx_poll_from };  // over all adapters
 //! let due = pump.begin(now, act, irq_gpus != 0);
 //! if due.scan { /* rescan displays */ }
 //! let irqs = take(&mut irq_gpus);                // only in a run that polls
@@ -46,7 +47,7 @@
 //! for a in enabled adapters {
 //!     if due.poll && (!due.irq_only || irqs names a's GPU) {
 //!         let ev = tunnel::service(aux, &mut a.block, &a.ctl, due.check && a.clock.check_due(now));
-//!         /* deliver ev.rx(); if a.clock.tx_since().is_some() and ev.tx != None: a.clock.tx_end(), tx_done */
+//!         /* deliver ev.rx(); if ev.tx != None and a.clock.tx_end(): tx_done */
 //!         found |= ev.any();
 //!     }
 //!     if a.clock.tx_expired(now) { a.clock.tx_end(); /* tx_done(TX_ERROR) */ }
@@ -83,15 +84,29 @@ pub(crate) const RESCAN_MS: u64 = 5000;
 /// The adapter never reported a TX result; under the CEC framework's own
 /// 2.1 s transmit timeout.
 pub(crate) const TX_TIMEOUT_MS: u64 = 2000;
+/// A CEC byte on the wire: 10 bits of 2.4 ms.
+const TX_BYTE_MS: u64 = 24;
+/// A transmit's time besides its bytes: the signal-free time the adapter waits
+/// and the start bit (the CH7218 reports an acknowledged frame of `n` bytes
+/// about 16 + 24 `n` ms after the `SEND` write), and a margin for its IRQ.
+const TX_OVERHEAD_MS: u64 = 20;
+
+/// How long after its start a transmit of `len` bytes is polled for the first
+/// time: once an acknowledged frame should be done. A frame nobody acknowledges
+/// ends sooner, after its first byte.
+pub(crate) const fn tx_first_poll_ms(len: usize) -> u64 {
+    TX_OVERHEAD_MS + TX_BYTE_MS * len as u64
+}
 
 /// What the adapters are doing, summarised over all of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Activity {
     /// At least one adapter has tunneling enabled.
     pub(crate) any_enabled: bool,
-    /// When the oldest pending transmit of an enabled adapter started, if any
-    /// ([`AdapterClock::tx_since`]).
-    pub(crate) tx_since: Option<u64>,
+    /// When the first poll for a pending transmit of an enabled adapter is due,
+    /// the earliest of them, if any is pending
+    /// ([`AdapterClock::tx_poll_from`]).
+    pub(crate) tx_poll_from: Option<u64>,
 }
 
 /// What to do in this run of the pump, in this order.
@@ -189,11 +204,10 @@ impl Pump {
         self.last_poll.map_or(0, |t| t + every)
     }
 
-    /// The next poll for a pending transmit: [`POLL_MS`] after it started (a
-    /// CEC frame takes longer than that on the wire, F12, so an earlier poll
-    /// could not find its result), then every [`POLL_MS`].
+    /// The next poll for a pending transmit: at its first poll time, then
+    /// every [`POLL_MS`]; at the earliest [`POLL_MS`] after any other poll.
     fn tx_poll_at(&self, act: Activity) -> Option<u64> {
-        act.tx_since.map(|t| t.max(self.last_poll.unwrap_or(0)) + POLL_MS)
+        act.tx_poll_from.map(|t| t.max(self.last_poll.map_or(0, |p| p + POLL_MS)))
     }
 
     /// Start a run at `now`. `irq`: a DP IRQ arrived since the last run
@@ -218,7 +232,7 @@ impl Pump {
             due.irq_only = !timer;
             self.last_poll = Some(now);
             self.step_irq = irq;
-            self.step_tx = act.tx_since.is_some();
+            self.step_tx = act.tx_poll_from.is_some();
         }
         due
     }
@@ -257,33 +271,41 @@ impl Pump {
     }
 }
 
+/// A pending transmit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tx {
+    since: u64,
+    /// When it is first polled for ([`tx_first_poll_ms`]).
+    poll_from: u64,
+}
+
 /// Per-adapter timing: the pending transmit and the last state write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdapterClock {
-    tx_since: Option<u64>,
+    tx: Option<Tx>,
     state_changed: u64,
 }
 
 impl AdapterClock {
-    /// A transmit started at `now`.
-    pub(crate) fn tx_begin(&mut self, now: u64) {
-        self.tx_since = Some(now);
+    /// A transmit of `len` bytes started at `now`.
+    pub(crate) fn tx_begin(&mut self, now: u64, len: usize) {
+        self.tx = Some(Tx { since: now, poll_from: now + tx_first_poll_ms(len) });
     }
 
     /// The pending transmit finished (result, timeout, or tunneling disabled).
     /// Returns whether one was pending, i.e. whether to report a result.
     pub(crate) fn tx_end(&mut self) -> bool {
-        self.tx_since.take().is_some()
+        self.tx.take().is_some()
     }
 
-    /// When the pending transmit started, if one is pending.
-    pub(crate) const fn tx_since(&self) -> Option<u64> {
-        self.tx_since
+    /// When the pending transmit is first polled for, if one is pending.
+    pub(crate) fn tx_poll_from(&self) -> Option<u64> {
+        self.tx.map(|t| t.poll_from)
     }
 
     /// The pending transmit has had no result for more than [`TX_TIMEOUT_MS`].
     pub(crate) fn tx_expired(&self, now: u64) -> bool {
-        matches!(self.tx_since, Some(t) if now.saturating_sub(t) > TX_TIMEOUT_MS)
+        self.tx.is_some_and(|t| now.saturating_sub(t.since) > TX_TIMEOUT_MS)
     }
 
     /// Control or mask was written at `now` (enable, monitor-all, log-addr

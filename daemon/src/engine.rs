@@ -442,8 +442,8 @@ fn activity(adapters: &[Adapter]) -> Activity {
     for io in adapters.iter().filter(|a| a.handle.is_some()).map(|a| &a.io) {
         if io.ctl.enabled {
             act.any_enabled = true;
-            if let Some(t) = io.clock.tx_since() {
-                act.tx_since = Some(act.tx_since.map_or(t, |a| a.min(t)));
+            if let Some(t) = io.clock.tx_poll_from() {
+                act.tx_poll_from = Some(act.tx_poll_from.map_or(t, |a| a.min(t)));
             }
         }
     }
@@ -640,7 +640,7 @@ pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
     io.end_tx();
     let sent = tunnel::transmit_unless(&mut g.aux(display_id, host), msg, u32::from(attempts.max(1)), cancelled)?;
     if sent {
-        io.clock.tx_begin(host.now_ms());
+        io.clock.tx_begin(host.now_ms(), msg.len());
     } else {
         debug(host, format_args!("{}: tx cancelled before SEND", who));
     }

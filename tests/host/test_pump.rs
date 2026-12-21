@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The pump's timing rules (`daemon/src/pump.rs`, D17; review E3a): the flat 5 s check
-//! with DP IRQ events, the check at once after a hotplug event or a resume (design §5.2), 20 ms
-//! while a transmit is pending, and the fallback to polling. Which adapters an IRQ polls is the
-//! engine's (`test_engine.rs`).
+//! with DP IRQ events, the check at once after a hotplug event or a resume (design §5.2), the
+//! polls while a transmit is pending, and the fallback to polling. Which adapters an IRQ polls is
+//! the engine's (`test_engine.rs`).
 
 use crate::pump::*;
 
-const IDLE: Activity = Activity { any_enabled: false, tx_since: None };
-const ON: Activity = Activity { any_enabled: true, tx_since: None };
+const IDLE: Activity = Activity { any_enabled: false, tx_poll_from: None };
+const ON: Activity = Activity { any_enabled: true, tx_poll_from: None };
 /// The check interval with DP IRQ events.
 const C: u64 = IRQ_CHECK_MS;
 
-/// Enabled, with a transmit pending since `t`.
+/// Enabled, with a transmit pending whose first poll is due at `t`.
 const fn tx(t: u64) -> Activity {
-    Activity { any_enabled: true, tx_since: Some(t) }
+    Activity { any_enabled: true, tx_poll_from: Some(t) }
 }
 
 fn due(scan: bool, poll: bool, check: bool) -> Due {
@@ -81,32 +81,55 @@ fn irq_polls_at_once() {
 }
 
 #[test]
-fn transmit_wake_polls_nothing_before_poll_ms() {
+fn a_transmit_is_polled_from_its_first_poll_time_then_every_20ms() {
     // E3a: the transmit callback runs the pump at once; no AUX before the
     // frame can have left the wire.
     let mut p = started(ON);
-    assert_eq!(p.begin(500, tx(500), false), Due::default());
-    assert_eq!(p.next_wake(500, tx(500)), 500 + POLL_MS);
-    for t in [520, 540, 560] {
-        assert_eq!(p.begin(t, tx(500), false), due(false, true, false));
+    assert_eq!(p.begin(500, tx(568), false), Due::default());
+    assert_eq!(p.next_wake(500, tx(568)), 568);
+    assert!(!p.begin(567, tx(568), false).poll);
+    for t in [568, 588, 608] {
+        assert_eq!(p.begin(t, tx(568), false), due(false, true, false));
         // TX results are expected, not IRQ misses
         assert_eq!(p.polled(true), Verdict::Fine);
-        assert_eq!(p.next_wake(t, tx(500)), t + POLL_MS);
+        assert_eq!(p.next_wake(t, tx(568)), t + POLL_MS);
     }
     assert!(p.irq_mode());
     // transmit done: the state check at C comes next; the transmit's polls don't move it
-    assert_eq!(p.next_wake(560, ON), C);
+    assert_eq!(p.next_wake(608, ON), C);
     assert_eq!(p.begin(C, ON, false), due(true, true, true));
 }
 
 #[test]
-fn irq_during_a_transmit_polls_at_once_and_restarts_the_tx_interval() {
+fn the_first_poll_time_follows_the_frame_length() {
+    // 20 ms and 24 ms per byte: poll, opcode only, <User Control Pressed>, the longest frame
+    assert_eq!([1, 2, 3, 16].map(tx_first_poll_ms), [44, 68, 92, 404]);
+    let mut c = AdapterClock::default();
+    c.tx_begin(100, 3);
+    assert_eq!(c.tx_poll_from(), Some(192));
+}
+
+#[test]
+fn irq_during_a_transmit_polls_at_once_and_keeps_the_first_poll_time() {
     let mut p = started(ON);
-    assert_eq!(p.begin(500, tx(500), false), Due::default());
-    assert_eq!(p.begin(510, tx(500), true), IRQ_POLL);
-    assert_eq!(p.next_wake(510, tx(500)), 510 + POLL_MS);
-    assert!(!p.begin(520, tx(500), false).poll);
-    assert!(p.begin(530, tx(500), false).poll);
+    assert_eq!(p.begin(500, tx(568), false), Due::default());
+    // An IRQ early in the frame (a received message) doesn't bring the timed poll forward.
+    assert_eq!(p.begin(510, tx(568), true), IRQ_POLL);
+    assert_eq!(p.next_wake(510, tx(568)), 568);
+    // One just before it restarts the interval.
+    assert_eq!(p.begin(560, tx(568), true), IRQ_POLL);
+    assert_eq!(p.next_wake(560, tx(568)), 560 + POLL_MS);
+    assert!(!p.begin(568, tx(568), false).poll);
+    assert!(p.begin(580, tx(568), false).poll);
+}
+
+#[test]
+fn without_events_a_transmit_is_still_polled_every_20ms() {
+    let mut p = Pump::new(false);
+    p.begin(0, ON, false);
+    p.begin(5, tx(73), false);
+    assert_eq!(p.next_wake(5, tx(73)), POLL_MS);
+    assert!(p.begin(POLL_MS, tx(73), false).poll);
 }
 
 #[test]
@@ -322,7 +345,7 @@ fn next_wake_takes_the_earliest_deadline() {
     p.begin(400, ON, true);
     assert_eq!(p.next_wake(400, ON), C);
     // a pending transmit comes first
-    assert_eq!(p.next_wake(400, tx(395)), 420);
+    assert_eq!(p.next_wake(400, tx(463)), 463);
     // a past deadline means now
     assert_eq!(p.next_wake(C + 500, ON), C + 500);
     // a rescan brought forward before the check
@@ -333,9 +356,8 @@ fn next_wake_takes_the_earliest_deadline() {
 #[test]
 fn transmit_timeout_after_two_seconds() {
     let mut c = AdapterClock::default();
-    assert!(c.tx_since().is_none() && !c.tx_expired(10_000));
-    c.tx_begin(100);
-    assert_eq!(c.tx_since(), Some(100));
+    assert!(c.tx_poll_from().is_none() && !c.tx_expired(10_000));
+    c.tx_begin(100, 2);
     assert!(!c.tx_expired(100 + TX_TIMEOUT_MS));
     assert!(c.tx_expired(101 + TX_TIMEOUT_MS));
     assert!(c.tx_end());

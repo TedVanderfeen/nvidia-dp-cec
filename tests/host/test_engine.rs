@@ -16,7 +16,7 @@ use crate::fake_holder::{link, sent, FakeHolder};
 use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
 use crate::holder_proto::{Msg, TxStatus};
 use crate::host::Level;
-use crate::pump::{IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, TX_TIMEOUT_MS};
+use crate::pump::{tx_first_poll_ms, IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, TX_TIMEOUT_MS};
 use crate::registry::Registry;
 use crate::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
 use crate::rm::session::Session;
@@ -35,6 +35,8 @@ const INVALID: u16 = 0xffff;
 const IDENT: &[u8; DP_DEVICE_ID_LEN] = b"\x00\x1c\xf87218\0\0\x10\x01\x02";
 /// The state check (and safety poll) interval with DP IRQ events.
 const C: u64 = IRQ_CHECK_MS;
+/// The first poll of a two-byte transmit such as [`x`], after its start.
+const TX_POLL: u64 = tx_first_poll_ms(2);
 
 /// A DP→HDMI adapter with CEC tunnelling (CH7218-like) and an EDID with physical address
 /// [`PA`].
@@ -287,10 +289,10 @@ fn a_transmit_of_0_attempts_makes_one_and_owes_the_holder_nothing() {
     assert!(r.host.logged(Level::Debug, "display 0x100: tx 40:04 (0 attempts)"));
     // at least one attempt, buffer then info
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
-    // the first transmit poll comes POLL_MS after the transmit (E3a)
-    assert_eq!(r.run_at(100), POLL_MS);
+    // the first transmit poll comes when the frame should be done (E3a)
+    assert_eq!(r.run_at(100), TX_POLL);
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(100 + POLL_MS);
+    r.run_at(100 + TX_POLL);
     // not the holder's transmit: no result goes to it
     assert_eq!(r.got(), []);
     assert!(r.host.logged(Level::Debug, "display 0x100: tx result 0"));
@@ -307,10 +309,10 @@ fn the_holders_transmit_goes_out_once_and_its_result_back_once() {
     // one attempt: drivers/media/cec retries
     assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_TX_MESSAGE_BUFFER), f.at(DP_CEC_TX_MESSAGE_BUFFER + 1))), (0x40, 0x04));
     assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1);
-    assert_eq!(r.run_at(100), POLL_MS);
+    assert_eq!(r.run_at(100), TX_POLL);
     assert_eq!(r.got(), []);
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(100 + POLL_MS);
+    r.run_at(100 + TX_POLL);
     assert_eq!(r.got(), [t(1, 5, TxStatus::Ok)]);
     // no transmit pending any more: a later result is not reported
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
@@ -335,7 +337,7 @@ fn transmit_results_reach_the_holder_as_its_statuses() {
         r.host.set_now(now);
         r.holder_sends(1, x(seq));
         r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, flags));
-        r.run_at(now + POLL_MS);
+        r.run_at(now + TX_POLL);
         assert_eq!(r.got(), [t(1, seq, status)], "flags {flags:#x}");
         now += 1_000;
     }
@@ -381,7 +383,7 @@ fn a_new_transmit_ends_the_pending_one_silently() {
     r.holder_sends(1, x(1));
     r.holder_sends(1, Msg::Transmit { seq: 2, bcast: false, frame: &[0x40, 0x8f] });
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), [t(1, 2, TxStatus::Ok)]);
 }
@@ -402,7 +404,7 @@ fn a_transmit_cancelled_after_its_buffer_is_never_sent_nor_reported() {
     assert_eq!(r.dpcd(TV, |f| f.writes.iter().filter(|w| w.0 == DP_CEC_TX_MESSAGE_INFO).count()), 1);
     // Nothing is pending: neither the first transmit's result nor a timeout is reported.
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
 }
@@ -420,7 +422,7 @@ fn a_k_read_with_its_transmit_skips_it() {
     r.deliver(false);
     assert!(r.host.logged(Level::Info, "NVIDIA DP 0x100: skipping transmit 3: the holder failed it"));
     assert_eq!(r.dpcd(TV, |f| f.writes.len()), writes, "nothing written");
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
 }
@@ -437,7 +439,7 @@ fn a_transmit_skipped_for_its_k_still_supersedes_the_one_on_the_bus() {
     r.deliver(false);
     // Transmit 1's result arrives: the holder, which moved on to 2, is owed neither.
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
 }
@@ -454,14 +456,14 @@ fn a_k_for_a_transmit_on_the_bus_drops_its_result() {
     r.holder_sends(1, Msg::Cancel { seq: 9 });
     r.holder_sends(1, Msg::Cancel { seq: 4 });
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
     // The next transmit's result is owed again.
     r.host.set_now(TX_TIMEOUT_MS + 10);
     r.holder_sends(1, x(5));
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(TX_TIMEOUT_MS + 10 + POLL_MS);
+    r.run_at(TX_TIMEOUT_MS + 10 + TX_POLL);
     assert_eq!(r.got(), [t(1, 5, TxStatus::Ok)]);
 }
 
@@ -936,7 +938,7 @@ fn release_idles_an_enabled_adapter_and_ends_its_transmit_silently() {
     assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))), (0, 0x80));
     // the transmit ended silently: no result, no timeout
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
-    r.run_at(POLL_MS);
+    r.run_at(TX_POLL);
     r.run_at(TX_TIMEOUT_MS + 1);
     assert_eq!(r.got(), []);
     // a disabled adapter is left alone
