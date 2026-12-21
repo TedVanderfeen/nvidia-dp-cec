@@ -717,6 +717,35 @@ fn a_lone_poll_failure_before_the_display_goes_logs_no_warning() {
 }
 
 #[test]
+fn a_gone_display_is_not_polled_until_a_scan_reports_it_again() {
+    // `pulse8-cec` keeps the adapter enabled while its display is gone (no CEC_CAP_NEEDS_HPD).
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.run_at(10);
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug(0);
+    // the hotplug's run (scan, poll, check), DP IRQs of its GPU in runs without a scan, and a
+    // rescan with its check
+    let calls = r.dpcd(TV, |f| f.calls);
+    r.run_at(20);
+    for t in [30, 40, 50] {
+        let at = r.sig.dp_irq(0, t);
+        r.run_at(at);
+    }
+    r.run_at(20 + C);
+    assert_eq!(r.dpcd(TV, |f| f.calls), calls, "no AUX to the gone display");
+    assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
+    // Back, having lost its state: the hotplug's scan reports it, and the same run polls and
+    // re-arms it.
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
+    r.rm.with(|s| s.gpus[0].displays[0].connected = true);
+    r.sig.hotplug(0);
+    r.run_at(C);
+    assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
+}
+
+#[test]
 fn the_scan_dropping_the_display_ends_the_run_of_poll_errors() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.host.debug = true;
@@ -870,8 +899,7 @@ fn a_display_named_after_its_drm_connector_is_serviced_until_the_delay_unregiste
     assert_eq!(r.got(), [sent(1, Msg::Open { key: KEY }), sent(1, Msg::PhysAddr { pa: PA })]);
     r.holder_sends(1, Msg::Enable { on: true });
 
-    // Unplugged: the adapter is still serviced during the unregister delay (by a poll between
-    // the scans that find it missing: an IRQ's).
+    // Unplugged: the port stays for the unregister delay, with no AUX to the display.
     r.rm.with(|s| s.gpus[0].displays[0].connected = false);
     r.sig.hotplug(0);
     let gone = 1_000;
@@ -881,7 +909,7 @@ fn a_display_named_after_its_drm_connector_is_serviced_until_the_delay_unregiste
     let calls = r.dpcd(TV, |f| f.calls);
     let at = r.sig.dp_irq(0, gone + 100);
     r.run_at(at);
-    assert!(r.dpcd(TV, |f| f.calls) > calls);
+    assert_eq!(r.dpcd(TV, |f| f.calls), calls);
     assert_eq!(r.got(), []);
     // The first scan after the delay unregisters it, without AUX, and the engine stops polling.
     r.sig.hotplug(0);
@@ -930,28 +958,6 @@ fn a_drm_connector_showing_up_later_keeps_the_port() {
 }
 
 #[test]
-fn a_display_the_scan_finds_missing_is_not_polled_in_that_run() {
-    let mut r = Rig::new(vec![cec_display(TV)]);
-    r.run();
-    r.enable(TV);
-    r.run_at(10); // the first poll of an enabled adapter
-    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
-    r.sig.hotplug(0);
-    // The hotplug's run scans, polls and checks at once: the scan's GPU listed its displays
-    // without TV, so TV's AUX, which fails while it is gone, is left alone. So does every run
-    // whose scan finds it missing; the checks come with the rescans (both every 5 s).
-    let calls = r.dpcd(TV, |f| f.calls);
-    r.run_at(20);
-    r.run_at(20 + C);
-    assert_eq!(r.dpcd(TV, |f| f.calls), calls);
-    // A poll between the scans services it again while the table keeps the adapter (the
-    // framework's disable comes from the holder meanwhile).
-    let at = r.sig.dp_irq(0, 20 + C + 100);
-    r.run_at(at);
-    assert!(r.dpcd(TV, |f| f.calls) > calls);
-}
-
-#[test]
 fn a_failed_scan_of_the_gpu_keeps_polling_its_displays() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.run();
@@ -983,18 +989,6 @@ fn a_failed_scan_of_the_gpu_does_not_count_towards_the_unregister_delay() {
     r.run_at(RESCAN_MS);
     assert_eq!(r.got(), []);
     assert_eq!(r.handle(TV), 1);
-}
-
-#[test]
-fn disable_failures_on_a_gone_display_are_debug_and_the_rest_warnings() {
-    for req in [Request::Enable(false), Request::MonitorAll(false)] {
-        assert_eq!(req.failure_level(true), Level::Debug, "{req:?}");
-        assert_eq!(req.failure_level(false), Level::Warn, "{req:?} on a connected display");
-    }
-    for req in [Request::Enable(true), Request::MonitorAll(true), Request::LogAddrMask(0x8010)] {
-        assert_eq!(req.failure_level(true), Level::Warn, "{req:?}");
-        assert_eq!(req.failure_level(false), Level::Warn, "{req:?}");
-    }
 }
 
 #[test]
@@ -1231,7 +1225,7 @@ fn checks_stay_five_seconds_apart_and_a_hotplug_event_checks_at_once() {
 }
 
 #[test]
-fn a_gone_display_is_serviced_until_its_adapter_goes() {
+fn a_gone_display_is_not_polled_and_its_adapter_goes_at_the_deadline() {
     let mut r = Rig::with_delay(vec![cec_display(TV)], Some(1_000));
     r.run();
     r.enable(TV);
@@ -1240,14 +1234,12 @@ fn a_gone_display_is_serviced_until_its_adapter_goes() {
     r.sig.hotplug(0);
     r.run_at(10);
     assert_eq!(r.got(), [sent(1, Msg::PhysAddr { pa: INVALID })]);
-    // still serviced while the table keeps the adapter (its unregister delay), by the polls
-    // between the scans that find it missing
+    // not polled while the table keeps the adapter (its unregister delay)
     let calls = r.dpcd(TV, |f| f.calls);
     let at = r.sig.dp_irq(0, 100);
     r.run_at(at);
-    assert!(r.dpcd(TV, |f| f.calls) > calls);
-    // the scan at the deadline unregisters it: no more polls
-    let calls = r.dpcd(TV, |f| f.calls);
+    assert_eq!(r.dpcd(TV, |f| f.calls), calls);
+    // the scan at the deadline unregisters it, still without AUX
     r.run_at(1_010);
     assert_eq!(r.got(), [sent(1, Msg::Close)]);
     let at = r.sig.dp_irq(0, 1_100);

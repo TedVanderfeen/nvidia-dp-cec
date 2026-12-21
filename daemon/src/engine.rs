@@ -125,19 +125,6 @@ pub(crate) enum Request {
     LogAddrMask(u16),
 }
 
-impl Request {
-    /// The level a failure of this request is logged at. `display_gone`: the adapter has no
-    /// physical address (its display dropped HPD or was unplugged), so AUX to it fails, and the
-    /// framework's disable requests that follow are expected to fail: Debug for `Enable(false)`
-    /// and `MonitorAll(false)` then, as `drm_dp_cec.c` ignores errors on disable. Warn otherwise.
-    pub(crate) fn failure_level(self, display_gone: bool) -> Level {
-        match self {
-            Request::Enable(false) | Request::MonitorAll(false) if display_gone => Level::Debug,
-            _ => Level::Warn,
-        }
-    }
-}
-
 /// What happened since the last run, as the daemon's one loop records it between runs: RM
 /// events, holder port deaths and the resume detection.
 #[derive(Debug, Default)]
@@ -308,8 +295,9 @@ impl<R: RmClient> Engine<R> {
         }
         let act = activity(&reg.adapters);
         let due = self.pump.begin(now, act, sig.irq_gpus != 0);
-        // GPUs (one bit per index) whose display list this run's scan read.
-        let scanned = if due.scan { self.scan(s, reg, host, now) } else { 0 };
+        if due.scan {
+            self.scan(s, reg, host, now);
+        }
 
         // Only a run that polls consumes the IRQs: until then they stay pending.
         let irqs = if due.poll { core::mem::take(&mut sig.irq_gpus) } else { 0 };
@@ -325,14 +313,15 @@ impl<R: RmClient> Engine<R> {
             };
             let who = Who { pci: gpu.pci(), display_id: a.display_id };
             let signalled = irqs & gpu_bits(a.gpu) != 0;
-            // This run's scan found the display disconnected: its AUX fails, and the framework
-            // has yet to disable the adapter (the table just took its physical address), so no
-            // poll in this run.
-            let just_gone = !a.reported && scanned & gpu_bits(a.gpu) != 0;
-            if just_gone {
+            // The last scan of its GPU did not report the display (disconnected, or no longer
+            // CEC-capable): AUX to it fails, and `pulse8-cec` keeps the adapter enabled
+            // (no `CEC_CAP_NEEDS_HPD`), so no poll until a scan reports it again. That scan's run
+            // polls it with the state check, which re-arms it.
+            let gone = !a.reported;
+            if gone {
                 a.io.forget_poll_errors();
             }
-            let poll = due.poll && (signalled || !due.irq_only) && !just_gone;
+            let poll = due.poll && (signalled || !due.irq_only) && !gone;
             let out = service(gpu, &mut a.io, who, now, poll, due.check, host);
             found |= out.found;
             if let Some(msg) = out.rx.as_ref().and_then(|ev| ev.rx()) {
@@ -354,9 +343,8 @@ impl<R: RmClient> Engine<R> {
         pump.next_wake(now, activity(adapters)) - now
     }
 
-    /// The scan (module documentation, "Scan"). Returns the GPUs (one bit per index) whose
-    /// connected displays it read.
-    fn scan<H: Host>(&mut self, s: &Session<R>, reg: &mut Registry, host: &H, now: u64) -> u32 {
+    /// The scan (module documentation, "Scan").
+    fn scan<H: Host>(&mut self, s: &Session<R>, reg: &mut Registry, host: &H, now: u64) {
         let mut scanned = 0u32;
         let Self { pump, gpus: known_all, edid: edid_buf, .. } = self;
         for (gi, gpu) in s.gpus().iter().enumerate() {
@@ -435,7 +423,6 @@ impl<R: RmClient> Engine<R> {
         if let Some(t) = reg.scan_done(now, scanned, forget, host) {
             pump.scan_by(t);
         }
-        scanned
     }
 }
 

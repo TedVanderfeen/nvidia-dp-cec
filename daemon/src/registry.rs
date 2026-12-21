@@ -95,6 +95,17 @@ pub(crate) struct Adapter {
 }
 
 impl Adapter {
+    /// The level a failed request or transmit on this adapter is logged at: Debug while its
+    /// display is gone (no valid physical address: AUX to it fails until a scan reports it again
+    /// and the state check re-arms it), Warn otherwise.
+    fn aux_failure_level(&self) -> Level {
+        if self.pa == PHYS_ADDR_INVALID {
+            Level::Debug
+        } else {
+            Level::Warn
+        }
+    }
+
     /// A received CEC message (1..=16 bytes) for the framework: `R`.
     pub(crate) fn received(&self, link: &mut HolderLink, msg: &[u8]) {
         if let Some(h) = self.handle {
@@ -450,11 +461,11 @@ impl Registry {
     }
 
     /// A framework request on entry `i`'s adapter ([`adapter_request`]). A failure is a warning,
-    /// except a disable on a display that is gone ([`Request::failure_level`]).
+    /// or debug while the display is gone ([`Adapter::aux_failure_level`]).
     fn request<R: RmClient, H: Host>(&mut self, s: &Session<R>, i: usize, req: Request, host: &H) {
         let a = &mut self.adapters[i];
         if let Err(e) = adapter_request(s, a.gpu, a.display_id, &mut a.io, req, host) {
-            let level = req.failure_level(a.pa == PHYS_ADDR_INVALID);
+            let level = a.aux_failure_level();
             if host.log_enabled(level) {
                 host.log(level, format_args!("{}: request {req:?} failed: {}", a.name(), strerror(e)));
             }
@@ -513,7 +524,10 @@ impl Registry {
                 true
             }
             Err(e) => {
-                host.log(Level::Warn, format_args!("{}: transmit {seq} failed: {}", a.name(), strerror(e)));
+                let level = a.aux_failure_level();
+                if host.log_enabled(level) {
+                    host.log(level, format_args!("{}: transmit {seq} failed: {}", a.name(), strerror(e)));
+                }
                 true
             }
         };

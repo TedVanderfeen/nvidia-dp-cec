@@ -663,9 +663,16 @@ The engine hands raw facts to the adapter table (`registry.rs`): each
 CEC-capable display it sees, the end of each scan, received messages and
 transmit results, and it services the adapters the table has registered. It
 makes no registration decisions and knows no adapter names, so its log lines
-name the GPU and display ([troubleshooting](install.md#troubleshooting)). The
+name the GPU and display ([troubleshooting](install.md#troubleshooting)). An
+adapter whose display the last scan of its GPU didn't report isn't polled:
+`pulse8-cec` keeps it enabled, but AUX to it fails until a scan reports the
+display again, and that run's state check re-arms it. The
 first failed poll of a run logs at debug; a second in a row warns once with
-both failures' AUX details. The idle cost is the RM calls: with DP IRQ and
+both failures' AUX details. A failed request or transmit from
+`drivers/media/cec` warns, except while the display has no valid physical
+address, when it logs at debug: at a TV power-on the link drops for about
+0.7 s and the framework's queued transmits and re-configuration fail on AUX
+then. The idle cost is the RM calls: with DP IRQ and
 hotplug events one state check per enabled adapter and one connect-state
 read per 5 s, about 24 calls per minute at about 1 ms of CPU each.
 

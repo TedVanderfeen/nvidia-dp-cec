@@ -255,25 +255,32 @@ fn missing_display_loses_its_phys_addr_and_is_unregistered_after_the_delay() {
 }
 
 #[test]
-fn a_failing_disable_is_debug_while_the_display_is_missing_and_a_warning_otherwise() {
-    // The display-less session fails every request: its level tells whether the table counts
-    // the display as gone (its physical address invalid).
+fn failing_requests_and_transmits_are_debug_while_the_display_is_missing_and_warnings_otherwise() {
+    // The display-less session fails every request and transmit: the level tells whether the
+    // table counts the display as gone (its physical address invalid).
     let (mut t, d, e) = registered();
     t.host.debug = true;
-    let off = "NVIDIA DP-1: request Enable(false) failed";
-    t.holder_sends(1, Msg::Enable { on: false });
-    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 0), "connected");
-    // The scan misses the display: invalid at once (the framework disables the adapter).
+    let on = "NVIDIA DP-1: request Enable(true) failed";
+    let mask = "NVIDIA DP-1: request LogAddrMask(32784) failed";
+    let tx = "NVIDIA DP-1: transmit";
+    let fail_all = |t: &mut Table, seq: u8| {
+        t.holder_sends(1, Msg::Enable { on: true });
+        t.holder_sends(1, Msg::AckMask { mask: 0x0010 });
+        t.holder_sends(1, Msg::Transmit { seq, bcast: false, frame: &[0x40, 0x04] });
+    };
+    let levels = |t: &Table| {
+        [on, mask, tx].map(|m| (t.count(Level::Warn, m), t.count(Level::Debug, m)))
+    };
+    fail_all(&mut t, 5);
+    assert_eq!(levels(&t), [(1, 0); 3], "connected");
+    // The scan misses the display: invalid at once.
     t.scan_done(500);
-    t.holder_sends(1, Msg::Enable { on: false });
-    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (1, 1), "missing");
-    // Anything but a disable is a warning all the same.
-    t.holder_sends(1, Msg::Enable { on: true });
-    assert!(t.host.logged(Level::Warn, "NVIDIA DP-1: request Enable(true) failed"));
+    fail_all(&mut t, 6);
+    assert_eq!(levels(&t), [(1, 1); 3], "missing");
     // Back.
     assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
-    t.holder_sends(1, Msg::Enable { on: false });
-    assert_eq!((t.count(Level::Warn, off), t.count(Level::Debug, off)), (2, 1), "back");
+    fail_all(&mut t, 7);
+    assert_eq!(levels(&t), [(2, 1); 3], "back");
 }
 
 #[test]
