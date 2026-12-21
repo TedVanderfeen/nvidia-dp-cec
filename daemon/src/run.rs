@@ -21,13 +21,15 @@
 //!   ports before the holder closes them as orphans (§2.2), and the first scan opens them.
 //! - **Stop (SIGINT/SIGTERM):** every enabled adapter is left idle; the holder keeps every port
 //!   and `/dev/cecN` for a restarted daemon (§4). A stop during start-up exits at once.
+//! - **Nothing to do:** once every GPU is left to its driver's own CEC adapters
+//!   ([`Engine::all_left_to_driver`]), the daemon exits with 0, which the unit doesn't restart.
 //!
-//! Exit codes (§7.3, `crate::exit`): 0 after SIGINT/SIGTERM; 1 for a `poll()` error,
-//! `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hanging up or breaking the protocol, or its
-//! socket's output over the cap; 2 when this system can't be served (not root, no NVIDIA driver
-//! or an unsupported one, no NVIDIA GPU); 3 when the holder speaks another protocol major; 4 when
-//! it's not ready yet (device nodes still missing, no GPU drives a display yet, the holder's
-//! socket missing or not answering).
+//! Exit codes (§7.3, `crate::exit`): 0 after SIGINT/SIGTERM or with nothing to do; 1 for a
+//! `poll()` error, `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hanging up or breaking the
+//! protocol, or its socket's output over the cap; 2 when this system can't be served (not root,
+//! no NVIDIA driver or an unsupported one, no NVIDIA GPU); 3 when the holder speaks another
+//! protocol major; 4 when it's not ready yet (device nodes still missing, no GPU drives a display
+//! yet, the holder's socket missing or not answering).
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -117,8 +119,8 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
     );
     let rc = serve(&session, &mut engine, &mut registry, host, snoop);
     // Only a clean stop leaves the holder known to be there; after a failure it may be the
-    // holder that went away.
-    if rc == exit::STOPPED {
+    // holder that went away. With nothing to do, it keeps no port of ours.
+    if rc == exit::STOPPED && !engine.all_left_to_driver(&session, &registry) {
         host.log(Level::Info, format_args!("stopping; the holder keeps every /dev/cecN"));
     } else {
         host.log(Level::Info, format_args!("stopping"));
@@ -164,7 +166,7 @@ impl CallLog {
     }
 }
 
-/// The loop until SIGINT/SIGTERM (0) or a failure (1, logged).
+/// The loop until SIGINT/SIGTERM or nothing to do (0) or a failure (1, logged).
 fn serve(
     session: &Session<IoctlRm>,
     engine: &mut Engine<IoctlRm>,
@@ -249,6 +251,15 @@ fn serve(
         }
         if host.now_ms() >= run_at {
             let d = engine.run(session, registry, &mut sig, host);
+            if engine.all_left_to_driver(session, registry) {
+                host.log(
+                    Level::Info,
+                    format_args!(
+                        "the NVIDIA driver provides DisplayPort CEC itself on every GPU: nothing to do, exiting"
+                    ),
+                );
+                return exit::STOPPED;
+            }
             // After the run (review M2): a slow run keeps its gap to the next one.
             run_at = host.now_ms() + d;
         }

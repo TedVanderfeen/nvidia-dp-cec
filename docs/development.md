@@ -216,7 +216,10 @@ one appears, `Registry::left_to_driver`
 closes the GPU's ports without an AUX write and the scan skips that GPU, with
 no RM call, until the daemon exits. It stays left after the driver's adapter
 goes with its display, since the driver registers it again when the display
-returns. `probe` names the adapter, and `test-tx` and `bench` skip the GPU.
+returns. Once every GPU is left (`Engine::all_left_to_driver`), the daemon
+logs why and exits with 0, which `Restart=on-failure` doesn't restart; the
+holder stays, without ports and without a timer. `probe` names the adapter,
+and `test-tx` and `bench` skip the GPU.
 
 ### The two processes
 
@@ -651,7 +654,7 @@ the unit's `RestartPreventExitStatus=2 3` follows:
 
 |Status|Meaning|Unit|
 |---|---|---|
-|0|Stopped by SIGTERM or SIGINT, also during start-up|Not restarted|
+|0|Stopped by SIGTERM or SIGINT, also during start-up; or nothing to do, every GPU being left to its driver's own CEC adapters ([The gap](#the-gap))|Not restarted|
 |1|Failure while running: `poll()` error, `/dev/nvidiactl` `POLLERR`/`POLLHUP`, the holder hung up or broke the protocol, the socket's output over its cap|Restarted, 2 s growing to 60 s|
 |2|This system can't be served: not root, bad command line, no NVIDIA driver, a driver older than 535 or with an RM ABI the daemon doesn't know, no NVIDIA GPU|Not restarted|
 |3|The holder speaks another protocol major|Not restarted; the installer restarts the holder|

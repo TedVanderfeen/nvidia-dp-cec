@@ -620,6 +620,8 @@ fn a_gpu_whose_driver_has_its_own_cec_adapter_is_left_to_it_for_good() {
     assert_eq!(calls(&r, 0), aux);
     assert_eq!(r.reg.adapters.len(), 1);
     assert_eq!(r.reg.adapters[0].gpu, 1);
+    // GPU 1 still needs the daemon
+    assert!(!r.e.all_left_to_driver(&r.s, &r.reg));
     assert!(r.host.logged(
         Level::Warn,
         "GPU 0000:01:00.0: the NVIDIA driver has its own DisplayPort CEC adapter /dev/cec1; \
@@ -636,6 +638,26 @@ fn a_gpu_whose_driver_has_its_own_cec_adapter_is_left_to_it_for_good() {
     assert_eq!(r.got(), []);
     assert_eq!(calls(&r, 0), aux);
     assert_eq!(logs_with(&r.host, "own DisplayPort CEC adapter").len(), 1);
+}
+
+#[test]
+fn nothing_is_left_to_do_once_the_only_gpu_is_left_to_its_driver() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    assert!(!r.e.all_left_to_driver(&r.s, &r.reg));
+    r.drm.cec_adapter(0, "0000:01:00.0");
+    r.run_at(RESCAN_MS);
+    assert!(r.e.all_left_to_driver(&r.s, &r.reg));
+}
+
+#[test]
+fn nothing_to_do_needs_a_gpu_that_owns_its_displays() {
+    let mut gpu = FakeGpu::new(0xa00, 0, BUS);
+    gpu.has_display = false;
+    let mut r = Rig::with_rm(FakeRm::new(620, vec![gpu]));
+    r.drm.cec_adapter(0, "0000:01:00.0");
+    r.run();
+    assert!(!r.e.all_left_to_driver(&r.s, &r.reg));
 }
 
 #[test]

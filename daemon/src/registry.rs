@@ -189,7 +189,7 @@ impl Registry {
     /// leave the table, their ports closed without an AUX write, since the tunnelling registers
     /// are the driver's.
     pub(crate) fn left_to_driver<H: Host>(&mut self, gpu: usize, pci: PciAddr, host: &H) -> bool {
-        if self.driver_cec & gpu_bits(gpu) != 0 {
+        if self.is_left(gpu) {
             return true;
         }
         let Some(node) = drm::driver_cec_adapter(&self.cec, pci) else {
@@ -215,6 +215,11 @@ impl Registry {
             false
         });
         true
+    }
+
+    /// Whether GPU index `gpu` was left to its driver ([`Registry::left_to_driver`]).
+    pub(crate) fn is_left(&self, gpu: usize) -> bool {
+        self.driver_cec & gpu_bits(gpu) != 0
     }
 
     /// The entry of display `display_id` on GPU index `gpu`.

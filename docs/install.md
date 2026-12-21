@@ -576,8 +576,11 @@ wake-up.
   The NVIDIA driver provides DisplayPort CEC itself (negativo17's
   `nvidia-kmod`: Bazzite, and Fedora with negativo17's repository). Use the
   `/dev/cecN` it names, and
-  [uninstall](#uninstalling) `nvidia-dp-cec`; the daemon leaves that GPU's
-  adapters to the driver anyway.
+  [uninstall](#uninstalling) `nvidia-dp-cec`. Until then the daemon leaves
+  that GPU's adapters to the driver, and once every GPU is left to it,
+  `nvidia-dp-cecd.service` stops (inactive, not failed) after logging "the
+  NVIDIA driver provides DisplayPort CEC itself on every GPU: nothing to do,
+  exiting".
 - **`/dev/cecN` disappears after the TV has been in standby for a while:**
   Some TVs drop HDMI hot-plug detect in standby, so RM reports the display
   disconnected and the daemon removes `/dev/cecN` after 60 s. Increase or

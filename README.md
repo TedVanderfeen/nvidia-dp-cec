@@ -168,7 +168,8 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
   those systems: use the driver's `/dev/cecN`. Two drivers can't share an
   adapter's CEC registers, so when the daemon finds the driver's own
   `/dev/cecN` on a GPU, it removes its own adapters there and leaves that GPU
-  alone, and `probe` says so.
+  alone, and `probe` says so. With every GPU left to the driver, the daemon
+  logs why and stops.
 - **No CEC through DisplayPort MST hubs.**
 
 ## Status

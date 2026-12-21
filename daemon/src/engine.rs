@@ -345,6 +345,14 @@ impl<R: RmClient> Engine<R> {
         pump.next_wake(now, activity(adapters)) - now
     }
 
+    /// Whether every GPU of `s` that owns its displays is left to its driver's own CEC adapters
+    /// ([`Registry::left_to_driver`]): the daemon has nothing left to do. False while no GPU owns
+    /// its displays.
+    pub(crate) fn all_left_to_driver(&self, s: &Session<R>, reg: &Registry) -> bool {
+        let mut owning = s.gpus().iter().enumerate().filter(|(_, g)| g.owns_display()).peekable();
+        owning.peek().is_some() && owning.all(|(gi, _)| reg.is_left(gi))
+    }
+
     /// The scan (module documentation, "Scan").
     fn scan<H: Host>(&mut self, s: &Session<R>, reg: &mut Registry, host: &H, now: u64) {
         let mut scanned = 0u32;
