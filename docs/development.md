@@ -611,8 +611,10 @@ so nothing waits for the DRM connector and nothing registers again when it
 appears or the CEC capabilities change. The port key is the GPU's PCI address
 and RM's display id (`0000:01:00.0/0x00000200`), stable across daemon
 restarts. The DRM connector whose `edid` in `/sys/class/drm/cardN-*` equals
-RM's EDID byte for byte, on a card whose `device` link is the GPU, names the
-adapter in the log (`NVIDIA DP-1`). The physical address comes from the
+RM's EDID, on a card whose `device` link is the GPU, names the adapter in the
+log (`NVIDIA DP-1`). `nvidia-drm` can show fewer EDID blocks than RM caches
+(256 bytes against 512 for an LG C2), so a connector matches when the shorter
+EDID is whole 128-byte blocks at the start of the longer. The physical address comes from the
 EDID's HDMI VSDB and is invalid while the display is missing. A display the
 scans have missed for the unregister delay (`run --unregister-delay`, 60 s by
 default) loses its port, and with it its `/dev/cecN`.

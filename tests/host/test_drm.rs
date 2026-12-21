@@ -99,9 +99,27 @@ fn no_connector_with_the_edid_is_not_found() {
     let t = tree();
     assert_eq!(find_connector(t.root(), GPU1, b""), Err(Lookup::NotFound), "no RM EDID");
     assert_eq!(find_connector(t.root(), GPU2, MONITOR), Err(Lookup::NotFound), "on the other GPU only");
-    // Byte for byte: a prefix of the connector's EDID, or the EDID plus more, is no match.
+    // Not whole blocks: a prefix of the connector's EDID, or the EDID plus more, is no match.
     assert_eq!(find_connector(t.root(), GPU1, &TV[..TV.len() - 1]), Err(Lookup::NotFound));
     assert_eq!(find_connector(t.root(), GPU1, &[TV, b"!"].concat()), Err(Lookup::NotFound));
+}
+
+#[test]
+fn a_connector_showing_fewer_whole_blocks_of_the_edid_matches() {
+    // RM caches four blocks, the connector shows the first two (an LG C2 on nvidia-drm).
+    let rm: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+    let t = tree();
+    t.connector("card0-DP-5", &rm[..256], Some("98\n"));
+    let c = find_connector(t.root(), GPU1, &rm).unwrap();
+    assert_eq!((c.card_no, name_str(&c.name)), (0, "DP-5"));
+    // The other way round too: the connector shows more blocks than RM.
+    assert_eq!(find_connector(t.root(), GPU1, &rm[..128]).map(|c| c.card_no), Ok(0));
+    // A second block that differs is another display.
+    let mut other = rm.clone();
+    other[200] ^= 1;
+    assert_eq!(find_connector(t.root(), GPU1, &other), Err(Lookup::NotFound));
+    // Part of a block is no match.
+    assert_eq!(find_connector(t.root(), GPU1, &rm[..200]), Err(Lookup::NotFound));
 }
 
 #[test]

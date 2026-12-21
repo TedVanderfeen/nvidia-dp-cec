@@ -2,7 +2,7 @@
 
 //! The DRM connector that shows a display, found through sysfs (as the pre-D18 C helper's
 //! `src/drm.c` did): the cards `cardN` whose `device` link names the GPU's PCI address, their
-//! connectors `cardN-<type>-<index>` whose `edid` equals RM's EDID byte for byte. Its card
+//! connectors `cardN-<type>-<index>` whose `edid` shows RM's EDID ([`shows_edid`]). Its card
 //! number and name (`DP-1`) name the display
 //! in `probe` and the logs only: `pulse8-cec` carries no connector info, so the connector's
 //! `connector_id` (a sysfs attribute only since Linux 6.5) is not read, and the lookup works on
@@ -43,6 +43,17 @@ fn connector_dir(name: &str) -> Option<(u32, &str)> {
 /// Whether `root/cardN/device` links to the PCI device named `pci` (`0000:01:00.0`).
 fn card_on_pci(root: &Path, card: &str, pci: &str) -> bool {
     fs::read_link(root.join(card).join("device")).is_ok_and(|t| t.file_name().is_some_and(|f| f == pci))
+}
+
+/// The size of an EDID block.
+const EDID_BLOCK: usize = 128;
+
+/// Whether a connector's `edid` shows RM's EDID `rm`: equal, or one is the other's leading whole
+/// blocks. `nvidia-drm` can show fewer blocks than RM caches (256 bytes against RM's 512 for an
+/// LG C2).
+fn shows_edid(conn: &[u8], rm: &[u8]) -> bool {
+    let n = conn.len().min(rm.len());
+    conn == rm || (n >= EDID_BLOCK && n % EDID_BLOCK == 0 && conn[..n] == rm[..n])
 }
 
 /// Where the kernel lists its CEC adapters: the CEC core puts them on a bus, not in a class.
@@ -96,7 +107,7 @@ pub(crate) fn find_connector(root: &Path, pci: PciAddr, edid: &[u8]) -> Result<C
         let Some((card, conn)) = connector_dir(n) else {
             continue;
         };
-        if !cards.contains(&card) || fs::read(root.join(n).join("edid")).map_or(true, |e| e != edid) {
+        if !cards.contains(&card) || fs::read(root.join(n).join("edid")).map_or(true, |e| !shows_edid(&e, edid)) {
             continue;
         }
         if found.is_some() {
