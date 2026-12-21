@@ -105,8 +105,43 @@ fn the_first_poll_time_follows_the_frame_length() {
     // 20 ms and 24 ms per byte: poll, opcode only, <User Control Pressed>, the longest frame
     assert_eq!([1, 2, 3, 16].map(tx_first_poll_ms), [44, 68, 92, 404]);
     let mut c = AdapterClock::default();
-    c.tx_begin(100, 3);
+    c.tx_begin(100, &[0x04, 0x44, 0x0d]);
     assert_eq!(c.tx_poll_from(), Some(192));
+}
+
+/// A clock settling since 1000 whose transmit of `msg` got its result at `done`.
+fn sent(msg: &[u8], done: u64) -> AdapterClock {
+    let mut c = AdapterClock::default();
+    c.settle(1000);
+    c.tx_begin(done - 100, msg);
+    assert!(c.tx_result(done));
+    c
+}
+
+#[test]
+fn a_transmit_right_after_a_broadcast_waits_out_the_gap_while_settling() {
+    let c = sent(&[0x4f, 0x85], 2000);
+    assert_eq!([2000, 2001, 2017, 2018, 2500].map(|now| c.tx_hold_ms(now)), [18, 17, 1, 0, 0]);
+    // the next frame, not a broadcast, ends the spacing
+    let mut c = c;
+    c.tx_begin(2018, &[0x45, 0x7d]);
+    assert_eq!(c.tx_hold_ms(2018), 0);
+    assert!(c.tx_result(2019));
+    assert_eq!(c.tx_hold_ms(2019), 0);
+}
+
+#[test]
+fn nothing_waits_after_a_directed_frame_or_once_settled() {
+    assert_eq!(sent(&[0x40, 0x04], 2000).tx_hold_ms(2000), 0);
+    // the last held transmit is asked for before 1000 + SETTLE_MS
+    assert_eq!(sent(&[0x4f, 0x85], 3999).tx_hold_ms(3999), 18);
+    assert_eq!(sent(&[0x4f, 0x85], 4000).tx_hold_ms(4000), 0);
+    // a broadcast without a result (superseded, timed out) leaves nothing to wait for
+    let mut c = AdapterClock::default();
+    c.settle(1000);
+    c.tx_begin(1900, &[0x4f, 0x85]);
+    assert!(c.tx_end());
+    assert_eq!(c.tx_hold_ms(1901), 0);
 }
 
 #[test]
@@ -357,7 +392,7 @@ fn next_wake_takes_the_earliest_deadline() {
 fn transmit_timeout_after_two_seconds() {
     let mut c = AdapterClock::default();
     assert!(c.tx_poll_from().is_none() && !c.tx_expired(10_000));
-    c.tx_begin(100, 2);
+    c.tx_begin(100, &[0x40, 0x04]);
     assert!(!c.tx_expired(100 + TX_TIMEOUT_MS));
     assert!(c.tx_expired(101 + TX_TIMEOUT_MS));
     assert!(c.tx_end());

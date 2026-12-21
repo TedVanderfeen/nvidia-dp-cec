@@ -34,6 +34,9 @@
 //!   [`Pump::scan_by`] asks.
 //! - A transmit without a result after [`TX_TIMEOUT_MS`] fails
 //!   ([`AdapterClock::tx_expired`]).
+//! - For [`SETTLE_MS`] after the display came back or the system resumed, a
+//!   transmit after a broadcast of ours waits [`BROADCAST_GAP_MS`] from its
+//!   result ([`AdapterClock::tx_hold_ms`]).
 //!
 //! One pump serves all adapters (as the daemon's single loop does). Usage, from
 //! one work item that is never run concurrently with itself:
@@ -47,7 +50,7 @@
 //! for a in enabled adapters {
 //!     if due.poll && (!due.irq_only || irqs names a's GPU) {
 //!         let ev = tunnel::service(aux, &mut a.block, &a.ctl, due.check && a.clock.check_due(now));
-//!         /* deliver ev.rx(); if ev.tx != None and a.clock.tx_end(): tx_done */
+//!         /* deliver ev.rx(); if ev.tx != None and a.clock.tx_result(now): tx_done */
 //!         found |= ev.any();
 //!     }
 //!     if a.clock.tx_expired(now) { a.clock.tx_end(); /* tx_done(TX_ERROR) */ }
@@ -90,6 +93,16 @@ const TX_BYTE_MS: u64 = 24;
 /// and the start bit (the CH7218 reports an acknowledged frame of `n` bytes
 /// about 16 + 24 `n` ms after the `SEND` write), and a margin for its IRQ.
 const TX_OVERHEAD_MS: u64 = 20;
+
+/// How long after a display came back, or the system resumed, transmits are
+/// spaced ([`AdapterClock::tx_hold_ms`]). The CH7218 loses a transmit written
+/// right after a broadcast's result in this time, with no result ever: every
+/// such loss logged started 1.0 to 2.7 s after, most of them 1.0 to 1.3 s.
+pub(crate) const SETTLE_MS: u64 = 3000;
+/// The gap that spacing leaves after a broadcast's result: the signal-free time
+/// before the same initiator's next frame, 7 bits of 2.4 ms (HDMI CEC), rounded
+/// up by one more for the clock's whole milliseconds.
+pub(crate) const BROADCAST_GAP_MS: u64 = 18;
 
 /// How long after its start a transmit of `len` bytes is polled for the first
 /// time: once an acknowledged frame should be done. A frame nobody acknowledges
@@ -277,23 +290,55 @@ struct Tx {
     since: u64,
     /// When it is first polled for ([`tx_first_poll_ms`]).
     poll_from: u64,
+    broadcast: bool,
 }
 
-/// Per-adapter timing: the pending transmit and the last state write.
+/// Per-adapter timing: the pending transmit, the last state write and the spacing of transmits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdapterClock {
     tx: Option<Tx>,
     state_changed: u64,
+    /// The last transmit was a broadcast whose result came at this time.
+    broadcast_done: Option<u64>,
+    /// Transmits are spaced until then ([`SETTLE_MS`]).
+    settling_until: u64,
 }
 
 impl AdapterClock {
-    /// A transmit of `len` bytes started at `now`.
-    pub(crate) fn tx_begin(&mut self, now: u64, len: usize) {
-        self.tx = Some(Tx { since: now, poll_from: now + tx_first_poll_ms(len) });
+    /// A transmit of the CEC frame `msg` started at `now`.
+    pub(crate) fn tx_begin(&mut self, now: u64, msg: &[u8]) {
+        let broadcast = msg.first().is_some_and(|b| b & 0x0f == 0x0f);
+        self.tx = Some(Tx { since: now, poll_from: now + tx_first_poll_ms(msg.len()), broadcast });
+        self.broadcast_done = None;
     }
 
-    /// The pending transmit finished (result, timeout, or tunneling disabled).
-    /// Returns whether one was pending, i.e. whether to report a result.
+    /// The adapter reported the pending transmit's result, read by `now`.
+    /// Returns whether one was pending, i.e. whether to report it.
+    pub(crate) fn tx_result(&mut self, now: u64) -> bool {
+        let Some(tx) = self.tx.take() else {
+            return false;
+        };
+        self.broadcast_done = tx.broadcast.then_some(now);
+        true
+    }
+
+    /// The display came back, or the system resumed, at `now`.
+    pub(crate) fn settle(&mut self, now: u64) {
+        self.settling_until = now + SETTLE_MS;
+    }
+
+    /// How long a transmit asked for at `now` has to wait first; mostly 0
+    /// ([`SETTLE_MS`], [`BROADCAST_GAP_MS`]).
+    pub(crate) fn tx_hold_ms(&self, now: u64) -> u64 {
+        match self.broadcast_done {
+            Some(t) if now < self.settling_until => (t + BROADCAST_GAP_MS).saturating_sub(now),
+            _ => 0,
+        }
+    }
+
+    /// The pending transmit ended without a result from the adapter (timeout,
+    /// superseded, or tunneling disabled). Returns whether one was pending,
+    /// i.e. whether to report a failure.
     pub(crate) fn tx_end(&mut self) -> bool {
         self.tx.take().is_some()
     }

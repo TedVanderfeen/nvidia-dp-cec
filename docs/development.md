@@ -392,6 +392,14 @@ drive `Core` directly.
     ([`AGENTS.md`](../AGENTS.md#hard-rules), hard rule 8).
   - A new transmit replaces one still in flight; the holder sends `K` for
     the old one.
+  - For 3 s after the display came back or the system resumed, the daemon
+    leaves 18 ms between a broadcast's result and the next transmit
+    (`AdapterClock::tx_hold_ms`): the CH7218 loses some transmits written
+    right after one in that time, and each costs the 1.0 s bound. 18 ms covers
+    the signal-free time before the same initiator's next frame, which
+    `pulse8-cec` asks its dongle to keep (`TRANSMIT_IDLETIME`) and DP
+    tunneling has no register for. It only spaces what
+    `drivers/media/cec` sends; it drops, repeats and reorders nothing.
 - **Clients:** one daemon at a time (a second is refused); the daemon picks
   each port's handle. A port a newly connected daemon doesn't re-open within
   10 s is closed; with no daemon connected, ports stay.

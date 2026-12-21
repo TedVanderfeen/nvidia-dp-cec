@@ -16,7 +16,9 @@ use crate::fake_holder::{link, sent, FakeHolder};
 use crate::fake_rm::{system_ctrl_ids, Call, FakeDisplay, FakeGpu, FakeRm, Op, OR_PROTOCOL_TMDS_A};
 use crate::holder_proto::{Msg, TxStatus};
 use crate::host::Level;
-use crate::pump::{tx_first_poll_ms, IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, TX_TIMEOUT_MS};
+use crate::pump::{
+    tx_first_poll_ms, BROADCAST_GAP_MS, IRQ_CHECK_MS, IRQ_COALESCE_MS, POLL_MS, RESCAN_MS, SETTLE_MS, TX_TIMEOUT_MS,
+};
 use crate::registry::Registry;
 use crate::rm::abi::{NV0073_CTRL_CMD_DP_AUXCH_CTRL, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2};
 use crate::rm::session::Session;
@@ -318,6 +320,70 @@ fn the_holders_transmit_goes_out_once_and_its_result_back_once() {
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
     r.run_at(C);
     assert_eq!(r.got(), []);
+}
+
+/// Sends a broadcast at `now` and has its result read then, takes the holder's next transmit and
+/// returns how long that one waited, in ms.
+fn wait_after_a_broadcast(r: &mut Rig, now: u64) -> u64 {
+    r.host.set_now(now);
+    r.holder_sends(1, Msg::Transmit { seq: 1, bcast: true, frame: &[0x4f, 0x85] });
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.sig.dp_irq(0, now);
+    r.run();
+    assert_eq!(r.got(), [t(1, 1, TxStatus::Ok)]);
+    let slept = r.host.slept_us.get();
+    r.holder_sends(1, x(2));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TX_MESSAGE_INFO)), DP_CEC_TX_MESSAGE_SEND | 1, "sent, held or not");
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.sig.dp_irq(0, now);
+    r.run();
+    assert_eq!(r.got(), [t(1, 2, TxStatus::Ok)]);
+    (r.host.slept_us.get() - slept) / 1000
+}
+
+#[test]
+fn transmits_are_spaced_after_a_broadcast_once_the_display_returns_or_the_system_resumes() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    assert_eq!(wait_after_a_broadcast(&mut r, 20_000), 0, "settled");
+    // The display goes and comes back.
+    for (now, connected) in [(20_100, false), (20_800, true)] {
+        r.rm.with(|s| s.gpus[0].displays[0].connected = connected);
+        r.sig.hotplug(0);
+        r.run_at(now);
+    }
+    r.got();
+    assert_eq!(wait_after_a_broadcast(&mut r, 21_900), BROADCAST_GAP_MS);
+    // Rescans that keep reporting it don't extend the time.
+    r.sig.hotplug(0);
+    r.run_at(23_000);
+    assert_eq!(wait_after_a_broadcast(&mut r, 20_800 + SETTLE_MS), 0, "settled again");
+    // A resume, with the display there all along.
+    r.sig.resume();
+    r.run_at(40_000);
+    assert_eq!(wait_after_a_broadcast(&mut r, 41_100), BROADCAST_GAP_MS);
+}
+
+#[test]
+fn a_held_transmit_the_holder_cancels_is_never_sent() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.got();
+    r.holder_sends(1, Msg::Transmit { seq: 1, bcast: true, frame: &[0x4f, 0x85] });
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_IRQ_FLAGS, DP_CEC_TX_MESSAGE_SENT));
+    r.sig.dp_irq(0, 0);
+    r.run();
+    r.got();
+    let i = r.pos(0, TV);
+    let slept = r.host.slept_us.get();
+    // `cancelled` is asked after the wait.
+    let waited = || r.host.slept_us.get() > slept;
+    let sent = adapter_transmit(&r.s, 0, TV, &mut r.reg.adapters[i].io, &[0x40, 0x8f], 1, waited, &r.host).unwrap();
+    assert!(!sent);
+    assert_eq!(r.dpcd(TV, |f| f.writes.iter().filter(|w| w.0 == DP_CEC_TX_MESSAGE_INFO).count()), 1);
 }
 
 #[test]
