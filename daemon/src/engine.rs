@@ -571,7 +571,9 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     };
     let who = Who { pci: g.pci(), display_id };
     let mut aux = g.aux(display_id, host);
-    adapter_record(io, req, host.now_ms());
+    adapter_record(io, req);
+    // The state check waits for a written state to settle (`pump::STATE_CHECK_MS`).
+    io.clock.state_written(host.now_ms());
     match req {
         Request::Enable(on) => {
             let res = tunnel::apply_control(&mut aux, &io.ctl);
@@ -591,12 +593,13 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     }
 }
 
-/// The state a request asks for, recorded at `now` without AUX: [`adapter_request`] writes it
+/// The state a request asks for, recorded without AUX: [`adapter_request`] writes it
 /// next, and for an adapter whose display is gone nothing is written. `ctl` is kept when the
 /// write fails or isn't made: the state check ([`tunnel::service`]) rewrites it once the adapter
-/// can be reached and doesn't match (the re-arm). A disable ends the run of poll errors, and a
-/// pending transmit becomes `tx_abort`.
-pub(crate) fn adapter_record(io: &mut AdapterIo, req: Request, now: u64) {
+/// can be reached and doesn't match (the re-arm). Only a write delays that check, so a display
+/// back within `pump::STATE_CHECK_MS` of a recorded request is checked and re-armed at once. A
+/// disable ends the run of poll errors, and a pending transmit becomes `tx_abort`.
+pub(crate) fn adapter_record(io: &mut AdapterIo, req: Request) {
     match req {
         Request::Enable(on) => {
             io.ctl.enabled = on;
@@ -610,7 +613,6 @@ pub(crate) fn adapter_record(io: &mut AdapterIo, req: Request, now: u64) {
         Request::MonitorAll(on) => io.ctl.snoop = on,
         Request::LogAddrMask(mask) => io.ctl.mask = mask,
     }
-    io.clock.state_written(now);
 }
 
 /// The framework's transmit of `msg` (1..=16 bytes) with `attempts` (at least 1 is used) on the

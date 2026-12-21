@@ -508,7 +508,7 @@ impl Registry {
     fn request<R: RmClient, H: Host>(&mut self, s: &Session<R>, i: usize, req: Request, host: &H) {
         let a = &mut self.adapters[i];
         if !a.reported {
-            adapter_record(&mut a.io, req, host.now_ms());
+            adapter_record(&mut a.io, req);
             if host.log_enabled(Level::Debug) {
                 host.log(Level::Debug, format_args!("{}: request {req:?} recorded: the display is gone", a.name()));
             }

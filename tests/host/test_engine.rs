@@ -814,6 +814,28 @@ fn a_gone_display_is_not_polled_until_a_scan_reports_it_again() {
 }
 
 #[test]
+fn a_display_back_soon_after_a_recorded_request_is_rearmed_at_once() {
+    let mut r = Rig::new(vec![cec_display(TV)]);
+    r.run();
+    r.enable(TV);
+    r.run_at(10);
+    // gone well after the last write
+    r.rm.with(|s| s.gpus[0].displays[0].connected = false);
+    r.sig.hotplug(0);
+    r.run_at(2_000);
+    // a mask recorded while it is gone: nothing reaches the adapter, so nothing has to settle
+    r.holder_sends(1, Msg::AckMask { mask: 1 << 8 });
+    // back 700 ms later (a TV's power-on HPD bounce), having lost its state
+    r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
+    r.rm.with(|s| s.gpus[0].displays[0].connected = true);
+    r.sig.hotplug(0);
+    r.run_at(2_700);
+    assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
+    assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))), (0, 0x81));
+}
+
+#[test]
 fn the_scan_dropping_the_display_ends_the_run_of_poll_errors() {
     let mut r = Rig::new(vec![cec_display(TV)]);
     r.host.debug = true;
