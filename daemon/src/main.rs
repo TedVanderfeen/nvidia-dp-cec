@@ -216,7 +216,7 @@ fn probe(host: &UserHost) -> u8 {
     };
     let mut out = io::stdout().lock();
     let connector = |pci, edid: &[u8]| drm::find_connector(Path::new(drm::SYSFS_DRM), pci, edid);
-    match cmd::probe(&mut out, s.rm().version(), &s, &connector, host).and_then(|()| out.flush()) {
+    match cmd::probe(&mut out, s.rm().version(), &s, &connector, &drm::driver_cec, host).and_then(|()| out.flush()) {
         Ok(()) => 0,
         Err(e) => output_failed(e),
     }
@@ -231,7 +231,9 @@ fn test_tx(host: &UserHost) -> u8 {
         return 2;
     }
     let mut out = io::stdout().lock();
-    cmd::test_tx(&mut out, &s, host, &sys::terminated).and_then(|rc| out.flush().map(|()| rc)).unwrap_or_else(output_failed)
+    cmd::test_tx(&mut out, &s, &drm::driver_cec, host, &sys::terminated)
+        .and_then(|rc| out.flush().map(|()| rc))
+        .unwrap_or_else(output_failed)
 }
 
 /// `bench`: one 1-byte AUX read of `DP_CEC_TUNNELING_IRQ_FLAGS` every `interval_ms` for
@@ -240,7 +242,7 @@ fn bench(host: &UserHost, interval_ms: u64, seconds: u64) -> u8 {
     let Some(s) = open_session(host) else {
         return 2;
     };
-    let Some((gi, id)) = cmd::first_cec_display(&s, host) else {
+    let Some((gi, id)) = cmd::first_cec_display(&s, &drm::driver_cec, host) else {
         host.log(Level::Err, format_args!("no CEC-capable adapter found"));
         return 2;
     };

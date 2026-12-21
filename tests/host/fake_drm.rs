@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A temporary `/sys/class/drm` tree for the DRM connector lookup (`daemon/src/drm.rs`), empty
-//! until the test adds cards and connectors.
+//! until the test adds cards and connectors, with a `/sys/class/cec` beside it for the drivers'
+//! own CEC adapters.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -44,6 +45,29 @@ impl DrmTree {
         }
         let card = name.split('-').next().unwrap();
         symlink(format!("../{card}"), dir.join("device")).unwrap();
+    }
+
+    /// The tree's `/sys/class/cec`: `cec` in the root, which names no card or connector.
+    pub(crate) fn cec_root(&self) -> PathBuf {
+        self.0.join("cec")
+    }
+
+    /// `cecN` in [`DrmTree::cec_root`], whose `device` links to `parent` (dangling): a PCI device
+    /// (`0000:01:00.0`, an adapter the GPU's driver registered) or `serioN` (the holder's).
+    pub(crate) fn cec_adapter(&self, n: u32, parent: &str) {
+        let dir = self.cec_root().join(format!("cec{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        let target = if parent.starts_with("serio") {
+            format!("../../../{parent}")
+        } else {
+            format!("../../../devices/pci0000:00/0000:00:01.0/{parent}")
+        };
+        symlink(target, dir.join("device")).unwrap();
+    }
+
+    /// Removes `cecN` from [`DrmTree::cec_root`].
+    pub(crate) fn remove_cec_adapter(&self, n: u32) {
+        fs::remove_dir_all(self.cec_root().join(format!("cec{n}"))).unwrap();
     }
 }
 

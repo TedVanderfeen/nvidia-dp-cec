@@ -23,6 +23,12 @@
 //!   registration lines once until a port is attached (the holder's `A`).
 //! - **Physical address** from the EDID ([`discover::phys_addr`]); invalid while the display is
 //!   missing.
+//! - **A GPU whose driver tunnels CEC itself:** an NVIDIA driver that registered a CEC adapter of
+//!   its own on the GPU (`crate::drm::driver_cec_adapter`) owns the same tunnelling registers,
+//!   and two owners clear each other's IRQ flags and overwrite each other's buffers and control.
+//!   [`Registry::left_to_driver`] closes the GPU's ports without touching its adapters, and the
+//!   scan leaves the GPU alone from then on, also once the driver's adapter is gone with its
+//!   display: the driver registers it again when the display returns.
 //! - **Unregister delay:** a display missing from the scans for the delay given to
 //!   [`Registry::new`] (`run --unregister-delay`, default [`discover::UNREGISTER_DELAY_MS`]) loses
 //!   its port, without leaving the hardware idle ([`Slot::missing`]). While one is missing,
@@ -56,7 +62,7 @@ use crate::engine::{
 };
 use crate::holder_link::{Event, HolderLink};
 use crate::holder_proto::{Msg, TxStatus};
-use crate::host::{Host, Level, PhysAddr};
+use crate::host::{Host, Level, PciAddr, PhysAddr};
 use crate::nvctl;
 use crate::rm::session::Session;
 use crate::rm::RmClient;
@@ -163,14 +169,52 @@ pub(crate) struct Registry {
     unregister_delay: Option<u64>,
     /// Where the DRM connector lookup reads sysfs (`drm::SYSFS_DRM`).
     drm: PathBuf,
+    /// Where the kernel lists its CEC adapters (`drm::SYSFS_CEC`).
+    cec: PathBuf,
+    /// The GPUs left to their driver's own CEC adapters, one bit per index, for the daemon's
+    /// lifetime ([`Registry::left_to_driver`]).
+    driver_cec: u32,
 }
 
 impl Registry {
     /// An empty table over `link`. A display missing for `unregister_delay` ms loses its port
     /// ([`discover::unregister_delay_ms`]; None: never); `drm` is where the DRM connectors that
-    /// name the adapters are looked up.
-    pub(crate) fn new(link: HolderLink, unregister_delay: Option<u64>, drm: PathBuf) -> Self {
-        Registry { adapters: Vec::with_capacity(MAX_ADAPTERS), link, unregister_delay, drm }
+    /// name the adapters are looked up, `cec` where the drivers' own CEC adapters are.
+    pub(crate) fn new(link: HolderLink, unregister_delay: Option<u64>, drm: PathBuf, cec: PathBuf) -> Self {
+        Registry { adapters: Vec::with_capacity(MAX_ADAPTERS), link, unregister_delay, drm, cec, driver_cec: 0 }
+    }
+
+    /// Whether GPU index `gpu` (at `pci`) is left to its driver, which tunnels CEC itself (module
+    /// documentation). The first time its own adapter shows up: logged, and the GPU's entries
+    /// leave the table, their ports closed without an AUX write, since the tunnelling registers
+    /// are the driver's.
+    pub(crate) fn left_to_driver<H: Host>(&mut self, gpu: usize, pci: PciAddr, host: &H) -> bool {
+        if self.driver_cec & gpu_bits(gpu) != 0 {
+            return true;
+        }
+        let Some(node) = drm::driver_cec_adapter(&self.cec, pci) else {
+            return false;
+        };
+        self.driver_cec |= gpu_bits(gpu);
+        host.log(
+            Level::Warn,
+            format_args!(
+                "GPU {pci}: the NVIDIA driver has its own DisplayPort CEC adapter /dev/{node}; \
+                 leaving this GPU's adapters to it (nvidia-dp-cec is not needed with this driver)"
+            ),
+        );
+        let Self { adapters, link, .. } = self;
+        adapters.retain(|a| {
+            if a.gpu != gpu {
+                return true;
+            }
+            if let Some(h) = a.handle {
+                host.log(Level::Info, format_args!("{}: unregistering the adapter", a.name()));
+                link.close(h);
+            }
+            false
+        });
+        true
     }
 
     /// The entry of display `display_id` on GPU index `gpu`.

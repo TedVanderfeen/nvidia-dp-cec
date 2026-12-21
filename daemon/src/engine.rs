@@ -19,8 +19,10 @@
 //!
 //! # Scan (review E2b, E2d)
 //!
-//! Per GPU that owns its displays: the connected DP displays (cached, [`crate::scan`]), RM's
-//! cached EDID of each, and a DPCD probe only when [`GpuDisplays::needs_probe`] says so. The EDID
+//! Per GPU that owns its displays and is not left to its driver's own CEC adapters
+//! ([`Registry::left_to_driver`], checked first, with no RM call): the connected DP displays
+//! (cached, [`crate::scan`]), RM's cached EDID of each, and a DPCD probe only when
+//! [`GpuDisplays::needs_probe`] says so. The EDID
 //! is not read while [`GpuDisplays::edid_unchanged`] holds (the GPU's hotplug notification works
 //! and nothing changed since the display's probe) and either the display has no CEC tunnelling,
 //! or the last scan of its GPU reported it and the port still services the adapter it got then
@@ -348,7 +350,7 @@ impl<R: RmClient> Engine<R> {
         let mut scanned = 0u32;
         let Self { pump, gpus: known_all, edid: edid_buf, .. } = self;
         for (gi, gpu) in s.gpus().iter().enumerate() {
-            if !gpu.owns_display() {
+            if !gpu.owns_display() || reg.left_to_driver(gi, gpu.pci(), host) {
                 continue;
             }
             let Some(known) = known_all.get_mut(gi) else {

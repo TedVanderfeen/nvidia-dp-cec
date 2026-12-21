@@ -74,7 +74,7 @@ impl Table {
         let drm = DrmTree::new();
         let host = FakeHost::new();
         let s = FakeRm::new(620, Vec::new()).session(&host);
-        let reg = Registry::new(l, delay, drm.root().to_path_buf());
+        let reg = Registry::new(l, delay, drm.root().to_path_buf(), drm.cec_root());
         Table { reg, holder, host, drm, s, sig: Signals::new(), forgotten: Vec::new() }
     }
 

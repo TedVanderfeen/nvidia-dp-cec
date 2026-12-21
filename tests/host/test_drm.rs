@@ -6,7 +6,7 @@
 use std::fs;
 
 use crate::discover::{name_str, Lookup};
-use crate::drm::find_connector;
+use crate::drm::{driver_cec_adapter, find_connector};
 use crate::fake_drm::DrmTree;
 use crate::host::PciAddr;
 
@@ -28,6 +28,23 @@ fn tree() -> DrmTree {
     t.connector("card1-DP-3", b"", Some("8\n"));
     fs::create_dir(t.root().join("renderD128")).unwrap();
     t
+}
+
+#[test]
+fn finds_the_lowest_cec_adapter_the_gpus_driver_registered() {
+    let t = DrmTree::new();
+    // no /sys/class/cec at all
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1), None);
+    t.cec_adapter(0, "serio15");
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1), None, "the holder's adapter");
+    t.cec_adapter(10, "0000:01:00.0");
+    t.cec_adapter(2, "0000:01:00.0");
+    t.cec_adapter(3, "0000:02:00.0");
+    fs::create_dir(t.cec_root().join("cecx")).unwrap();
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1).as_deref(), Some("cec2"));
+    assert_eq!(driver_cec_adapter(&t.cec_root(), GPU2).as_deref(), Some("cec3"));
+    let gpu3 = PciAddr { domain: 0, bus: 3, devfn: 0 };
+    assert_eq!(driver_cec_adapter(&t.cec_root(), gpu3), None);
 }
 
 #[test]

@@ -196,7 +196,7 @@ your running kernel:
 | System | Install with | Extra kernel package if `modinfo` fails |
 | --- | --- | --- |
 | SteamOS | Installer | None (SteamOS's kernel includes both) |
-| Bazzite, Fedora Atomic | Installer | Bazzite builds its own kernel; if `modinfo` fails, the modules are absent from that kernel |
+| Bazzite, Fedora Atomic | Installer, only without a driver that provides DisplayPort CEC itself ([below](#a-driver-with-its-own-cec-adapter)) | Bazzite builds its own kernel; if `modinfo` fails, the modules are absent from that kernel |
 | Fedora | Installer | `kernel-modules-$(uname -r)` (Cloud and minimal images omit it) |
 | Debian | Installer | None (`linux-image` includes all modules) |
 | Ubuntu | Installer | `linux-modules-extra-$(uname -r)` (cloud images omit it) |
@@ -569,6 +569,12 @@ wake-up.
 - **No `/dev/cecN` appears for a connected display:**
   Run [`probe`](#check-your-adapter) to confirm the adapter reports
   `CEC tunneling: yes`, and check that both systemd units are active.
+- **<a id="a-driver-with-its-own-cec-adapter"></a>`probe` shows "NVIDIA driver's own CEC adapter", or the daemon logs "the NVIDIA driver has its own DisplayPort CEC adapter":**
+  The NVIDIA driver provides DisplayPort CEC itself (negativo17's
+  `nvidia-kmod`: Bazzite, and Fedora with negativo17's repository). Use the
+  `/dev/cecN` it names, and
+  [uninstall](#uninstalling) `nvidia-dp-cec`; the daemon leaves that GPU's
+  adapters to the driver anyway.
 - **`/dev/cecN` disappears after the TV has been in standby for a while:**
   Some TVs drop HDMI hot-plug detect in standby, so RM reports the display
   disconnected and the daemon removes `/dev/cecN` after 60 s. Increase or

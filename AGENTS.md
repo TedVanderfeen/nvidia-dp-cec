@@ -102,7 +102,10 @@ git history. File-level detail:
    clear `DEVICE_SERVICE_IRQ_VECTOR(_ESI*)`; use `DP_CEC_TUNNELING_IRQ_FLAGS`
    (`0x3004`), which only we touch. Do not use RM controls that consume
    hotplug/IRQ state; event *notifications* (`NV2080_NOTIFIERS_DP_IRQ`) are
-   broadcast and safe to subscribe to.
+   broadcast and safe to subscribe to. A driver that registered its own
+   `drm_dp_cec` adapter on a GPU (negativo17's `nvidia-kmod` patch) consumes
+   the tunneling registers itself: the daemon leaves that GPU alone
+   (`Registry::left_to_driver`).
 4. **RM ABI comes from the headers of the driver it runs against.**
    - Every RM struct and control ID we declare cites its source header and
      the driver tags it was checked against, and is guarded by a size

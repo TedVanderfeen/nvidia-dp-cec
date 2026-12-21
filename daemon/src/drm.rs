@@ -7,6 +7,11 @@
 //! in `probe` and the logs only: `pulse8-cec` carries no connector info, so the connector's
 //! `connector_id` (a sysfs attribute only since Linux 6.5) is not read, and the lookup works on
 //! older kernels too.
+//!
+//! Also the CEC adapters an NVIDIA driver registers itself ([`driver_cec_adapter`]): a driver
+//! built with a patch that gives `nvidia-drm` a `drm_dp_aux` (negativo17's `nvidia-kmod`, which
+//! Bazzite ships) runs the kernel's DisplayPort CEC helpers (`drm_dp_cec.c`) on the GPU's
+//! adapters, through the same tunnelling registers the daemon uses.
 
 use std::fs;
 use std::path::Path;
@@ -38,6 +43,33 @@ fn connector_dir(name: &str) -> Option<(u32, &str)> {
 /// Whether `root/cardN/device` links to the PCI device named `pci` (`0000:01:00.0`).
 fn card_on_pci(root: &Path, card: &str, pci: &str) -> bool {
     fs::read_link(root.join(card).join("device")).is_ok_and(|t| t.file_name().is_some_and(|f| f == pci))
+}
+
+/// Where the kernel lists its CEC adapters.
+pub(crate) const SYSFS_CEC: &str = "/sys/class/cec";
+
+/// A CEC adapter under `root` (normally [`SYSFS_CEC`]) that the NVIDIA driver registered on GPU
+/// `pci` (module documentation): its `device` link names the GPU, as `drm_dp_cec.c` registers
+/// an adapter with the DRM device's parent, while the holder's adapters have a `serioN` parent.
+/// Its node name (`cec0`), the lowest if several; None without one.
+pub(crate) fn driver_cec_adapter(root: &Path, pci: PciAddr) -> Option<String> {
+    let pci = pci.to_string();
+    let pci = pci.as_str();
+    fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|name| {
+            let n: u32 = name.strip_prefix("cec")?.parse().ok()?;
+            let parent = fs::read_link(root.join(&name).join("device")).ok()?;
+            parent.file_name().is_some_and(|f| f == pci).then_some((n, name))
+        })
+        .min()
+        .map(|(_, name)| name)
+}
+
+/// [`driver_cec_adapter`] in [`SYSFS_CEC`], for the one-shot commands.
+pub(crate) fn driver_cec(pci: PciAddr) -> Option<String> {
+    driver_cec_adapter(Path::new(SYSFS_CEC), pci)
 }
 
 /// The DRM connector under `root` (normally [`SYSFS_DRM`]) of GPU `pci` that shows `edid`

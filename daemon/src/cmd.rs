@@ -42,9 +42,25 @@ fn ids(mask: u32) -> impl Iterator<Item = u32> {
     (0..DISPLAY_BITS).map(|bit| 1u32 << bit).filter(move |id| mask & id != 0)
 }
 
-/// The first CEC-capable display, as (GPU index, display id).
-pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) -> Option<(usize, u32)> {
+/// The CEC adapter the NVIDIA driver registered itself on the GPU at the PCI address, if any (the
+/// daemon: `crate::drm::driver_cec_adapter`).
+pub(crate) type DriverCec<'a> = dyn Fn(PciAddr) -> Option<String> + 'a;
+
+/// The first CEC-capable display, as (GPU index, display id), skipping the GPUs whose driver
+/// tunnels CEC itself (`driver_cec`, logged): their adapters are the driver's.
+pub(crate) fn first_cec_display<R: RmClient, H: Host>(
+    s: &Session<R>,
+    driver_cec: &DriverCec<'_>,
+    host: &H,
+) -> Option<(usize, u32)> {
     s.gpus().iter().enumerate().find_map(|(gi, gpu)| {
+        if let Some(node) = driver_cec(gpu.pci()) {
+            host.log(
+                Level::Info,
+                format_args!("GPU {}: skipped, the NVIDIA driver has its own CEC adapter /dev/{node}", gpu.pci()),
+            );
+            return None;
+        }
         ids(dp_displays(gpu, host))
             .find(|&id| tunnel::probe(&mut gpu.aux(id, host), false).is_ok_and(|p| p.cec_capable()))
             .map(|id| (gi, id))
@@ -54,18 +70,21 @@ pub(crate) fn first_cec_display<R: RmClient, H: Host>(s: &Session<R>, host: &H) 
 /// Looks up the DRM connector that shows `edid` on the GPU at the PCI address.
 pub(crate) type ConnectorLookup<'a> = dyn Fn(PciAddr, &[u8]) -> Result<Connector, Lookup> + 'a;
 
-/// `probe`: every GPU the driver lists, its connected DisplayPort displays, their adapters, CEC
-/// tunnelling and DRM connector, read-only. `connector` looks up the DRM connector showing an EDID
-/// on a GPU (the daemon: `crate::drm::find_connector`).
+/// `probe`: every GPU the driver lists, the CEC adapter its driver registered itself if any, its
+/// connected DisplayPort displays, their adapters, CEC tunnelling and DRM connector, read-only.
+/// `connector` looks up the DRM connector showing an EDID on a GPU (the daemon:
+/// `crate::drm::find_connector`), `driver_cec` the driver's own adapter.
 pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     version: &str,
     s: &Session<R>,
     connector: &ConnectorLookup<'_>,
+    driver_cec: &DriverCec<'_>,
     host: &H,
 ) -> io::Result<()> {
     let mut edid_buf = Box::new(Nv0073CtrlSpecificGetEdidV2Params::zeroed());
     let mut cec = 0u32;
+    let mut driver = false;
     writeln!(out, "NVIDIA driver {version}")?;
     for card in s.rm().cards() {
         let gpu = s.gpus().iter().find(|g| g.gpu_id() == card.gpu_id);
@@ -80,6 +99,10 @@ pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
         let Some(gpu) = gpu else {
             continue;
         };
+        if let Some(node) = driver_cec(gpu.pci()) {
+            writeln!(out, "  NVIDIA driver's own CEC adapter: /dev/{node} (nvidia-dp-cecd leaves this GPU to it)")?;
+            driver = true;
+        }
         let mask = dp_displays(gpu, host);
         if mask == 0 {
             writeln!(out, "  no connected DisplayPort displays")?;
@@ -91,7 +114,11 @@ pub(crate) fn probe<R: RmClient, H: Host, W: Write>(
             print_display(out, id, probe, edid, || connector(gpu.pci(), edid))?;
         }
     }
-    writeln!(out, "{} CEC-capable adapter{} found", cec, if cec == 1 { "" } else { "s" })
+    writeln!(out, "{} CEC-capable adapter{} found", cec, if cec == 1 { "" } else { "s" })?;
+    if driver {
+        writeln!(out, "The NVIDIA driver provides DisplayPort CEC itself here: use its /dev/cecN; nvidia-dp-cec is not needed")?;
+    }
+    Ok(())
 }
 
 fn print_display<W: Write>(
@@ -199,11 +226,12 @@ pub(crate) const TEST_TX_LISTEN_MS: u64 = 2000;
 pub(crate) fn test_tx<R: RmClient, H: Host, W: Write>(
     out: &mut W,
     s: &Session<R>,
+    driver_cec: &DriverCec<'_>,
     host: &H,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<u8> {
     const GIVE_POWER_STATUS: [u8; 2] = [0x40, 0x8f];
-    let Some((gi, id)) = first_cec_display(s, host) else {
+    let Some((gi, id)) = first_cec_display(s, driver_cec, host) else {
         host.log(Level::Err, format_args!("no CEC-capable adapter found"));
         return Ok(2);
     };

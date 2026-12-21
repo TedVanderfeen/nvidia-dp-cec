@@ -101,7 +101,7 @@ pub(crate) fn run(host: &UserHost, unregister_delay_s: u32, snoop: bool) -> u8 {
         }
     };
     let delay = discover::unregister_delay_ms(unregister_delay_s);
-    let mut registry = Registry::new(link, delay, PathBuf::from(drm::SYSFS_DRM));
+    let mut registry = Registry::new(link, delay, PathBuf::from(drm::SYSFS_DRM), PathBuf::from(drm::SYSFS_CEC));
     let delay = match delay {
         Some(ms) => format!("{} s", ms / 1000),
         None => "never".to_owned(),

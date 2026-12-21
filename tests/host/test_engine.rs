@@ -117,7 +117,7 @@ impl Rig {
         let e = Engine::new(&s, &host);
         let (l, holder) = link();
         let drm = DrmTree::new();
-        let reg = Registry::new(l, delay, drm.root().to_path_buf());
+        let reg = Registry::new(l, delay, drm.root().to_path_buf(), drm.cec_root());
         Rig { rm, s, e, sig: Signals::new(), reg, holder, drm, host }
     }
 
@@ -597,6 +597,45 @@ fn irq_of_one_gpu_polls_only_its_adapters_and_an_unknown_gpu_polls_all() {
     let at = r.sig.dp_irq(usize::MAX, 200);
     r.run_at(at);
     assert!(calls(&r, 0) > a && calls(&r, 1) > b);
+}
+
+#[test]
+fn a_gpu_whose_driver_has_its_own_cec_adapter_is_left_to_it_for_good() {
+    let mut g0 = FakeGpu::new(0xa00, 0, BUS);
+    g0.displays = vec![cec_display(TV)];
+    let mut g1 = FakeGpu::new(0xb00, 1, 0x02);
+    g1.displays = vec![cec_display(TV)];
+    let mut r = Rig::with_rm(FakeRm::new(620, vec![g0, g1]));
+    r.run();
+    r.enable(TV);
+    r.got();
+    // GPU 0's driver registers an adapter of its own; the holder's port is on a serio parent
+    r.drm.cec_adapter(0, "serio15");
+    r.drm.cec_adapter(1, "0000:01:00.0");
+    let calls = |r: &Rig, gpu: usize| r.rm.with(|s| s.gpus[gpu].displays[0].dpcd.calls);
+    let aux = calls(&r, 0);
+    r.run_at(RESCAN_MS);
+    // its port closed with no AUX to its adapter, which is the driver's now; GPU 1's stays
+    assert_eq!(r.got(), [sent(1, Msg::Close)]);
+    assert_eq!(calls(&r, 0), aux);
+    assert_eq!(r.reg.adapters.len(), 1);
+    assert_eq!(r.reg.adapters[0].gpu, 1);
+    assert!(r.host.logged(
+        Level::Warn,
+        "GPU 0000:01:00.0: the NVIDIA driver has its own DisplayPort CEC adapter /dev/cec1; \
+         leaving this GPU's adapters to it (nvidia-dp-cec is not needed with this driver)"
+    ));
+    // still left once the driver's adapter is gone with its display: no registration, no AUX,
+    // no second warning, through a hotplug, an IRQ and a scan
+    r.drm.remove_cec_adapter(1);
+    r.sig.hotplug(0);
+    r.run_at(RESCAN_MS + 10);
+    let at = r.sig.dp_irq(0, RESCAN_MS + 20);
+    r.run_at(at);
+    r.run_at(2 * RESCAN_MS);
+    assert_eq!(r.got(), []);
+    assert_eq!(calls(&r, 0), aux);
+    assert_eq!(logs_with(&r.host, "own DisplayPort CEC adapter").len(), 1);
 }
 
 #[test]

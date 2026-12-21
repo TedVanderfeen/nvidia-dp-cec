@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The daemon's `probe` and `test-tx` (`daemon/src/cmd.rs`) against `FakeRm`: `probe` prints
-//! each display's DRM connector or why there is none, and `test-tx` restores
-//! the adapter's control and mask, broadcast bit kept (F11), however the exchange ends.
+//! each display's DRM connector or why there is none and a driver's own CEC adapter, and
+//! `test-tx` restores the adapter's control and mask, broadcast bit kept (F11), however the
+//! exchange ends, and leaves a GPU whose driver has its own CEC adapter alone.
 
 use std::cell::Cell;
 
@@ -58,6 +59,11 @@ fn pci(bus: u32, devfn: u32) -> PciAddr {
     PciAddr { domain: 0, bus, devfn }
 }
 
+/// No GPU's driver has a CEC adapter of its own.
+fn no_driver_cec(_: PciAddr) -> Option<String> {
+    None
+}
+
 #[test]
 fn probe_prints_gpus_displays_and_adapters() {
     let mut a = FakeGpu::new(0xa00, 0, 0x01);
@@ -88,7 +94,7 @@ fn probe_prints_gpus_displays_and_adapters() {
         }
     };
     let mut out = Vec::new();
-    probe(&mut out, "620.85.02", &s, &connector, &host).unwrap();
+    probe(&mut out, "620.85.02", &s, &connector, &no_driver_cec, &host).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "NVIDIA driver 620.85.02\n\
@@ -125,10 +131,39 @@ fn probe_says_why_a_display_has_no_drm_connector() {
         (Lookup::Ambiguous, "DRM connector: ambiguous (several connectors have this EDID)"),
     ] {
         let mut out = Vec::new();
-        probe(&mut out, "620.85.02", &s, &|_, _| Err(why), &host).unwrap();
+        probe(&mut out, "620.85.02", &s, &|_, _| Err(why), &no_driver_cec, &host).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains(&format!("    CEC tunneling: yes, snooping\n    {line}\n    EDID: 256 bytes")), "{out}");
     }
+}
+
+#[test]
+fn probe_names_the_drivers_own_cec_adapter() {
+    let mut a = FakeGpu::new(0xa00, 0, 0x01);
+    a.displays = vec![cec_display(TV)];
+    let mut b = FakeGpu::new(0xb00, 1, 0x02);
+    b.displays = vec![cec_display(TV)];
+    let rm = FakeRm::new(620, vec![a, b]);
+    let host = FakeHost::new();
+    let s = session(&rm, &host);
+    let driver_cec = |p: PciAddr| (p == pci(0x01, 0)).then(|| "cec0".to_owned());
+    let mut out = Vec::new();
+    probe(&mut out, "620.85.02", &s, &|_, _| Err(Lookup::NotFound), &driver_cec, &host).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with(
+            "NVIDIA driver 620.85.02\n\
+             GPU 0000:01:00.0 [10de:2684]\n\
+             \x20 NVIDIA driver's own CEC adapter: /dev/cec0 (nvidia-dp-cecd leaves this GPU to it)\n\
+             \x20 DP display 0x00000100: "
+        ),
+        "{out}"
+    );
+    assert_eq!(out.matches("own CEC adapter").count(), 1, "{out}");
+    assert!(out.ends_with(
+        "2 CEC-capable adapters found\n\
+         The NVIDIA driver provides DisplayPort CEC itself here: use its /dev/cecN; nvidia-dp-cec is not needed\n"
+    ));
 }
 
 /// `test-tx` on one adapter whose control and mask start at `ctl` and `mask`; `tv` makes the TV
@@ -158,7 +193,7 @@ fn run_test_tx(ctl: u8, mask: u16, tv: bool) -> (u8, String, Vec<(u32, Vec<u8>)>
         rounds.get() > 3
     };
     let mut out = Vec::new();
-    let rc = test_tx(&mut out, &s, &host, &stop).unwrap();
+    let rc = test_tx(&mut out, &s, &no_driver_cec, &host, &stop).unwrap();
     let writes = rm.with(|st| st.gpus[0].displays[0].dpcd.writes.clone());
     (rc, String::from_utf8(out).unwrap(), writes)
 }
@@ -207,7 +242,23 @@ fn test_tx_needs_a_cec_adapter() {
     let host = FakeHost::new();
     let s = session(&rm, &host);
     let mut out = Vec::new();
-    assert_eq!(test_tx(&mut out, &s, &host, &|| false).unwrap(), 2);
+    assert_eq!(test_tx(&mut out, &s, &no_driver_cec, &host, &|| false).unwrap(), 2);
     assert!(out.is_empty());
     assert!(host.logged(Level::Err, "no CEC-capable adapter found"));
+}
+
+#[test]
+fn test_tx_leaves_a_gpu_whose_driver_has_its_own_cec_adapter() {
+    let mut a = FakeGpu::new(0xa00, 0, 0x01);
+    a.displays = vec![cec_display(TV)];
+    let rm = FakeRm::new(620, vec![a]);
+    let host = FakeHost::new();
+    let s = session(&rm, &host);
+    let mut out = Vec::new();
+    let driver_cec = |_: PciAddr| Some("cec0".to_owned());
+    assert_eq!(test_tx(&mut out, &s, &driver_cec, &host, &|| false).unwrap(), 2);
+    assert!(out.is_empty());
+    assert!(host.logged(Level::Info, "GPU 0000:01:00.0: skipped, the NVIDIA driver has its own CEC adapter /dev/cec0"));
+    // not even probed
+    rm.with(|st| assert_eq!(st.gpus[0].displays[0].dpcd.calls, 0));
 }

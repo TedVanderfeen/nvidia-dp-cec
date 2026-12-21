@@ -93,7 +93,7 @@ everything, see [Uninstalling](docs/install.md#uninstalling).
 | Component | Requirement |
 | --- | --- |
 | Kernel | In-tree `pulse8-cec` and `serport`, built in or as modules (`CONFIG_CEC_CORE` and `CONFIG_USB_PULSE8_CEC`, which selects `CONFIG_SERIO_SERPORT`). Shipped by SteamOS, Arch (`linux`), CachyOS, Fedora, Debian 13, and Ubuntu 22.04+. Nothing is compiled against your kernel — no kernel headers, no Secure Boot module signing, and no rebuilds after kernel or OS updates. |
-| NVIDIA driver | 535 or newer, open or closed kernel modules. Open modules support Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal, and Volta require the closed driver. |
+| NVIDIA driver | 535 or newer, open or closed kernel modules. Open modules support Turing (RTX 20 / GTX 16) and newer; Maxwell, Pascal, and Volta require the closed driver. Not needed with a driver that provides DisplayPort CEC itself: negativo17's packages, as on Bazzite ([Limits](#limits)). |
 | Adapter | Active DisplayPort→HDMI adapter with CEC-Tunneling-over-AUX (VESA DP 1.3+). See [Tested adapters](docs/adapters.md) and [Check your adapter](docs/install.md#check-your-adapter). |
 | systemd | Both services run as systemd units. systemd 254+ enables exponential restart backoff for the daemon; older versions retry every 2 s. |
 | Build | None for prebuilt x86_64 releases. From source: Rust 1.81+ and `cargo` with no external crates (on SteamOS, the installer builds inside a throwaway chroot using Valve's packages). |
@@ -156,6 +156,12 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
   holder waits for an active `seat0` session before re-creating nodes after
   suspend, but a node created while no session is active (for example, a holder
   restart during a VT switch) needs `systemctl --user restart cecd`.
+- **Drivers with their own DisplayPort CEC:** negativo17's NVIDIA packages
+  (`nvidia-kmod`: Bazzite, and Fedora with negativo17's repository) patch `nvidia-drm` to
+  run the kernel's own DisplayPort CEC support, which registers a `/dev/cecN`
+  per adapter. Use that one: two drivers can't share an adapter's CEC
+  registers. When the daemon finds the driver's own `/dev/cecN` on a GPU, it
+  removes its own adapters there and leaves that GPU alone, and `probe` says so.
 - **No CEC through DisplayPort MST hubs.**
 
 ## Status
