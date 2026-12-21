@@ -33,7 +33,7 @@ fn tree() -> DrmTree {
 #[test]
 fn finds_the_lowest_cec_adapter_the_gpus_driver_registered() {
     let t = DrmTree::new();
-    // no /sys/class/cec at all
+    // no /sys/bus/cec/devices at all
     assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1), None);
     t.cec_adapter(0, "serio15");
     assert_eq!(driver_cec_adapter(&t.cec_root(), GPU1), None, "the holder's adapter");

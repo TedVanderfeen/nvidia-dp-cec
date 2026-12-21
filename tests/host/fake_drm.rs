@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A temporary `/sys/class/drm` tree for the DRM connector lookup (`daemon/src/drm.rs`), empty
-//! until the test adds cards and connectors, with a `/sys/class/cec` beside it for the drivers'
-//! own CEC adapters.
+//! until the test adds cards and connectors, with a `/sys/bus/cec/devices` beside it for the
+//! drivers' own CEC adapters.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -47,27 +47,28 @@ impl DrmTree {
         symlink(format!("../{card}"), dir.join("device")).unwrap();
     }
 
-    /// The tree's `/sys/class/cec`: `cec` in the root, which names no card or connector.
+    /// The tree's `/sys/bus/cec/devices`: `cec` in the root, which names no card or connector.
     pub(crate) fn cec_root(&self) -> PathBuf {
         self.0.join("cec")
     }
 
-    /// `cecN` in [`DrmTree::cec_root`], whose `device` links to `parent` (dangling): a PCI device
-    /// (`0000:01:00.0`, an adapter the GPU's driver registered) or `serioN` (the holder's).
+    /// `cecN` in [`DrmTree::cec_root`]: as in sysfs, a link (dangling here) to the adapter's
+    /// directory under its parent, a PCI device (`0000:01:00.0`, an adapter the GPU's driver
+    /// registered) or `serioN` (the holder's).
     pub(crate) fn cec_adapter(&self, n: u32, parent: &str) {
-        let dir = self.cec_root().join(format!("cec{n}"));
-        fs::create_dir_all(&dir).unwrap();
+        let root = self.cec_root();
+        fs::create_dir_all(&root).unwrap();
         let target = if parent.starts_with("serio") {
-            format!("../../../{parent}")
+            format!("../../../devices/{parent}/cec{n}")
         } else {
-            format!("../../../devices/pci0000:00/0000:00:01.0/{parent}")
+            format!("../../../devices/pci0000:00/0000:00:01.0/{parent}/cec{n}")
         };
-        symlink(target, dir.join("device")).unwrap();
+        symlink(target, root.join(format!("cec{n}"))).unwrap();
     }
 
     /// Removes `cecN` from [`DrmTree::cec_root`].
     pub(crate) fn remove_cec_adapter(&self, n: u32) {
-        fs::remove_dir_all(self.cec_root().join(format!("cec{n}"))).unwrap();
+        fs::remove_file(self.cec_root().join(format!("cec{n}"))).unwrap();
     }
 }
 

@@ -210,8 +210,9 @@ as the daemon: both would read and clear `DP_CEC_TUNNELING_IRQ_FLAGS`, read the
 RX buffer and write the TX buffer and `DP_CEC_TUNNELING_CONTROL`. A field
 report on Bazzite showed each driver completing the other's transmits and
 receiving the other's replies. So the daemon's scan first looks in
-`/sys/class/cec` for an adapter whose `device` link names the GPU
-(`drm::driver_cec_adapter`); once one appears, `Registry::left_to_driver`
+`/sys/bus/cec/devices` for an adapter whose parent device is the GPU
+(`drm::driver_cec_adapter`; the holder's adapters sit under `serioN`); once
+one appears, `Registry::left_to_driver`
 closes the GPU's ports without an AUX write and the scan skips that GPU, with
 no RM call, until the daemon exits. It stays left after the driver's adapter
 goes with its display, since the driver registers it again when the display
@@ -577,7 +578,7 @@ host tests include its files by `#[path]`.
 |`run.rs`|The service loop: `poll()` on the holder's socket and the RM event fd, the engine runs, resume detection, the daemon gate's answers, the stop|
 |`registry.rs`|The adapter table, `Registry`: one `Adapter` per CEC-capable display, keyed by GPU and RM display id, with its probe, its holder handle, name and physical address, its unregister delay and its tunneling state, next to the `HolderLink`. When to register and unregister each display's port, and what the holder sends: `A`/`F`, `E`/`M` as the engine's requests (with `run --snoop`, `E` also switches the adapter's snooping), `X` with one attempt, `K`, `D gen`|
 |`discover.rs`|Names, the port key, the physical address, the unregister delay and its constants|
-|`drm.rs`|The DRM connector of a display through `/sys/class/drm`, for `probe` and the registration log line; a CEC adapter the NVIDIA driver registered itself on a GPU, through `/sys/class/cec` ([The gap](#the-gap))|
+|`drm.rs`|The DRM connector of a display through `/sys/class/drm`, for `probe` and the registration log line; a CEC adapter the NVIDIA driver registered itself on a GPU, through `/sys/bus/cec/devices` ([The gap](#the-gap))|
 |`nvctl.rs`|`/dev/nvidiactl` and `/dev/nvidiaN`, `IoctlRm` (`NV_ESC_RM_ALLOC`, `NV_ESC_RM_CONTROL`, `NV_ESC_RM_FREE`), the ioctl-only RM ABI, RM events on a file descriptor and which GPU each one is for; the wait for the device nodes; the RM call counter; refuses drivers older than 535|
 |`cmd.rs`|`probe` and `test-tx`, over any `RmClient`|
 |`sys.rs`|The FFI `std` lacks, the crate's only `extern "C"` block, with layouts checked for glibc and musl: for the daemon `ioctl` with its `EINTR` rule, `poll`, `sigaction`, `geteuid`, `getrusage`, `clock_gettime`; for the holder the pty, `TIOCSETD`, `SPIOCSTYPE`, `poll` over N fds, threads with signals blocked, inotify, `CEC_ADAP_S_PHYS_ADDR` and `sd_notify` (one datagram to `$NOTIFY_SOCKET`, no libsystemd)|

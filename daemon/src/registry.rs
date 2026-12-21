@@ -169,7 +169,7 @@ pub(crate) struct Registry {
     unregister_delay: Option<u64>,
     /// Where the DRM connector lookup reads sysfs (`drm::SYSFS_DRM`).
     drm: PathBuf,
-    /// Where the kernel lists its CEC adapters (`drm::SYSFS_CEC`).
+    /// Where the kernel lists its CEC adapters (`drm::SYSFS_CEC`, `/sys/bus/cec/devices`).
     cec: PathBuf,
     /// The GPUs left to their driver's own CEC adapters, one bit per index, for the daemon's
     /// lifetime ([`Registry::left_to_driver`]).

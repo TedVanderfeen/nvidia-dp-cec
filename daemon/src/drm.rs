@@ -45,13 +45,14 @@ fn card_on_pci(root: &Path, card: &str, pci: &str) -> bool {
     fs::read_link(root.join(card).join("device")).is_ok_and(|t| t.file_name().is_some_and(|f| f == pci))
 }
 
-/// Where the kernel lists its CEC adapters.
-pub(crate) const SYSFS_CEC: &str = "/sys/class/cec";
+/// Where the kernel lists its CEC adapters: the CEC core puts them on a bus, not in a class.
+pub(crate) const SYSFS_CEC: &str = "/sys/bus/cec/devices";
 
 /// A CEC adapter under `root` (normally [`SYSFS_CEC`]) that the NVIDIA driver registered on GPU
-/// `pci` (module documentation): its `device` link names the GPU, as `drm_dp_cec.c` registers
-/// an adapter with the DRM device's parent, while the holder's adapters have a `serioN` parent.
-/// Its node name (`cec0`), the lowest if several; None without one.
+/// `pci` (module documentation). Each `cecN` there links to the adapter's directory under its
+/// parent device: `…/0000:01:00.0/cec0` for the GPU, as `drm_dp_cec.c` registers an adapter
+/// with the DRM device's parent, `…/serio19/cec0` for the holder's. Its node name (`cec0`), the
+/// lowest if several; None without one.
 pub(crate) fn driver_cec_adapter(root: &Path, pci: PciAddr) -> Option<String> {
     let pci = pci.to_string();
     let pci = pci.as_str();
@@ -60,8 +61,8 @@ pub(crate) fn driver_cec_adapter(root: &Path, pci: PciAddr) -> Option<String> {
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter_map(|name| {
             let n: u32 = name.strip_prefix("cec")?.parse().ok()?;
-            let parent = fs::read_link(root.join(&name).join("device")).ok()?;
-            parent.file_name().is_some_and(|f| f == pci).then_some((n, name))
+            let dir = fs::read_link(root.join(&name)).ok()?;
+            dir.parent()?.file_name().is_some_and(|f| f == pci).then_some((n, name))
         })
         .min()
         .map(|(_, name)| name)
