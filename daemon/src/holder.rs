@@ -1533,10 +1533,71 @@ impl OneShot {
     }
 }
 
+/// Where the barrier looks for cecd.
+const PROC: &str = "/proc";
+/// pacman's configuration, whose `DBPath` holds the installed cecd package (SteamOS:
+/// `/usr/lib/holo/pacmandb/`).
+const PACMAN_CONF: &str = "/etc/pacman.conf";
+/// The first cecd that replays its resume wake to a device registered after the resume
+/// (holo/linux-cec `775266b`), which needs no barrier.
+const CECD_REPLAYS_WAKE: (u32, u32, u32) = (0, 4, 0);
+
+/// The version of the installed `cecd` package: the `local/cecd-VERSION-REL` entry of the pacman
+/// database that `pacman_conf` names (`DBPath`, by default `/var/lib/pacman/`). Read, never run:
+/// the barrier runs as root. None without pacman's configuration, the package or a version
+/// that parses.
+pub(crate) fn cecd_version(pacman_conf: &Path) -> Option<(u32, u32, u32)> {
+    let conf = fs::read_to_string(pacman_conf).ok()?;
+    let db = conf
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "DBPath").then(|| v.trim().to_owned())
+        })
+        .unwrap_or_else(|| "/var/lib/pacman/".to_owned());
+    fs::read_dir(Path::new(&db).join("local"))
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .find_map(|n| package_version(n.strip_prefix("cecd-")?))
+}
+
+/// `[EPOCH:]X.Y[.Z]` of a pacman `VERSION-REL`; a patch level that doesn't parse (`0rc1`) counts
+/// as 0, a major or minor that doesn't parse gives None.
+fn package_version(s: &str) -> Option<(u32, u32, u32)> {
+    let (ver, _rel) = s.rsplit_once('-')?;
+    let ver = ver.rsplit_once(':').map_or(ver, |(_, v)| v);
+    let mut parts = ver.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor) = (parts.next()??, parts.next()??);
+    Some((major, minor, parts.next().flatten().unwrap_or(0)))
+}
+
+/// Whether a process named `cecd` (Valve's CEC daemon, `/proc/PID/comm`) runs, under `proc`
+/// (normally `/proc`).
+pub(crate) fn cecd_running(proc: &Path) -> bool {
+    let Ok(dir) = fs::read_dir(proc) else {
+        return false;
+    };
+    dir.filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .any(|e| fs::read(e.path().join("comm")).is_ok_and(|c| c == b"cecd\n"))
+}
+
 /// `nvidia-dp-cecd resume-barrier` (§3.5): connects to the holder as role `B`, sends `W` and
 /// returns when the holder answers, after 2 s, or at once when no holder accepts the connection.
-/// Always 0: the drop-in's `-` prefix aside, a barrier never fails a sleep service.
+/// At once without cecd too, and with a cecd package that replays its wake itself: the barrier
+/// only holds back logind's resume signal for cecd 0.3.0, and with nobody to configure a
+/// re-created node it would only delay the resume (and a Shut Down right after it) by up to the
+/// cap. A cecd whose version can't be read is waited for. Always 0: the drop-in's `-` prefix
+/// aside, a barrier never fails a sleep service.
 pub(crate) fn barrier() -> u8 {
+    if !cecd_running(Path::new(PROC)) {
+        log(Level::Info, format_args!("resume barrier: cecd is not running: not waiting"));
+        return 0;
+    }
+    if let Some((x, y, z)) = cecd_version(Path::new(PACMAN_CONF)).filter(|&v| v >= CECD_REPLAYS_WAKE) {
+        log(Level::Info, format_args!("resume barrier: cecd {x}.{y}.{z} replays its resume wake itself: not waiting"));
+        return 0;
+    }
     let t = Instant::now();
     let mut c = match OneShot::connect(Role::Barrier, &[Msg::Wait], t + CLIENT_WAIT) {
         Ok(c) => c,

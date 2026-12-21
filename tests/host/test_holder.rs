@@ -12,8 +12,8 @@ use std::io;
 use std::iter;
 
 use crate::holder::{
-    is_cec_name, seat_active, version_line, Core, Ms, PortIo, BARRIER_CAP_MS, BARRIER_GRACE_MS, BARRIER_SEAT_MS,
-    BARRIER_UNCONFIGURED_MS, GATE_CAP_MS, ORPHAN_GRACE_MS, TX_BOUND_MS,
+    cecd_running, cecd_version, is_cec_name, seat_active, version_line, Core, Ms, PortIo, BARRIER_CAP_MS, BARRIER_GRACE_MS,
+    BARRIER_SEAT_MS, BARRIER_UNCONFIGURED_MS, GATE_CAP_MS, ORPHAN_GRACE_MS, TX_BOUND_MS,
 };
 use crate::holder_proto::{
     decode, BarrierOutcome, Dir, Frame, Msg, OutBuf, Role, TxStatus, SOCKET_CAP, VERSION_MAJOR, VERSION_MINOR,
@@ -708,6 +708,48 @@ fn died_with_consumer() -> H {
     h.died(1);
     assert_eq!(h.calls(), [OpenNode(1, "/dev/cec0".to_owned()), CloseNode(1), Release(1)]);
     h
+}
+
+#[test]
+fn the_barrier_looks_for_a_process_named_cecd() {
+    let proc = std::env::temp_dir().join(format!("nvdpcec-test-proc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proc);
+    let task = |pid: &str, comm: &[u8]| {
+        std::fs::create_dir_all(proc.join(pid)).unwrap();
+        std::fs::write(proc.join(pid).join("comm"), comm).unwrap();
+    };
+    assert!(!cecd_running(&proc), "no /proc");
+    task("1", b"systemd\n");
+    task("40", b"cecd-helper\n");
+    task("self", b"cecd\n");
+    std::fs::create_dir_all(proc.join("41")).unwrap();
+    assert!(!cecd_running(&proc), "only other names, a non-pid entry and a gone task");
+    task("5017", b"cecd\n");
+    assert!(cecd_running(&proc));
+    std::fs::remove_dir_all(&proc).unwrap();
+}
+
+#[test]
+fn the_barrier_reads_the_cecd_package_version_from_pacmans_database() {
+    let root = std::env::temp_dir().join(format!("nvdpcec-test-pacman-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (conf, local) = (root.join("pacman.conf"), root.join("holo/pacmandb/local"));
+    let pkg = |name: &str| std::fs::create_dir_all(local.join(name)).unwrap();
+    assert_eq!(cecd_version(&conf), None, "no pacman");
+    std::fs::create_dir_all(&local).unwrap();
+    // SteamOS's: DBPath with a trailing slash, after a commented one
+    std::fs::write(&conf, format!("[options]\n#DBPath = /var/lib/pacman/\nDBPath = {}/holo/pacmandb/\n", root.display()))
+        .unwrap();
+    assert_eq!(cecd_version(&conf), None, "no cecd package");
+    pkg("cecd-audio-control-1.2-1");
+    pkg("cecd-git-r12.abc-1");
+    assert_eq!(cecd_version(&conf), None, "other packages");
+    pkg("cecd-0.3.0-2");
+    assert_eq!(cecd_version(&conf), Some((0, 3, 0)));
+    std::fs::remove_dir(local.join("cecd-0.3.0-2")).unwrap();
+    pkg("cecd-1:0.4-1");
+    assert_eq!(cecd_version(&conf), Some((0, 4, 0)), "an epoch, no patch level");
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

@@ -475,8 +475,17 @@ moment. logind sends that signal only after `systemd-suspend.service` (and
 the hibernate variants) finished, so the barrier, an `ExecStartPost=-`
 drop-in (`packaging/90-nvidia-dp-cec.conf`) running `nvidia-dp-cecd
 resume-barrier`, delays it until the re-created nodes are configured. The client
-connects as role `B`, sends `W`, and exits 0 on the answer, after 2 s, or at
-once without a holder. The holder answers:
+waits only for cecd older than 0.4.0: it answers at once when no process
+named `cecd` runs (`/proc/*/comm`), since with nobody to configure a
+re-created node the barrier would only delay the resume, and a Shut Down
+right after it, by up to its cap. It also answers at once when the installed
+`cecd` package (`local/cecd-VERSION-REL` in the pacman database of
+`/etc/pacman.conf`'s `DBPath`, `/usr/lib/holo/pacmandb/` on SteamOS) is 0.4.0
+or newer, which replays the wake itself. It reads that version and never runs
+`cecd`: the barrier runs as root, and any user can start a process named
+`cecd`. A cecd whose version can't be read is waited for. Otherwise the
+client connects as role `B`, sends `W`, and exits 0 on the answer, after 2 s,
+or at once without a holder. The holder answers:
 
 |Case|Answer|
 |---|---|
@@ -502,9 +511,8 @@ reaches; on the rig `SET_CONTROLLED 1` reached the holder 1.2 ms after cecd
 found the node. The holder logs one line per barrier
 with the case and the time waited; the client logs it to the sleep
 service's journal. cecd 0.4.0 replays the wake for a device created shortly
-after the resume, so the barrier then answers at once in the normal case; it
-ships until SteamOS's cecd has that replay and takes nodes whose ACL arrives
-late. The cecd problems users see are in the README's
+after the resume (holo/linux-cec `775266b`), so the client stops waiting once
+SteamOS ships it. The cecd problems users see are in the README's
 [Limits](../README.md#limits).
 
 **cecd's logical address at suspend entry.** cecd 0.3.0 treats a DRM

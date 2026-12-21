@@ -456,10 +456,33 @@ def port_line():
     return next((line for line in lines if line.startswith(KEY)), "")
 
 
-def barrier():
-    """`nvidia-dp-cecd resume-barrier`: (exit code, outcome text, holder's ms, seconds)."""
+class FakeCecd:
+    """A process named `cecd` (a copy of `sleep`) while in the `with` block: the barrier waits
+    only while cecd runs, and the VMs have none."""
+
+    def __enter__(self):
+        d = "/tmp/nvdpcec-fake-cecd"
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "cecd")
+        if not os.path.exists(path):
+            shutil.copy(shutil.which("sleep"), path)
+        self.p = subprocess.Popen([path, "600"])
+        return self
+
+    def __exit__(self, *exc):
+        self.p.kill()
+        self.p.wait()
+
+
+def barrier(cecd=True):
+    """`nvidia-dp-cecd resume-barrier`, with a fake cecd running or not: (exit code, outcome
+    text, holder's ms, seconds)."""
     t = time.monotonic()
-    rc, out = run(BIN, "resume-barrier")
+    if cecd:
+        with FakeCecd():
+            rc, out = run(BIN, "resume-barrier")
+    else:
+        rc, out = run(BIN, "resume-barrier")
     took = time.monotonic() - t
     m = re.search(r"resume barrier: (.*) \(the holder waited (\d+) ms", out)
     return rc, (m.group(1) if m else out.strip()), (int(m.group(2)) if m else None), took
@@ -1245,6 +1268,23 @@ def sc_barrier_cec_ctl_consumer():
     check(outcome == "a new node was not configured within 300 ms", outcome)
 
 
+@scenario("barrier_without_cecd")
+def sc_barrier_without_cecd():
+    """The same consumer as `barrier_cec_ctl_consumer`, but no cecd runs: the barrier answers
+    at once without asking the holder."""
+    node = live(seats=True)
+    d = G.daemon
+    seat(True)
+    playback(node)
+    m = d.mark()
+    freeze()
+    died_and_back(d, m)
+    rc, outcome, waited, took = barrier(cecd=False)
+    info(f"barrier: {outcome}, client {took * 1000:.0f} ms")
+    check(rc == 0 and "resume barrier: cecd is not running: not waiting" in outcome, outcome)
+    check(waited is None and took < 0.2 * SLOW, f"took {took * 1000:.0f} ms")
+
+
 @scenario("barrier_configured")
 def sc_barrier_configured():
     live(seats=True)
@@ -1518,9 +1558,11 @@ def sc_systemd_suspend_barrier():
     j0 = len(journal("systemd-suspend.service"))
     write("/sys/power/pm_test", "freezer")
     try:
-        rc, out = sctl("suspend")
-        check(rc == 0, f"systemctl suspend: {out}")
-        done = wait_for(lambda: "resume barrier:" in journal("systemd-suspend.service")[j0:], 30 * SLOW, 0.2)
+        # cecd running: the drop-in asks the holder.
+        with FakeCecd():
+            rc, out = sctl("suspend")
+            check(rc == 0, f"systemctl suspend: {out}")
+            done = wait_for(lambda: "resume barrier:" in journal("systemd-suspend.service")[j0:], 30 * SLOW, 0.2)
     finally:
         write("/sys/power/pm_test", "none")
     j = journal("systemd-suspend.service")[j0:]
@@ -1529,6 +1571,7 @@ def sc_systemd_suspend_barrier():
     hj = journal(HOLDER_U)
     info(f"{bl}; node {new}")
     check(done, f"no barrier line: {j[-600:]}")
+    check(any("the holder waited" in line for line in bl), f"the holder wasn't asked: {bl}")
     check(new and ctime(new) != c0, "node not re-created")
     check("the serio port died" in hj and "registering again" in hj, "holder log")
     playback(new)

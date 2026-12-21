@@ -58,7 +58,8 @@ Main suite:
 | `r2_peer_not_reading` | a client that sends 8000 `Q` and reads nothing is dropped at the 64 KiB cap; `pulse8-cec` and the daemon are served meanwhile |
 | `libcec` | libcec 8.1.7's `cec-client`: registers and keeps PA 2.0.0.0, `tx 40:8f` answered; a daemon restart goes unnoticed; a freeze ends its connection and it registers again on the re-created node |
 | `status_live` | `nvidia-dp-cecd status`: both version lines with the same build id, the port line |
-| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_configured`, `barrier_not_configured`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of the [resume barrier table](../../docs/development.md#suspend-and-resume), with a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that configures the node (a playback device) and configures the re-created one 50 ms after it appears |
+| `barrier_no_death`, `seat_never_active`, `barrier_no_consumer`, `barrier_configured`, `barrier_not_configured`, `barrier_cap` | `nvidia-dp-cecd resume-barrier` against each row of the [resume barrier table](../../docs/development.md#suspend-and-resume), with a fake `cecd` process (a copy of `sleep`; the barrier waits only while cecd runs), a fake `/run/systemd/seats/seat0` written as logind does (rename from `seat0.XXXXXX`) and a consumer that configures the node (a playback device) and configures the re-created one 50 ms after it appears |
+| `barrier_without_cecd` | the `barrier_cec_ctl_consumer` setup with no `cecd` process: the barrier answers at once, without asking the holder |
 | `barrier_passive_opener` | a process that only opens the node is no consumer (`status`: `idle`); the barrier after a freeze answers "no consumer" |
 | `barrier_cec_ctl_consumer` | `cec-ctl --playback` configures the adapter and exits (`status`: `claimed`); after a freeze the barrier waits for the new node's configuration ("not configured within 300 ms") |
 | `seat_gate_waits` | seat0 lost just before the freeze: no node until it is active again (`waiting-for-seat0`); the barrier answers after 250 ms meanwhile |
@@ -71,7 +72,7 @@ systemd suite:
 | Scenario | Checks |
 |---|---|
 | `systemd_start` | with `serport`/`pulse8-cec` unloaded and `dev.tty.ldisc_autoload=0`: starting the holder unit loads them (`modprobe` without a path), pulls in the daemon after `READY=1`, the node gets its PA, LA 4 and a round trip work through the confined holder; no denial or warning in either unit's journal |
-| `systemd_suspend_barrier` | `systemctl suspend` with `pm_test=freezer`: the port dies and comes back, the barrier drop-in runs in `systemd-suspend.service` and logs its answer |
+| `systemd_suspend_barrier` | `systemctl suspend` with `pm_test=freezer` and a fake `cecd` process: the port dies and comes back, the barrier drop-in runs in `systemd-suspend.service` and logs the holder's answer |
 | `systemd_holder_kill` | `kill -9` of the holder: systemd restarts it, the daemon is stopped (`Requires=`) and started again (`Wants=`), a new node and a round trip |
 | `systemd_exit_codes` | the daemon exiting 2, 3 or 0 is not restarted; 1 is; 4 is, after 2 s and then a longer delay (`RestartSteps=`, systemd ≥ 254) |
 | `systemd_holder_stop` | stopping the holder stops the daemon; both stay stopped, the node goes |
