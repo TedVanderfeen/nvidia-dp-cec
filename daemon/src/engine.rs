@@ -561,39 +561,46 @@ pub(crate) fn adapter_request<R: RmClient, H: Host>(
     };
     let who = Who { pci: g.pci(), display_id };
     let mut aux = g.aux(display_id, host);
+    adapter_record(io, req, host.now_ms());
     match req {
         Request::Enable(on) => {
-            // `ctl` is the state the framework asked for, recorded before the write and kept when
-            // the write fails (an unplugged cable: EIO): the state check ([`tunnel::service`])
-            // rewrites it once the adapter can be reached and doesn't match (the re-arm).
-            // Polling meanwhile fails, which the run of poll errors reports once.
-            io.ctl.enabled = on;
-            io.clock.state_written(host.now_ms());
-            if !on {
-                io.forget_poll_errors();
-            }
             let res = tunnel::apply_control(&mut aux, &io.ctl);
             debug(host, format_args!("{}: tunneling {}", who, if on { "on" } else { "off" }));
-            if !on && io.clock.tx_end() {
-                io.tx_abort = true;
-            }
             res
         }
         Request::MonitorAll(on) => {
-            io.ctl.snoop = on;
-            io.clock.state_written(host.now_ms());
             let res = if io.ctl.enabled { tunnel::apply_control(&mut aux, &io.ctl) } else { Ok(()) };
             debug(host, format_args!("{}: monitor-all {}", who, if on { "on" } else { "off" }));
             res
         }
         Request::LogAddrMask(mask) => {
-            io.ctl.mask = mask;
-            io.clock.state_written(host.now_ms());
             let res = tunnel::set_log_addr_mask(&mut aux, mask);
             debug(host, format_args!("{}: logical address mask {:#06x}", who, mask));
             res
         }
     }
+}
+
+/// The state a request asks for, recorded at `now` without AUX: [`adapter_request`] writes it
+/// next, and for an adapter whose display is gone nothing is written. `ctl` is kept when the
+/// write fails or isn't made: the state check ([`tunnel::service`]) rewrites it once the adapter
+/// can be reached and doesn't match (the re-arm). A disable ends the run of poll errors, and a
+/// pending transmit becomes `tx_abort`.
+pub(crate) fn adapter_record(io: &mut AdapterIo, req: Request, now: u64) {
+    match req {
+        Request::Enable(on) => {
+            io.ctl.enabled = on;
+            if !on {
+                io.forget_poll_errors();
+                if io.clock.tx_end() {
+                    io.tx_abort = true;
+                }
+            }
+        }
+        Request::MonitorAll(on) => io.ctl.snoop = on,
+        Request::LogAddrMask(mask) => io.ctl.mask = mask,
+    }
+    io.clock.state_written(now);
 }
 
 /// The framework's transmit of `msg` (1..=16 bytes) with `attempts` (at least 1 is used) on the

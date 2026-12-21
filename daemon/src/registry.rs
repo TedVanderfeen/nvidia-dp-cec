@@ -50,7 +50,10 @@ use crate::cmd::strerror;
 use crate::discover::{self, name_str, Slot, NAME_LEN, PHYS_ADDR_INVALID};
 use crate::drm;
 use crate::edid;
-use crate::engine::{adapter_release, adapter_request, adapter_transmit, gpu_bits, AdapterIo, DisplayFacts, Request, Signals};
+use crate::engine::{
+    adapter_record, adapter_release, adapter_request, adapter_transmit, gpu_bits, AdapterIo, DisplayFacts, Request,
+    Signals,
+};
 use crate::holder_link::{Event, HolderLink};
 use crate::holder_proto::{Msg, TxStatus};
 use crate::host::{Host, Level, PhysAddr};
@@ -95,17 +98,6 @@ pub(crate) struct Adapter {
 }
 
 impl Adapter {
-    /// The level a failed request or transmit on this adapter is logged at: Debug while its
-    /// display is gone (no valid physical address: AUX to it fails until a scan reports it again
-    /// and the state check re-arms it), Warn otherwise.
-    fn aux_failure_level(&self) -> Level {
-        if self.pa == PHYS_ADDR_INVALID {
-            Level::Debug
-        } else {
-            Level::Warn
-        }
-    }
-
     /// A received CEC message (1..=16 bytes) for the framework: `R`.
     pub(crate) fn received(&self, link: &mut HolderLink, msg: &[u8]) {
         if let Some(h) = self.handle {
@@ -460,15 +452,21 @@ impl Registry {
         self.link.forget(h);
     }
 
-    /// A framework request on entry `i`'s adapter ([`adapter_request`]). A failure is a warning,
-    /// or debug while the display is gone ([`Adapter::aux_failure_level`]).
+    /// A framework request on entry `i`'s adapter ([`adapter_request`]); a failure is a warning.
+    /// While its display is gone (the last scan of its GPU didn't report it) the request is only
+    /// recorded ([`adapter_record`]): AUX to the display fails, and the state check writes it
+    /// once a scan reports the display again.
     fn request<R: RmClient, H: Host>(&mut self, s: &Session<R>, i: usize, req: Request, host: &H) {
         let a = &mut self.adapters[i];
-        if let Err(e) = adapter_request(s, a.gpu, a.display_id, &mut a.io, req, host) {
-            let level = a.aux_failure_level();
-            if host.log_enabled(level) {
-                host.log(level, format_args!("{}: request {req:?} failed: {}", a.name(), strerror(e)));
+        if !a.reported {
+            adapter_record(&mut a.io, req, host.now_ms());
+            if host.log_enabled(Level::Debug) {
+                host.log(Level::Debug, format_args!("{}: request {req:?} recorded: the display is gone", a.name()));
             }
+            return;
+        }
+        if let Err(e) = adapter_request(s, a.gpu, a.display_id, &mut a.io, req, host) {
+            host.log(Level::Warn, format_args!("{}: request {req:?} failed: {}", a.name(), strerror(e)));
         }
     }
 
@@ -496,6 +494,15 @@ impl Registry {
             return;
         }
         a.tx_seq = Some(seq);
+        if !a.reported {
+            // Its display is gone: the transmit fails without AUX, as the write would.
+            a.io.end_tx();
+            if host.log_enabled(Level::Debug) {
+                host.log(Level::Debug, format_args!("{}: transmit {seq} failed: the display is gone", a.name()));
+            }
+            a.tx_done(link, TX_ERROR);
+            return;
+        }
         let mut dropped = None;
         let cancelled = || {
             let why = if link.cancelled(handle, seq) {
@@ -524,10 +531,7 @@ impl Registry {
                 true
             }
             Err(e) => {
-                let level = a.aux_failure_level();
-                if host.log_enabled(level) {
-                    host.log(level, format_args!("{}: transmit {seq} failed: {}", a.name(), strerror(e)));
-                }
+                host.log(Level::Warn, format_args!("{}: transmit {seq} failed: {}", a.name(), strerror(e)));
                 true
             }
         };

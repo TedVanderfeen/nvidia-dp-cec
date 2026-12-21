@@ -5,7 +5,8 @@
 //! a display, with or without its DRM connector and never again for one (R1), naming, physical
 //! address, fresh handles per registration, the GPU index each entry carries, a registration
 //! without a free handle and the holder's `F` retried with one log line (R4), the holder's `A`,
-//! the unregister delay, a full table, and the failure level of a request.
+//! the unregister delay, a full table, and requests and transmits without AUX while a display is
+//! missing.
 
 use std::fs;
 
@@ -255,32 +256,33 @@ fn missing_display_loses_its_phys_addr_and_is_unregistered_after_the_delay() {
 }
 
 #[test]
-fn failing_requests_and_transmits_are_debug_while_the_display_is_missing_and_warnings_otherwise() {
-    // The display-less session fails every request and transmit: the level tells whether the
-    // table counts the display as gone (its physical address invalid).
+fn requests_and_transmits_skip_aux_while_the_display_is_missing() {
+    // The display-less session fails every request and transmit: a warning means it was tried.
     let (mut t, d, e) = registered();
     t.host.debug = true;
-    let on = "NVIDIA DP-1: request Enable(true) failed";
-    let mask = "NVIDIA DP-1: request LogAddrMask(32784) failed";
-    let tx = "NVIDIA DP-1: transmit";
-    let fail_all = |t: &mut Table, seq: u8| {
+    let send_all = |t: &mut Table, seq: u8| {
         t.holder_sends(1, Msg::Enable { on: true });
         t.holder_sends(1, Msg::AckMask { mask: 0x0010 });
         t.holder_sends(1, Msg::Transmit { seq, bcast: false, frame: &[0x40, 0x04] });
     };
-    let levels = |t: &Table| {
-        [on, mask, tx].map(|m| (t.count(Level::Warn, m), t.count(Level::Debug, m)))
-    };
-    fail_all(&mut t, 5);
-    assert_eq!(levels(&t), [(1, 0); 3], "connected");
-    // The scan misses the display: invalid at once.
+    let warnings = |t: &Table| t.host.logs.borrow().iter().filter(|(l, _)| *l == Level::Warn).count();
+    send_all(&mut t, 5);
+    assert_eq!(warnings(&t), 3, "connected: tried and failed");
+    assert_eq!(t.got(), [sent(1, Msg::TxResult { seq: 5, status: TxStatus::Error })]);
+    // The scan misses the display: nothing goes over AUX, the transmit fails at once, and the
+    // requests are kept for the state check.
     t.scan_done(500);
-    fail_all(&mut t, 6);
-    assert_eq!(levels(&t), [(1, 1); 3], "missing");
-    // Back.
+    t.got();
+    send_all(&mut t, 6);
+    assert_eq!(warnings(&t), 3, "missing: not tried");
+    assert_eq!(t.got(), [sent(1, Msg::TxResult { seq: 6, status: TxStatus::Error })]);
+    assert!(t.host.logged(Level::Debug, "NVIDIA DP-1: transmit 6 failed: the display is gone"));
+    assert!(t.host.logged(Level::Debug, "NVIDIA DP-1: request LogAddrMask(32784) recorded: the display is gone"));
+    // Back once a scan reports it.
     assert_eq!(t.seen(0, &d, Some(&e)), Some(1));
-    fail_all(&mut t, 7);
-    assert_eq!(levels(&t), [(2, 1); 3], "back");
+    t.scan_done(1_000);
+    send_all(&mut t, 7);
+    assert_eq!(warnings(&t), 6, "back: tried again");
 }
 
 #[test]

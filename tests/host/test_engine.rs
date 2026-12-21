@@ -734,15 +734,22 @@ fn a_gone_display_is_not_polled_until_a_scan_reports_it_again() {
         r.run_at(at);
     }
     r.run_at(20 + C);
+    // the framework's new mask and a transmit from the holder: recorded and failed, no AUX
+    r.got();
+    r.holder_sends(1, Msg::AckMask { mask: 1 << 8 });
+    r.holder_sends(1, Msg::Transmit { seq: 9, bcast: false, frame: &[0x40, 0x04] });
+    assert_eq!(r.got(), [t(1, 9, TxStatus::Error)]);
     assert_eq!(r.dpcd(TV, |f| f.calls), calls, "no AUX to the gone display");
     assert_eq!(poll_warnings(&r.host), Vec::<String>::new());
     // Back, having lost its state: the hotplug's scan reports it, and the same run polls and
-    // re-arms it.
+    // re-arms it with the state recorded meanwhile.
     r.dpcd(TV, |f| f.set(DP_CEC_TUNNELING_CONTROL, 0));
     r.rm.with(|s| s.gpus[0].displays[0].connected = true);
     r.sig.hotplug(0);
-    r.run_at(C);
+    r.run_at(20 + 2 * C);
     assert!(r.host.logged(Level::Info, "display 0x100: adapter lost its CEC state, re-armed"));
+    assert_eq!(r.dpcd(TV, |f| f.at(DP_CEC_TUNNELING_CONTROL)), DP_CEC_TUNNELING_ENABLE);
+    assert_eq!(r.dpcd(TV, |f| (f.at(DP_CEC_LOGICAL_ADDRESS_MASK), f.at(DP_CEC_LOGICAL_ADDRESS_MASK + 1))), (0, 0x81));
 }
 
 #[test]
