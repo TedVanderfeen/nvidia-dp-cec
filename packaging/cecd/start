@@ -26,7 +26,7 @@ if [ -z "$ours" ]; then
 elif [ -n "$theirs" ] && [ "$theirs" != "$ours" ] &&
 	[ "$(printf '%s\n' "$ours" "$theirs" | sort -V | tail -n 1)" = "$theirs" ]; then
 	run=theirs
-	why="cecd: SteamOS's $theirs, because it is newer than the patched $ours. If updating nvidia-dp-cec doesn't bring a newer patched cecd, please open an issue: $ISSUES"
+	why="cecd: SteamOS's $theirs, because it is newer than the patched $ours. If installing the latest nvidia-dp-cec with --patch-cecd doesn't bring a newer patched cecd, please open an issue: $ISSUES"
 else
 	run=ours
 	why="cecd: patched $ours from nvidia-dp-cec (SteamOS has ${theirs:-none})"

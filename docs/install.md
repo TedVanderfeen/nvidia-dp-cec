@@ -148,7 +148,7 @@ bash install.sh [OPTIONS]
 | `--ref TAG` | Install release `TAG` (e.g. `v0.1.1`) instead of `latest`; with `--from-source`, a tag, branch, or commit (default `main`). |
 | `--archive FILE` | Install from an already-downloaded `nvidia-dp-cec-x86_64.tar.gz` without network access; verifies `FILE.sha256` if present beside it. |
 | `--from-source` | Download source instead of a prebuilt release and build it ([Building from source](#building-from-source)). |
-| `--patch-cecd` | SteamOS, releases only: also install the [patched cecd](#patched-cecd). |
+| `--patch-cecd` | SteamOS, releases only: also install or update the [patched cecd](#patched-cecd) (default: off). |
 | `--no-patch-cecd` | Remove the [patched cecd](#patched-cecd) and go back to SteamOS's. |
 | `--user NAME` | Desktop user for [TV volume](#tv-volume) and the [patched cecd](#patched-cecd) (default: the user invoking the script). |
 | `--probe` | Check kernel modules (`serport`, `pulse8-cec`) and run `nvidia-dp-cecd probe` (read-only; asks for `sudo`) without installing anything. |
@@ -310,7 +310,8 @@ single `nvidia-dp-cecd` binary:
 
 `cecd` is the SteamOS service that turns Steam's HDMI-CEC settings and the TV
 remote's keys into CEC messages. Each `nvidia-dp-cec` release holds a build of
-Valve's `cecd` 0.4.0 with fixes for problems seen with TVs. It is optional:
+Valve's `cecd` 0.4.0 with fixes for problems seen with TVs. It is optional, and
+installed only with `--patch-cecd`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --patch-cecd
@@ -332,11 +333,12 @@ Steam's HDMI-CEC settings and files under `~/.config/cecd/` work as before.
   `/home/.nvidia-dp-cec/cecd/`, and a drop-in for `cecd.service`
   (`/etc/systemd/user/cecd.service.d/90-nvidia-dp-cec.conf`) starts it. An
   entry in `/etc/atomic-update.conf.d/` makes SteamOS updates keep the drop-in.
-- **Updating `nvidia-dp-cec` updates it too**, without the option.
+- **To update it**, pass `--patch-cecd` again when updating `nvidia-dp-cec`.
+  Without the option, the installer leaves the installed one as it is.
 - **SteamOS's `cecd` takes over by itself** when a SteamOS update brings a
   version newer than the patched one, or when the patched one doesn't run on
-  that system. Update `nvidia-dp-cec` then; if the latest release still has an
-  older `cecd`, please
+  that system. Update with `--patch-cecd` then; if the latest release still has
+  an older `cecd`, please
   [open an issue](https://github.com/TedVanderfeen/nvidia-dp-cec/issues).
 - **Which one is in use:** the installer says it at the end, `cecd` logs it when
   it starts (`journalctl --user -u cecd -g '^cecd:'`), and so does the last line

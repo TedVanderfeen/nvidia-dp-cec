@@ -56,9 +56,10 @@
 #   /etc/systemd/user/cecd.service.d that starts it, and an entry in
 #   /etc/atomic-update.conf.d that makes SteamOS updates keep the drop-in;
 #   then it restarts the desktop user's cecd. SteamOS's cecd still starts
-#   when it is newer or the patched one doesn't run (cecd/start). Once
-#   installed, every later install updates it without the option;
-#   --no-patch-cecd removes it and goes back to SteamOS's cecd.
+#   when it is newer or the patched one doesn't run (cecd/start). Without
+#   the option nothing of it is installed or updated, and an installed one
+#   stays as it is; --no-patch-cecd removes it and goes back to SteamOS's
+#   cecd.
 # - Updating in place: each file is replaced by a rename, so none is ever
 #   missing. Then (lib/restart.sh if-changed): when the holder's unit
 #   changed, or the new binary's holder build differs from the running
@@ -364,8 +365,8 @@ UNITS=/etc/systemd/system
 CECD_UNIT=/usr/lib/systemd/user/cecd.service
 CECD_DROPIN=/etc/systemd/user/cecd.service.d/90-nvidia-dp-cec.conf
 CECD_KEEP=/etc/atomic-update.conf.d/nvidia-dp-cec.conf
-# 1: install or update it, 0: remove it, keep: leave what is installed;
-# empty until check_cecd decides
+# 1: install or update it (--patch-cecd), 0: remove it (--no-patch-cecd),
+# empty: leave cecd as it is
 PATCH_CECD=
 UNINSTALL=0
 PROBE=0
@@ -435,26 +436,17 @@ set_layout() {
 	CECD_DIR=$DIR/cecd
 }
 
-# check_cecd: settle PATCH_CECD. Without an option an installed patched cecd
-# is updated, or left alone when this tree has none.
+# check_cecd: stop when --patch-cecd can't work here (a dry run goes on
+# without it)
 check_cecd() {
 	if [ "$LAYOUT" != steamos ]; then
 		[ "$PATCH_CECD" != 1 ] || refuse "--patch-cecd is for SteamOS"
-		PATCH_CECD=keep
+		PATCH_CECD=
 	elif [ "$PATCH_CECD" = 1 ]; then
 		[ -e "$CECD_UNIT" ] || refuse "this system has no cecd ($CECD_UNIT)"
 		if [ ! -x "$SRCDIR/build/cecd/cecd" ]; then
 			refuse "$SRCDIR has no patched cecd: releases have one, make cecd builds one"
-			PATCH_CECD=keep
-		fi
-	elif [ -z "$PATCH_CECD" ]; then
-		PATCH_CECD=keep
-		if [ -e "$CECD_DROPIN" ]; then
-			if [ -x "$SRCDIR/build/cecd/cecd" ]; then
-				PATCH_CECD=1
-			else
-				say "the installed patched cecd stays as it is: a source build has none"
-			fi
+			PATCH_CECD=
 		fi
 	fi
 }
@@ -780,6 +772,8 @@ install_all() {
 		say "$("$STAGE$CECD_DIR/start" --check)"
 	elif [ -x "$CECD_DIR/start" ]; then
 		say "$("$CECD_DIR/start" --check)"
+		[ "$PATCH_CECD" = 1 ] ||
+			say "the installed patched cecd was left as it is: --patch-cecd updates it, --no-patch-cecd removes it"
 	fi
 	finish "installed $NAME $VERSION"
 	[ "$DRY_RUN" = 1 ] || print_checks
