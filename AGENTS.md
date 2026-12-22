@@ -196,6 +196,24 @@ git history. File-level detail:
 10. **Commit every change.** Each completed change (code, docs) is
     committed on its own with a message describing what changed;
     never leave finished work uncommitted.
+11. **Check the CEC specification before implementing a feature.** Before
+    writing code for a new feature, or for a change to which CEC messages are
+    sent, when, in what order, from which address or how one is answered,
+    read what the specification says about it.
+    - The newest version open to the public is HDMI 1.3a, Supplement 1 (CEC).
+      A local, untracked copy with its text and source is in `local/spec/`,
+      if present; never commit it. What is newer (1.4b, and CEC 2.0 in
+      HDMI 2.0) is for HDMI Adopters only: use the kernel's CEC
+      documentation, `include/uapi/linux/cec.h` and `cec-compliance` for it,
+      and say so where 1.3a may be out of date.
+    - Name the sections that apply in the proposal and in the commit message
+      or the patch.
+    - A design outside the specification is not implemented until the user
+      has agreed to it, knowing which rule it breaks, what a device that keeps
+      the rule does with it, and what the gain is. That it works on the test
+      rig's TV is no argument.
+    - For DisplayPort, the same goes for the VESA specification named below
+      (rules 1–3).
 
 ## Working practice
 
@@ -232,7 +250,7 @@ git history. File-level detail:
   - cecd (holo/linux-cec) for what SteamOS's CEC client does with
     `/dev/cecN`.
   - Specs: VESA DisplayPort 1.3 §5.3.3.3.1 (CEC-Tunneling-over-AUX) and the
-    HDMI 1.4b CEC spec.
+    CEC specification (rule 11).
 - Checks (commands and details:
   [`docs/development.md`](docs/development.md#tests)):
   - `pixi run check`: `make` (the daemon, warning-free; also the dead-code
