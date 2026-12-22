@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:23:56 +1000
+Subject: [PATCH] cecd: know when we are the active source
+
+After a wake cecd answered every <Request Active Source> with our address
+until a <Routing Change> or <Set Stream Path> to us, even when another device
+had become the active source since. Only the active source may answer (CEC
+1.3a, 13.2.2). It didn't take itself for active either, though its own
+<Active Source> made it that. The answer now depends on the wake only while
+it lasts, and an <Active Source> we sent makes us active, until another
+device takes over.
+
+The last <Routing Information> names the new source (13.2.2), but cecd
+ignored it: behind a receiver or another switch it didn't know that it was
+selected. It also took any <Routing Change> to another address for the loss
+of the active source, though a switch on another branch doesn't concern us.
+---
+ cecd/src/device.rs | 125 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 102 insertions(+), 23 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index da9b8a4..b726a77 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -61,7 +61,6 @@ pub struct DeviceTask {
+     connection: Connection,
+     path: OwnedObjectPath,
+     log_addr_try: i32,
+-    awaiting_wake: bool,
+     wake: Option<PendingWake>,
+     /// The TV sent something, or a device became the active source, since the
+     /// last wake started: the TV isn't in standby.
+@@ -130,6 +129,7 @@ impl DeviceTask {
+         Opcode::SetStreamPath,
+         Opcode::Standby,
+         Opcode::RoutingChange,
++        Opcode::RoutingInformation,
+         Opcode::RequestActiveSource,
+         Opcode::FeatureAbort,
+         Opcode::ActiveSource,
+@@ -178,7 +178,6 @@ impl DeviceTask {
+             connection,
+             path,
+             log_addr_try: LOG_ADDR_RETRIES,
+-            awaiting_wake: false,
+             wake: None,
+             tv_awake: false,
+             pending_resume_wake,
+@@ -452,7 +451,7 @@ impl DeviceTask {
+             MessageData::Valid(Message::SetStreamPath { address }) => {
+                 let this_address = self.device.lock().await.get_physical_address().await?;
+                 if address == this_address {
+-                    self.awaiting_wake = false;
++                    self.wake = None;
+                     self.set_active(true).await?;
+                     Some((
+                         Message::ActiveSource {
+@@ -486,18 +485,24 @@ impl DeviceTask {
+                     None
+                 }
+             }
+-            MessageData::Valid(Message::RoutingChange { new_address, .. }) => {
++            MessageData::Valid(
++                Message::RoutingChange {
++                    new_address: address,
++                    ..
++                }
++                | Message::RoutingInformation { address },
++            ) => {
+                 let this_address = self.device.lock().await.get_physical_address().await?;
+-                if new_address == this_address {
+-                    self.awaiting_wake = false;
++                if address == this_address {
++                    self.wake = None;
+                     self.set_active(true).await?;
+-                } else {
++                } else if is_deselected(this_address, address) {
+                     self.set_active(false).await?;
+                 }
+                 None
+             }
+             MessageData::Valid(Message::RequestActiveSource)
+-                if self.awaiting_wake || self.active =>
++                if self.wake.is_some() || self.active =>
+             {
+                 let address = self.device.lock().await.get_physical_address().await?;
+                 Some((Message::ActiveSource { address }, LogicalAddress::Broadcast))
+@@ -594,7 +599,6 @@ impl DeviceTask {
+             _ => rounds,
+         };
+         self.tv_awake = false;
+-        self.awaiting_wake = true;
+         self.wake = Some(PendingWake {
+             next: Instant::now(),
+             tries: WAKE_TRIES,
+@@ -610,9 +614,6 @@ impl DeviceTask {
+         let Some(wake) = self.wake.take() else {
+             return Ok(());
+         };
+-        if !self.awaiting_wake {
+-            return Ok(());
+-        }
+         if wake.tries == 0 {
+             if wake.rounds == 0 || self.tv_awake {
+                 info!("TV did not respond to wake immediately");
+@@ -635,17 +636,15 @@ impl DeviceTask {
+             let result = self.device.lock().await.wake(false, false).await;
+             match result {
+                 Ok(()) => (),
+-                Err(Error::Disconnected) => {
+-                    self.awaiting_wake = false;
+-                    result?;
+-                }
++                Err(Error::Disconnected) => result?,
+                 Err(e) => warn!("Failed to wake the TV: {e}"),
+             }
+         }
+         let mut delay = WAKE_DELAY;
++        let mut active = false;
+         let result = self.device.lock().await.set_active_source(None).await;
+         match result {
+-            Ok(()) => (),
++            Ok(()) => active = true,
+             Err(Error::NoLogicalAddress) => {
+                 debug!("Lost logical address. Retrying configuring.");
+                 match self
+@@ -658,7 +657,6 @@ impl DeviceTask {
+                     Ok(connector) => self.connector = connector,
+                     Err(err) => {
+                         if matches!(err.downcast::<Error>(), Ok(Error::Disconnected)) {
+-                            self.awaiting_wake = false;
+                             debug!("Device was disconnected.");
+                             return Err(Error::Disconnected.into());
+                         }
+@@ -666,10 +664,7 @@ impl DeviceTask {
+                 }
+                 delay = Duration::ZERO;
+             }
+-            Err(Error::Disconnected) => {
+-                self.awaiting_wake = false;
+-                result?;
+-            }
++            Err(Error::Disconnected) => result?,
+             Err(e) => warn!("Failed to activate source: {e}"),
+         }
+         self.wake = Some(PendingWake {
+@@ -678,6 +673,10 @@ impl DeviceTask {
+             rounds: wake.rounds,
+             start_over: false,
+         });
++        if active {
++            // Until another device says that it is.
++            self.set_active(true).await?;
++        }
+         Ok(())
+     }
+ 
+@@ -734,7 +733,6 @@ impl DeviceTask {
+             } => {
+                 // Another <Active Source> would turn the TV back on.
+                 self.wake = None;
+-                self.awaiting_wake = false;
+                 let device = self.device.lock().await;
+                 let address = device.get_physical_address().await?;
+                 if force || (self.active && standby_tv) {
+@@ -870,6 +868,18 @@ impl DeviceTask {
+     }
+ }
+ 
++/// Whether a switch that now routes to `route` has turned away from `address`:
++/// `address` is below that switch, but not on the new route. The TV is the
++/// switch of the routes `N.0.0.0`; a switch elsewhere changes nothing for us.
++fn is_deselected(address: PhysicalAddress, route: PhysicalAddress) -> bool {
++    if route.is_root() {
++        return !address.is_root();
++    }
++    let (address, route) = (u32::from(u16::from(address)), u32::from(u16::from(route)));
++    let port = route.trailing_zeros() / 4 * 4;
++    address >> port != route >> port && address >> (port + 4) == route >> (port + 4)
++}
++
+ impl DrmConnector {
+     pub async fn from_drm_path(path: impl AsRef<Path>) -> Result<Option<DrmConnector>> {
+         let path = path.as_ref();
+@@ -2843,6 +2853,75 @@ mod test {
+         assert_eq!(count(&sent, Opcode::SetOsdName), 1);
+     }
+ 
++    async fn answers_request_active_source(test: &DBusTest<'_>) -> bool {
++        while rx_message(&test.dev).await.is_some() {}
++        tx_message(&test.dev, Message::RequestActiveSource, LogicalAddress::Tv).await;
++        matches!(
++            rx_message(&test.dev).await,
++            Some((Message::ActiveSource { .. }, LogicalAddress::Broadcast))
++        )
++    }
++
++    #[tokio::test]
++    async fn test_active_after_a_wake_until_another_device_is() {
++        let test = setup_basic_test().await.unwrap();
++        test.system.lock().await.config.request_active_source = false;
++        send_system_message(&test, WAKE).await;
++        sent_within(&test, Duration::from_millis(2500)).await;
++        // The wake is over, and nobody else said it was the source.
++        assert!(answers_request_active_source(&test).await);
++
++        tx_message(
++            &test.dev,
++            Message::ActiveSource {
++                address: PhysicalAddress::from(0x2000),
++            },
++            LogicalAddress::PlaybackDevice2,
++        )
++        .await;
++        assert!(!answers_request_active_source(&test).await);
++    }
++
++    #[tokio::test]
++    async fn test_routing_information() {
++        let test = setup_basic_test().await.unwrap();
++        for (address, active) in [(0x2000, false), (0x1000, true), (0x2100, true)] {
++            tx_message(
++                &test.dev,
++                Message::RoutingInformation {
++                    address: PhysicalAddress::from(address),
++                },
++                LogicalAddress::Tv,
++            )
++            .await;
++            assert_eq!(answers_request_active_source(&test).await, active);
++        }
++    }
++
++    #[test]
++    fn test_is_deselected() {
++        for (address, route, deselected) in [
++            (0x1000, 0x2000, true),
++            (0x1000, 0x0000, true),
++            (0x1210, 0x2000, true),
++            (0x1210, 0x1100, true),
++            (0x1210, 0x1220, true),
++            // On the way to us: the switch there says where it goes.
++            (0x1210, 0x1000, false),
++            (0x1210, 0x1200, false),
++            (0x1210, 0x1210, false),
++            // Another branch.
++            (0x1000, 0x2100, false),
++            (0x1210, 0x1310, false),
++        ] {
++            assert_eq!(
++                is_deselected(address.into(), route.into()),
++                deselected,
++                "{address:04x} {route:04x}"
++            );
++        }
++    }
++
+     #[tokio::test]
+     async fn test_stream_path_to_us_ends_a_wake() {
+         let test = setup_basic_test().await.unwrap();

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:24:16 +1000
+Subject: [PATCH] cecd: say <Inactive Source> only as the active source
+
+When the system went to sleep, or on a Standby call, cecd told the TV
+<Inactive Source> even while the TV showed another device. That message is
+for the currently active source (CEC 1.3a, 13.2.2 and Table 8), and the TV
+may answer it by going to another input or its tuner. cecd says nothing now
+unless it is the active source. A forced standby still turns the TV off.
+---
+ cecd/src/device.rs | 14 +++-----------
+ cecd/src/system.rs | 20 +++++++++++++++-----
+ 2 files changed, 18 insertions(+), 16 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index b726a77..58ae7e6 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -734,10 +734,10 @@ impl DeviceTask {
+                 // Another <Active Source> would turn the TV back on.
+                 self.wake = None;
+                 let device = self.device.lock().await;
+-                let address = device.get_physical_address().await?;
+                 if force || (self.active && standby_tv) {
+                     device.standby(LogicalAddress::Tv).await?;
+-                } else {
++                } else if self.active {
++                    let address = device.get_physical_address().await?;
+                     device
+                         .tx_message(&Message::InactiveSource { address }, LogicalAddress::Tv)
+                         .await?;
+@@ -1354,15 +1354,7 @@ mod test {
+             .await
+             .unwrap();
+         }
+-        assert_eq!(
+-            rx_message(&test.dev).await.unwrap(),
+-            (
+-                Message::InactiveSource {
+-                    address: PhysicalAddress::from(0x1000)
+-                },
+-                LogicalAddress::Tv
+-            )
+-        );
++        // The TV shows another device.
+         assert!(rx_message(&test.dev).await.is_none());
+     }
+ 
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index fd76059..9d49d33 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -791,7 +791,9 @@ mod test {
+     use tokio::time::sleep;
+     use zbus::{OwnedObjectPath, fdo, interface};
+ 
+-    use crate::testing::{DBusTest, rx_message, setup_basic_test, setup_dbus_test, wait_timeout};
++    use crate::testing::{
++        DBusTest, rx_message, setup_basic_test, setup_dbus_test, tx_message, wait_timeout,
++    };
+ 
+     #[derive(Debug, PartialEq)]
+     struct RemoteMessage {
+@@ -899,6 +901,15 @@ mod test {
+     #[tokio::test]
+     async fn test_sleep_waits_for_the_standby() {
+         let test = setup_basic_test().await.unwrap();
++        tx_message(
++            &test.dev,
++            Message::SetStreamPath {
++                address: PhysicalAddress::from(0x1000),
++            },
++            LogicalAddress::Tv,
++        )
++        .await;
++        while rx_message(&test.dev).await.is_some() {}
+         test.system.lock().await.config.suspend_tv = true;
+         let (logind, held) = setup_sleep_test(&test).await;
+         assert!(!released(&held));
+@@ -912,11 +923,10 @@ mod test {
+         }
+         sleep(Duration::from_millis(100)).await;
+         assert!(released(&held));
+-        // Not the active source here, so no <Standby>.
+-        assert!(matches!(
++        assert_eq!(
+             rx_message(&test.dev).await,
+-            Some((Message::InactiveSource { .. }, LogicalAddress::Tv))
+-        ));
++            Some((Message::Standby, LogicalAddress::Tv))
++        );
+     }
+ 
+     #[tokio::test]

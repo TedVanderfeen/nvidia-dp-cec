@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:25:53 +1000
+Subject: [PATCH] linux-cec: say what kind of device we are in <Report
+ Features>
+
+set_logical_addresses() left all_device_types at 0. The kernel puts it into
+the <Report Features> it sends with every new logical address, as CEC 2.0,
+so other devices heard of a device that is of no type at all.
+---
+ linux-cec/src/device.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/linux-cec/src/device.rs b/linux-cec/src/device.rs
+index a5f7c19..38ba097 100644
+--- a/linux-cec/src/device.rs
++++ b/linux-cec/src/device.rs
+@@ -585,6 +585,7 @@ impl Device {
+             } else {
+                 self.internal_log_addrs.primary_device_type[index] = 0xFF;
+             }
++            self.internal_log_addrs.all_device_types[index] = (*log_addr).all_device_types().bits();
+         }
+ 
+         if !log_addrs.is_empty() && self.internal_log_addrs.num_log_addrs > 0 {

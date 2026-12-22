@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:25:53 +1000
+Subject: [PATCH] cecd: refuse only the messages that may be refused
+
+cecd sent <Feature Abort> where CEC 1.3a doesn't allow it:
+
+- for a <Report Audio Status> or <Report Power Status> that came after the
+  1 s it waits for a reply. A device that asks must not refuse the answer
+  (Table 25): the TV learns that we don't support it. A TCL takes 1.16 s at
+  times after a wake.
+- for a broadcast <Standby> when the system can't sleep (12.3).
+- for a message from address 15, a device without an address. That refusal
+  goes to address 15, which is a broadcast.
+
+Messages from address 15 are ignored now, key presses among them, except
+those that 12.2 allows: routing messages, <Standby> and those that ask for a
+broadcast answer.
+---
+ cecd/src/device.rs | 122 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 112 insertions(+), 10 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 58ae7e6..a1ed887 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -407,14 +407,6 @@ impl DeviceTask {
+             "Got message from {initiator} ({:x}) to {destination} ({:x}): {:?}",
+             initiator as u8, destination as u8, envelope.message
+         );
+-        if initiator == LogicalAddress::Tv
+-            || matches!(
+-                envelope.message,
+-                MessageData::Valid(Message::ActiveSource { .. })
+-            )
+-        {
+-            self.tv_awake = true;
+-        }
+         self.interface
+             .received_message(
+                 initiator.into(),
+@@ -423,6 +415,30 @@ impl DeviceTask {
+                 envelope.message.to_bytes().as_ref(),
+             )
+             .await?;
++        // CEC 1.3a, 12.2: a device without an address can only announce a route,
++        // ask for a broadcast answer or put us in standby.
++        if initiator == LogicalAddress::Unregistered
++            && !matches!(
++                envelope.message,
++                MessageData::Valid(
++                    Message::RoutingChange { .. }
++                        | Message::RoutingInformation { .. }
++                        | Message::SetStreamPath { .. }
++                        | Message::RequestActiveSource
++                        | Message::Standby
++                )
++            )
++        {
++            return Ok(());
++        }
++        if initiator == LogicalAddress::Tv
++            || matches!(
++                envelope.message,
++                MessageData::Valid(Message::ActiveSource { .. })
++            )
++        {
++            self.tv_awake = true;
++        }
+ 
+         let reply = match envelope.message {
+             MessageData::Valid(Message::GiveDevicePowerStatus) => Some((
+@@ -538,6 +554,14 @@ impl DeviceTask {
+                 let opcode = envelope.message.opcode();
+                 if let Some(handler) = self.system.get_message_handler(opcode).await {
+                     handler.handle(&self.path, opcode, &envelope).await
++                } else if matches!(
++                    envelope.message,
++                    MessageData::Valid(
++                        Message::ReportAudioStatus { .. } | Message::ReportPowerStatus { .. }
++                    )
++                ) {
++                    // The answer to a question of ours, after we stopped waiting.
++                    None
+                 } else {
+                     Some((
+                         Message::FeatureAbort {
+@@ -551,7 +575,13 @@ impl DeviceTask {
+             _ => None,
+         };
+ 
+-        if let Some((reply, address)) = reply {
++        // A broadcast message is never refused (CEC 1.3a, 12.3), and a refusal to a
++        // device without an address would go to every device.
++        let refusable =
++            destination != LogicalAddress::Broadcast && initiator != LogicalAddress::Unregistered;
++        if let Some((reply, address)) = reply
++            && (refusable || !matches!(reply, Message::FeatureAbort { .. }))
++        {
+             for i in 0..REPLY_RETRIES {
+                 let Err(err) = self.device.lock().await.tx_message(&reply, address).await else {
+                     break;
+@@ -1230,7 +1260,7 @@ mod test {
+     use input_linux::{EventKind, Key, KeyEvent, KeyState};
+     use linux_cec::device::Capabilities;
+     use linux_cec::message::Opcode;
+-    use linux_cec::operand::PrimaryDeviceType;
++    use linux_cec::operand::{AudioStatus, PrimaryDeviceType};
+     use linux_cec::{LogicalAddressType, PhysicalAddress};
+     use std::iter::repeat_n;
+     use std::num::ParseIntError;
+@@ -1452,6 +1482,78 @@ mod test {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn test_late_answers_are_not_aborted() {
++        let test = setup_basic_test().await.unwrap();
++        for answer in [
++            Message::ReportAudioStatus {
++                status: AudioStatus::new().with_volume(17),
++            },
++            Message::ReportPowerStatus {
++                status: PowerStatus::On,
++            },
++        ] {
++            tx_message(&test.dev, answer, LogicalAddress::Tv).await;
++            assert_eq!(rx_message(&test.dev).await, None);
++        }
++    }
++
++    #[tokio::test]
++    async fn test_unregistered_initiator() {
++        let test = setup_basic_test().await.unwrap();
++        for ignored in [
++            Message::RecordOff {},
++            Message::GiveDevicePowerStatus {},
++            Message::ActiveSource {
++                address: PhysicalAddress::from(0x1000),
++            },
++            Message::RequestActiveSource,
++            // Not allowed to put us in standby by default.
++            Message::Standby,
++        ] {
++            tx_message(&test.dev, ignored, LogicalAddress::Unregistered).await;
++            assert_eq!(rx_message(&test.dev).await, None);
++        }
++
++        let path = Message::SetStreamPath {
++            address: PhysicalAddress::from(0x1000),
++        };
++        tx_message(&test.dev, path, LogicalAddress::Unregistered).await;
++        assert!(matches!(
++            rx_message(&test.dev).await,
++            Some((Message::ActiveSource { .. }, LogicalAddress::Broadcast))
++        ));
++    }
++
++    #[tokio::test]
++    async fn test_failed_standby() {
++        // The test bus has no logind, so every suspend fails.
++        let test = setup_basic_test().await.unwrap();
++        test.system.lock().await.config.allow_standby = true;
++        tx_message(&test.dev, Message::Standby, LogicalAddress::Tv).await;
++        assert_eq!(
++            rx_message(&test.dev).await,
++            Some((
++                Message::FeatureAbort {
++                    opcode: Opcode::Standby as u8,
++                    abort_reason: AbortReason::IncorrectMode,
++                },
++                LogicalAddress::Tv
++            ))
++        );
++
++        tx_message(&test.dev, Message::Standby, LogicalAddress::Unregistered).await;
++        assert_eq!(rx_message(&test.dev).await, None);
++
++        // From our own address, as the test device does it, to all.
++        test.dev
++            .lock()
++            .await
++            .queue_rx_message(Message::Standby, LogicalAddress::Broadcast)
++            .await;
++        assert_eq!(rx_message(&test.dev).await, None);
++    }
++
+     #[tokio::test]
+     async fn test_abort_no_abort() {
+         let test = setup_basic_test().await.unwrap();

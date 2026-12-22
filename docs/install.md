@@ -324,6 +324,10 @@ What it changes:
 - After a resume, the TV is woken first, and again if it doesn't answer.
 - When the PC goes to sleep, it waits until the TV's standby message is sent.
 - The TV is told the PC's name when it comes up, so its input list shows it.
+- The PC says that it is the active source, or no longer is, only when that is
+  true, also behind a receiver or an HDMI switch with CEC. So it doesn't
+  interfere when the TV shows another device.
+- `cecd` keeps closer to the CEC specification in what it answers and refuses.
 - `cecd` keeps working after a burst of system messages, and stops using CPU
   time after a short key press.
 
