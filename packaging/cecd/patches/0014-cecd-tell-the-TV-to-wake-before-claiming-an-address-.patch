@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:32:35 +1000
+Subject: [PATCH] cecd: tell the TV to wake before claiming an address after a
+ resume
+
+A CEC device that is re-created during a resume first claims a logical
+address, and the kernel announces it with <Report Features> and <Report
+Physical Address>. <Image View On> waited behind that for about half a second
+on a Pulse-Eight type adapter.
+
+The kernel accepts <Image View On> to the TV from the unregistered address
+while logical addresses are requested but there is no physical address. A new
+device now sends it that way before anything else, when the system resumes
+from a sleep, wake_tv is on and the physical address is ours to set. The
+device is then set up as before and the whole wake follows, so an early
+message the TV refuses or never gets costs nothing but its time on the bus.
+
+A device that appears while the system is still on its way to sleep must not
+turn the TV back on, so the early wake also needs the system to have been
+suspended since PrepareForSleep(true): CLOCK_BOOTTIME has moved ahead of
+CLOCK_MONOTONIC.
+---
+ cecd/src/device.rs             | 113 +++++++++++++++++++++++++++++++++
+ cecd/src/system.rs             |  84 ++++++++++++++++++++++++
+ cecd/src/testing/mod.rs        |  28 +++++++-
+ linux-cec/src/async_support.rs |   8 +++
+ linux-cec/src/device.rs        |  34 +++++++++-
+ 5 files changed, 263 insertions(+), 4 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index da9b8a4..5619cdd 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -158,6 +158,7 @@ impl DeviceTask {
+         let resuming;
+         {
+             let mut system = system.lock().await;
++            system.early_wake(&device).await;
+             connector = system.configure_dev(device.clone(), None).await?;
+             pending_resume_wake = system.take_resume_wake();
+             resuming = system.standby();
+@@ -2901,6 +2902,118 @@ mod test {
+         assert_eq!(count(&rest, Opcode::GiveSystemAudioModeStatus), 1);
+     }
+ 
++    /// A new device with physical address 1.0.0.0 while `system` is as `setup` leaves it:
++    /// how many early wakes it sent, and the device.
++    async fn early_wakes(
++        caps: Capabilities,
++        setup: impl FnOnce(&mut crate::system::System),
++    ) -> (usize, DBusTest<'static>, ArcDevice) {
++        let test = setup_basic_test().await.unwrap();
++        let dev = {
++            let mut system = test.system.lock().await;
++            system.config.wake_tv = true;
++            system.config.physical_address = Some(PhysicalAddress::from(0x1000));
++            setup(&mut system);
++            system.find_dev("/dev/zero").await.unwrap()
++        };
++        let arc_dev = dev.device.clone();
++        {
++            let mut dev = arc_dev.lock().await;
++            dev.set_caps(caps);
++            dev.set_phys_addr(PhysicalAddress::from(0x1000)).await;
++        }
++        dev.register(test.connection.clone(), test.system.clone())
++            .await
++            .unwrap();
++        let count = arc_dev.lock().await.early_wake_count().await;
++        (count, test, arc_dev)
++    }
++
++    const EARLY_WAKE_CAPS: Capabilities = Capabilities::PHYS_ADDR
++        .union(Capabilities::LOG_ADDRS)
++        .union(Capabilities::TRANSMIT);
++
++    #[tokio::test]
++    async fn test_early_wake_comes_before_the_whole_one() {
++        let (count, test, dev) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.set_standby_for_test(true);
++            system.set_slept_for_test(true);
++        })
++        .await;
++        assert_eq!(count, 1);
++        {
++            let dev = dev.lock().await;
++            assert!(dev.get_physical_address().await.unwrap().is_valid());
++            assert_eq!(
++                dev.get_logical_addresses().await.unwrap(),
++                [LogicalAddress::PlaybackDevice1]
++            );
++        }
++        assert_eq!(rx_message(&dev).await, None);
++
++        test.system.lock().await.channel.send(RESUME_WAKE).unwrap();
++        for opcode in [Opcode::ImageViewOn, Opcode::ActiveSource] {
++            let (message, _) = rx_message(&dev).await.unwrap();
++            assert_eq!(message.opcode(), opcode);
++        }
++        assert_eq!(dev.lock().await.early_wake_count().await, 1);
++    }
++
++    #[tokio::test]
++    async fn test_early_wake_after_logind_reported_the_resume() {
++        let (count, _test, _dev) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.set_resume_wake_deadline_for_test(Some(
++                std::time::Instant::now() + Duration::from_secs(5),
++            ));
++            system.set_slept_for_test(true);
++        })
++        .await;
++        assert_eq!(count, 1);
++    }
++
++    #[tokio::test]
++    async fn test_no_early_wake() {
++        // On its way to sleep: it would turn the TV back on.
++        let (count, ..) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.set_standby_for_test(true);
++            system.set_slept_for_test(false);
++        })
++        .await;
++        assert_eq!(count, 0, "not asleep yet");
++
++        let (count, ..) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.set_slept_for_test(true);
++        })
++        .await;
++        assert_eq!(count, 0, "a new device long after the resume");
++
++        let (count, ..) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.set_resume_wake_deadline_for_test(Some(std::time::Instant::now()));
++            system.set_slept_for_test(true);
++        })
++        .await;
++        assert_eq!(count, 0, "a resume wake nobody took");
++
++        let (count, ..) = early_wakes(EARLY_WAKE_CAPS, |system| {
++            system.config.wake_tv = false;
++            system.set_standby_for_test(true);
++            system.set_slept_for_test(true);
++        })
++        .await;
++        assert_eq!(count, 0, "wake_tv is off");
++
++        // The driver sets the physical address, as on AMD.
++        let (count, _test, dev) =
++            early_wakes(Capabilities::LOG_ADDRS | Capabilities::TRANSMIT, |system| {
++                system.set_standby_for_test(true);
++                system.set_slept_for_test(true);
++            })
++            .await;
++        assert_eq!(count, 0, "not our physical address");
++        let addresses = dev.lock().await.get_logical_addresses().await.unwrap();
++        assert_eq!(addresses.len(), 1);
++    }
++
+     #[tokio::test]
+     async fn test_wake_from_standby_deferred() {
+         let test = setup_basic_test().await.unwrap();
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index fd76059..6c05176 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -36,10 +36,34 @@ use crate::device::DrmConnector;
+ use crate::message_handler::{MessageHandler, MessageHandlerTask};
+ 
+ const RESUME_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
++/// The system slept if it was suspended for longer than this since
++/// `PrepareForSleep(true)`.
++const SLEPT: Duration = Duration::from_millis(500);
+ /// How long the system's sleep waits for the TV's standby to be sent, at most.
+ /// logind itself waits 5 s by default.
+ const STANDBY_TIMEOUT: Duration = Duration::from_secs(3);
+ 
++#[cfg(test)]
++thread_local! {
++    static SUSPENDED_FOR_TEST: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
++}
++
++/// How long the system has been suspended since it booted.
++#[cfg(not(test))]
++fn time_suspended() -> Duration {
++    use nix::time::{ClockId, clock_gettime};
++
++    let now = |clock| clock_gettime(clock).map_or(Duration::ZERO, Duration::from);
++    // In this order a delay between the two makes it less, not more.
++    let boot = now(ClockId::CLOCK_BOOTTIME);
++    boot.saturating_sub(now(ClockId::CLOCK_MONOTONIC))
++}
++
++#[cfg(test)]
++fn time_suspended() -> Duration {
++    SUSPENDED_FOR_TEST.get()
++}
++
+ #[derive(Debug)]
+ pub(crate) struct System {
+     osd_name: String,
+@@ -53,6 +77,8 @@ pub(crate) struct System {
+     token: CancellationToken,
+     devs: HashMap<PathBuf, CancellationToken>,
+     standby: bool,
++    /// [`time_suspended`] at the last `PrepareForSleep(true)`.
++    suspended_before: Duration,
+     resume_wake_deadline: Option<Instant>,
+ 
+     message_handlers: HashMap<u8, MessageHandlerHandle>,
+@@ -225,6 +251,7 @@ impl System {
+             channel,
+             config_path,
+             standby: false,
++            suspended_before: time_suspended(),
+             resume_wake_deadline: None,
+             message_handlers: HashMap::new(),
+         })
+@@ -439,6 +466,55 @@ impl System {
+         let _ = self.channel.send(message);
+     }
+ 
++    /// Tells the TV to turn on from a new device while the system resumes,
++    /// before [`System::configure_dev`]: claiming a logical address, and the
++    /// broadcasts the kernel sends after it, take half a second. The kernel
++    /// only allows this while logical addresses are requested but there is no
++    /// physical address, so it needs a device whose physical address is ours to
++    /// set. Whatever comes of it, the device is left as it was and the wake
++    /// that follows the claim sends everything again.
++    pub(crate) async fn early_wake(&self, device: &ArcDevice) {
++        let resuming = self.standby
++            || self
++                .resume_wake_deadline
++                .is_some_and(|deadline| Instant::now() < deadline);
++        // Before the system slept, this would turn the TV back on.
++        let slept = time_suspended().saturating_sub(self.suspended_before) > SLEPT;
++        if !(self.config.wake_tv && resuming && slept) {
++            return;
++        }
++        match self.try_early_wake(device).await {
++            Ok(true) => debug!("Sent the TV an early wake"),
++            Ok(false) => debug!("No early wake with this device"),
++            Err(e) => info!("Early wake failed: {e}"),
++        }
++    }
++
++    async fn try_early_wake(&self, device: &ArcDevice) -> linux_cec::Result<bool> {
++        let device = device.lock().await;
++        let needed = Capabilities::PHYS_ADDR | Capabilities::LOG_ADDRS | Capabilities::TRANSMIT;
++        if !device.get_capabilities().await?.contains(needed)
++            || !device.get_logical_addresses().await?.is_empty()
++        {
++            return Ok(false);
++        }
++        let physical_address = device.get_physical_address().await?;
++        device.set_initiator_mode(InitiatorMode::Enabled).await?;
++        device
++            .set_physical_address(PhysicalAddress::default())
++            .await?;
++        let sent = match device
++            .set_logical_address(self.config.logical_address)
++            .await
++        {
++            Ok(()) => device.wake_unregistered().await,
++            Err(e) => Err(e),
++        };
++        let cleared = device.clear_logical_addresses().await;
++        device.set_physical_address(physical_address).await?;
++        cleared.and(sent).map(|()| true)
++    }
++
+     fn prepare_for_resume(&mut self) -> bool {
+         self.standby = false;
+         let wake_tv = self.config.wake_tv;
+@@ -464,6 +540,13 @@ impl System {
+         self.standby = standby;
+     }
+ 
++    /// As if the system had slept since `PrepareForSleep(true)`, or not.
++    #[cfg(test)]
++    pub(crate) fn set_slept_for_test(&mut self, slept: bool) {
++        SUSPENDED_FOR_TEST.set(if slept { SLEPT * 2 } else { Duration::ZERO });
++        self.suspended_before = Duration::ZERO;
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_resume_wake_deadline_for_test(&mut self, deadline: Option<Instant>) {
+         self.resume_wake_deadline = deadline;
+@@ -604,6 +687,7 @@ impl SystemHandle {
+                     .await;
+ 
+                 system.standby = true;
++                system.suspended_before = time_suspended();
+ 
+                 // The system sleeps as soon as the lock is released: keep it
+                 // until every device has sent its message.
+diff --git a/cecd/src/testing/mod.rs b/cecd/src/testing/mod.rs
+index 213fd7d..0b0dd89 100644
+--- a/cecd/src/testing/mod.rs
++++ b/cecd/src/testing/mod.rs
+@@ -57,6 +57,9 @@ struct DeviceState {
+     rx_empty: Vec<Arc<Notify>>,
+     sequence: u32,
+     wake_count: usize,
++    /// Logical addresses are requested, but there is no physical address.
++    unconfigured: bool,
++    early_wake_count: usize,
+ }
+ 
+ #[derive(Debug)]
+@@ -102,6 +105,8 @@ impl AsyncDevice {
+                 rx_empty: Vec::new(),
+                 sequence: 1,
+                 wake_count: 0,
++                unconfigured: false,
++                early_wake_count: 0,
+             }),
+         })
+     }
+@@ -237,11 +242,13 @@ impl AsyncDevice {
+             if !state.log_addrs.is_empty() {
+                 return Err(Error::InvalidData);
+             }
+-            if !state.phys_addr.is_valid() {
+-                return Err(Error::InvalidData);
+-            }
+         }
+         let mut state = self.state.write().await;
++        if !state.phys_addr.is_valid() {
++            // The kernel claims them once there is a physical address.
++            state.unconfigured = true;
++            return Ok(());
++        }
+         if self.force_unregistered {
+             state.log_addrs = vec![LogicalAddress::Unregistered];
+         } else {
+@@ -274,6 +281,7 @@ impl AsyncDevice {
+         }
+         let mut state = self.state.write().await;
+         state.log_addrs.clear();
++        state.unconfigured = false;
+         for poller in state.pollers.iter() {
+             poller.send(PollStatus::GotEvent).await.unwrap();
+         }
+@@ -393,6 +401,20 @@ impl AsyncDevice {
+         Ok(())
+     }
+ 
++    pub async fn wake_unregistered(&self) -> Result<()> {
++        let mut state = self.state.write().await;
++        // What the kernel's CEC_TRANSMIT accepts it with.
++        if !state.unconfigured || state.phys_addr.is_valid() {
++            return Err(Error::NoLogicalAddress);
++        }
++        state.early_wake_count += 1;
++        Ok(())
++    }
++
++    pub(crate) async fn early_wake_count(&self) -> usize {
++        self.state.read().await.early_wake_count
++    }
++
+     pub(crate) async fn wake_count(&self) -> usize {
+         self.state.read().await.wake_count
+     }
+diff --git a/linux-cec/src/async_support.rs b/linux-cec/src/async_support.rs
+index 6a037ae..f2ad3d2 100644
+--- a/linux-cec/src/async_support.rs
++++ b/linux-cec/src/async_support.rs
+@@ -80,6 +80,7 @@ enum DeviceCommand {
+     GetConnectorInfo(ResultChannel<ConnectorInfo>),
+     SetActiveSource(Option<PhysicalAddress>, ResultChannel<()>),
+     Wake(bool, bool, ResultChannel<()>),
++    WakeUnregistered(ResultChannel<()>),
+     Standby(LogicalAddress, ResultChannel<()>),
+     PressUserControl(UiCommand, LogicalAddress, ResultChannel<()>),
+     ReleaseUserControl(LogicalAddress, ResultChannel<()>),
+@@ -258,6 +259,10 @@ impl AsyncDevice {
+         relay! { self, Wake => set_active, text_view }
+     }
+ 
++    pub async fn wake_unregistered(&self) -> Result<()> {
++        relay! { self, WakeUnregistered }
++    }
++
+     pub async fn standby(&self, target: LogicalAddress) -> Result<()> {
+         relay! { self, Standby => target }
+     }
+@@ -416,6 +421,9 @@ impl DeviceThread {
+                 DeviceCommand::Wake(set_active, text_view, tx) => {
+                     let _ = tx.send(self.device.wake(set_active, text_view));
+                 }
++                DeviceCommand::WakeUnregistered(tx) => {
++                    let _ = tx.send(self.device.wake_unregistered());
++                }
+                 DeviceCommand::Standby(target, tx) => {
+                     let _ = tx.send(self.device.standby(target));
+                 }
+diff --git a/linux-cec/src/device.rs b/linux-cec/src/device.rs
+index a5f7c19..2a04a56 100644
+--- a/linux-cec/src/device.rs
++++ b/linux-cec/src/device.rs
+@@ -710,7 +710,24 @@ impl Device {
+         reply: Opcode,
+         timeout: Timeout,
+     ) -> Result<Envelope> {
+-        let mut raw_message = cec_msg::new(self.tx_logical_address.into(), destination.into());
++        self.tx_rx_message_from(
++            self.tx_logical_address,
++            message,
++            destination,
++            reply,
++            timeout,
++        )
++    }
++
++    fn tx_rx_message_from(
++        &self,
++        initiator: LogicalAddress,
++        message: &Message,
++        destination: LogicalAddress,
++        reply: Opcode,
++        timeout: Timeout,
++    ) -> Result<Envelope> {
++        let mut raw_message = cec_msg::new(initiator.into(), destination.into());
+         let bytes = message.to_bytes();
+         let len = usize::min(bytes.len(), 15) + 1;
+         raw_message.len = len.try_into().unwrap();
+@@ -912,6 +929,21 @@ impl Device {
+         Ok(())
+     }
+ 
++    /// Tell the TV to turn on before a logical address is claimed, from
++    /// [`LogicalAddress::Unregistered`]. The kernel only allows it while logical addresses
++    /// are set but the physical address is invalid, and not for devices that need the
++    /// hotplug signal to transmit. Once there is a logical address, use [`Device::wake`].
++    pub fn wake_unregistered(&self) -> Result<()> {
++        self.tx_rx_message_from(
++            LogicalAddress::Unregistered,
++            &Message::ImageViewOn {},
++            LogicalAddress::Tv,
++            Opcode::FeatureAbort,
++            Timeout::NONE,
++        )?;
++        Ok(())
++    }
++
+     /// Tell a device with the given [`LogicalAddress`] to enter standby mode.
+     pub fn standby(&self, target: LogicalAddress) -> Result<()> {
+         let standby = Message::Standby {};
