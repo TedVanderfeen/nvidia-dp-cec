@@ -2,8 +2,9 @@
 # A release (docs/development.md, "Releases"): a pushed tag vX.Y.Z runs the
 # host tests, builds make dist (which clones, tests and builds the patched
 # cecd too) and publishes its three files as the release of that tag (a
-# prerelease for a tag with a suffix, vX.Y.Z-…), with a build provenance
-# attestation while the repository is public. Run by hand
+# prerelease for a tag with a suffix, vX.Y.Z-…), with the vX.Y.Z section of
+# CHANGELOG.md as its notes and a build provenance attestation while the
+# repository is public. Run by hand
 # (workflow_dispatch), it builds and uploads dist/ as a workflow artifact only.
 name: Release
 
@@ -25,6 +26,15 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # First, so that a tag without notes fails before anything is built
+      - name: Release notes
+        if: github.ref_type == 'tag'
+        run: |
+          awk -v v="## ${GITHUB_REF_NAME%%-*}" '/^## / { p = $0 == v; next } p' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || {
+            echo "::error::CHANGELOG.md has no section ${GITHUB_REF_NAME%%-*}"
+            exit 1
+          }
       # Pinned to the Rust that pixi.lock gives CI, so a release is reproducible from its tag
       - name: Toolchain
         run: |
@@ -71,6 +81,7 @@ jobs:
           case $GITHUB_REF_NAME in
           v*-*) pre=(--prerelease) ;;
           esac
+          # --generate-notes adds the link to the full comparison below ours
           gh release create "$GITHUB_REF_NAME" dist/nvidia-dp-cec-x86_64.tar.gz \
             dist/nvidia-dp-cec-x86_64.tar.gz.sha256 dist/cecd-nvidia-dp-cec-source.tar.xz \
-            --verify-tag --generate-notes "${pre[@]}"
+            --verify-tag --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${pre[@]}"

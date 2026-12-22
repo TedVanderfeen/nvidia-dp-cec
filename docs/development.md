@@ -900,7 +900,10 @@ A release is a tag `vX.Y.Z` pushed to GitHub: `.github/workflows/release.yml`
 runs `make test` and `make dist VERSION=<tag>` on `ubuntu-latest` (rustup's
 Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and
 publishes the three files of `dist/` as the release of that tag with
-`gh release create --generate-notes`; a tag with a suffix (`v0.2.0-rc.1`)
+`gh release create`. Its notes are the `vX.Y.Z` section of
+[`CHANGELOG.md`](../CHANGELOG.md), with GitHub's link to the full comparison
+below them; without that section the workflow stops before it builds
+anything. A tag with a suffix (`v0.2.0-rc.1`) uses the notes of `v0.2.0` and
 makes a prerelease, which `releases/latest` (the installer's default) skips.
 It also attests their build provenance (`actions/attest-build-provenance`,
 a step that runs only while the repository is public; `gh attestation

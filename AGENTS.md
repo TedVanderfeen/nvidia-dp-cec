@@ -206,7 +206,9 @@ git history. File-level detail:
   the docs in the same change. Each fact has one owner and every other place
   links to it: requirements, limits and status in `README.md`, user steps in
   `docs/install.md`, tested adapters in `docs/adapters.md`, internals in
-  `docs/development.md`, agent rules here.
+  `docs/development.md`, agent rules here, what changed for users in each
+  release in `CHANGELOG.md` (published as the release notes, so in plain
+  language, with full URLs).
   `README.md` and `docs/install.md` describe the code as it is, in the
   present tense: no history, earlier builds, re-verification or protocol
   history (a version in a line a user sees, such as `holder protocol 1.0`,
