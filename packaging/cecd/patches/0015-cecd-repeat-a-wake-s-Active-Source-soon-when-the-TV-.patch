@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:52:58 +1000
+Subject: [PATCH] cecd: repeat a wake's <Active Source> soon when the TV
+ refuses it
+
+About 0.6 s after <Image View On> a TCL restarts its CEC and refuses every
+message for some 0.3 s. The <Active Source> of a wake falls into that now
+that <Image View On> goes out before the address claim: the kernel's four
+attempts failed in one of three resumes, and the next came 1.9 s later.
+
+One that can't be sent is now repeated after 200 ms, up to three times in a
+wake, without counting as one of its two.
+---
+ cecd/src/device.rs      | 43 ++++++++++++++++++++++++++++++++++++++++-
+ cecd/src/testing/mod.rs | 20 ++++++++++++++++++-
+ 2 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 5619cdd..55d58ec 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -36,6 +36,11 @@ use crate::{ArcDevice, AsyncDevicePoller};
+ const LOG_ADDR_RETRIES: i32 = 20;
+ const WAKE_TRIES: i32 = 2;
+ const WAKE_DELAY: Duration = Duration::from_millis(1000);
++/// How often a wake repeats an `<Active Source>` that couldn't be sent, besides
++/// its [`WAKE_TRIES`]. A TV that turns on can refuse every message for a
++/// moment: a TCL does for 0.3 s, 0.6 s after `<Image View On>`.
++const WAKE_REPEATS: i32 = 3;
++const WAKE_REPEAT_DELAY: Duration = Duration::from_millis(200);
+ /// How often a wake after a resume starts over while the TV stays silent. A
+ /// TV that was just told to stand by can ignore a wake: a TCL does for about
+ /// 13 s, while one it accepts makes it send its first message within 4 s.
+@@ -83,6 +88,8 @@ pub struct DeviceTask {
+ struct PendingWake {
+     next: Instant,
+     tries: i32,
++    /// How often an `<Active Source>` that fails may still be repeated.
++    repeats: i32,
+     /// How often it may start over, with `<Image View On>`.
+     rounds: i32,
+     /// The next step starts it over.
+@@ -599,6 +606,7 @@ impl DeviceTask {
+         self.wake = Some(PendingWake {
+             next: Instant::now(),
+             tries: WAKE_TRIES,
++            repeats: WAKE_REPEATS,
+             rounds,
+             start_over: true,
+         });
+@@ -623,6 +631,7 @@ impl DeviceTask {
+             self.wake = Some(PendingWake {
+                 next: Instant::now() + WAKE_ROUND_DELAY,
+                 tries: WAKE_TRIES,
++                repeats: WAKE_REPEATS,
+                 rounds: wake.rounds - 1,
+                 start_over: true,
+             });
+@@ -644,6 +653,7 @@ impl DeviceTask {
+             }
+         }
+         let mut delay = WAKE_DELAY;
++        let (mut tries, mut repeats) = (wake.tries - 1, wake.repeats);
+         let result = self.device.lock().await.set_active_source(None).await;
+         match result {
+             Ok(()) => (),
+@@ -671,11 +681,18 @@ impl DeviceTask {
+                 self.awaiting_wake = false;
+                 result?;
+             }
++            Err(Error::TxError(e)) if repeats > 0 => {
++                debug!("Failed to activate source: {e}; repeating it");
++                repeats -= 1;
++                tries += 1;
++                delay = WAKE_REPEAT_DELAY;
++            }
+             Err(e) => warn!("Failed to activate source: {e}"),
+         }
+         self.wake = Some(PendingWake {
+             next: Instant::now() + delay,
+-            tries: wake.tries - 1,
++            tries,
++            repeats,
+             rounds: wake.rounds,
+             start_over: false,
+         });
+@@ -2902,6 +2919,30 @@ mod test {
+         assert_eq!(count(&rest, Opcode::GiveSystemAudioModeStatus), 1);
+     }
+ 
++    #[tokio::test]
++    async fn test_a_refused_active_source_is_repeated_soon() {
++        let test = setup_basic_test().await.unwrap();
++        test.dev.lock().await.refuse_active_source(2).await;
++        send_system_message(&test, WAKE).await;
++        let sent = sent_within(&test, Duration::from_millis(800)).await;
++        assert_eq!(count(&sent, Opcode::ImageViewOn), 1);
++        assert_eq!(count(&sent, Opcode::ActiveSource), 1);
++        // The second one still comes.
++        let sent = sent_within(&test, Duration::from_millis(2000)).await;
++        assert_eq!(count(&sent, Opcode::ActiveSource), 1);
++        assert_eq!(count(&sent, Opcode::ImageViewOn), 0);
++    }
++
++    #[tokio::test]
++    async fn test_an_active_source_that_always_fails_ends() {
++        let test = setup_basic_test().await.unwrap();
++        test.dev.lock().await.refuse_active_source(1000).await;
++        send_system_message(&test, WAKE).await;
++        sent_within(&test, Duration::from_millis(4000)).await;
++        let left = test.dev.lock().await.active_source_refusals().await;
++        assert_eq!(1000 - left, (WAKE_TRIES + WAKE_REPEATS) as usize);
++    }
++
+     /// A new device with physical address 1.0.0.0 while `system` is as `setup` leaves it:
+     /// how many early wakes it sent, and the device.
+     async fn early_wakes(
+diff --git a/cecd/src/testing/mod.rs b/cecd/src/testing/mod.rs
+index 0b0dd89..20c9af0 100644
+--- a/cecd/src/testing/mod.rs
++++ b/cecd/src/testing/mod.rs
+@@ -11,7 +11,7 @@ use linux_cec::message::{Message, Opcode};
+ use linux_cec::operand::{BufferOperand, UiCommand};
+ use linux_cec::{
+     Error, FollowerMode, InitiatorMode, LogicalAddress, LogicalAddressType, PhysicalAddress,
+-    Result, Timeout, VendorId,
++    Result, Timeout, TxError, VendorId,
+ };
+ use std::cell::UnsafeCell;
+ use std::collections::VecDeque;
+@@ -60,6 +60,8 @@ struct DeviceState {
+     /// Logical addresses are requested, but there is no physical address.
+     unconfigured: bool,
+     early_wake_count: usize,
++    /// How many more `<Active Source>` the TV refuses.
++    active_source_refusals: usize,
+ }
+ 
+ #[derive(Debug)]
+@@ -107,6 +109,7 @@ impl AsyncDevice {
+                 wake_count: 0,
+                 unconfigured: false,
+                 early_wake_count: 0,
++                active_source_refusals: 0,
+             }),
+         })
+     }
+@@ -381,7 +384,22 @@ impl AsyncDevice {
+         Ok(ConnectorInfo::None)
+     }
+ 
++    pub(crate) async fn refuse_active_source(&self, times: usize) {
++        self.state.write().await.active_source_refusals = times;
++    }
++
++    pub(crate) async fn active_source_refusals(&self) -> usize {
++        self.state.read().await.active_source_refusals
++    }
++
+     pub async fn set_active_source(&self, address: Option<PhysicalAddress>) -> Result<()> {
++        {
++            let mut state = self.state.write().await;
++            if state.active_source_refusals > 0 {
++                state.active_source_refusals -= 1;
++                return Err(TxError::MaxRetries.into());
++            }
++        }
+         let address = match address {
+             Some(address) => address,
+             None => self.get_physical_address().await?,
