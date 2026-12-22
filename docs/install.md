@@ -149,7 +149,7 @@ bash install.sh [OPTIONS]
 | `--archive FILE` | Install from an already-downloaded `nvidia-dp-cec-x86_64.tar.gz` without network access; verifies `FILE.sha256` if present beside it. |
 | `--from-source` | Download source instead of a prebuilt release and build it ([Building from source](#building-from-source)). |
 | `--patch-cecd` | SteamOS, releases only: also install or update the [patched cecd](#patched-cecd) (default: off). |
-| `--no-patch-cecd` | Remove the [patched cecd](#patched-cecd) and go back to SteamOS's. |
+| `--unpatch-cecd` | Only remove the [patched cecd](#patched-cecd) and go back to SteamOS's; installs and updates nothing. |
 | `--user NAME` | Desktop user for [TV volume](#tv-volume) and the [patched cecd](#patched-cecd) (default: the user invoking the script). |
 | `--probe` | Check kernel modules (`serport`, `pulse8-cec`) and run `nvidia-dp-cecd probe` (read-only; asks for `sudo`) without installing anything. |
 | `--uninstall` | Remove everything ([Uninstalling](#uninstalling)). |
@@ -343,8 +343,9 @@ Steam's HDMI-CEC settings and files under `~/.config/cecd/` work as before.
 - **Which one is in use:** the installer says it at the end, `cecd` logs it when
   it starts (`journalctl --user -u cecd -g '^cecd:'`), and so does the last line
   of `sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status`.
-- **To go back** to SteamOS's `cecd`, run the installer with `--no-patch-cecd`.
-  `--uninstall` removes it as well.
+- **To go back** to SteamOS's `cecd`, run the installer with `--unpatch-cecd`.
+  It removes the patched `cecd` and changes nothing else. `--uninstall` removes
+  it as well.
 
 Problems with the patched `cecd` belong in
 [this project's issues](https://github.com/TedVanderfeen/nvidia-dp-cec/issues),

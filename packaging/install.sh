@@ -10,8 +10,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
 #   curl -fsSL …/install.sh | bash -s -- [OPTIONS]      (options when piped)
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] [--user NAME]
-#                   [--patch-cecd | --no-patch-cecd]
+#                   [--patch-cecd]
 #   bash install.sh [--dry-run] --from-source [--ref REF] [--user NAME]
+#   bash install.sh [--dry-run] [--ref TAG | --archive FILE] [--user NAME] --unpatch-cecd
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] --probe
 #   bash install.sh [--dry-run] [--ref TAG | --archive FILE] --uninstall
 #
@@ -58,8 +59,7 @@
 #   then it restarts the desktop user's cecd. SteamOS's cecd still starts
 #   when it is newer or the patched one doesn't run (cecd/start). Without
 #   the option nothing of it is installed or updated, and an installed one
-#   stays as it is; --no-patch-cecd removes it and goes back to SteamOS's
-#   cecd.
+#   stays as it is.
 # - Updating in place: each file is replaced by a rename, so none is ever
 #   missing. Then (lib/restart.sh if-changed): when the holder's unit
 #   changed, or the new binary's holder build differs from the running
@@ -69,6 +69,8 @@
 # --probe checks the running kernel for serport and pulse8-cec and runs
 # `nvidia-dp-cecd probe` (read-only; asks for sudo) without installing
 # anything.
+# --unpatch-cecd removes only the patched cecd and restarts SteamOS's; it
+# installs and updates nothing.
 # --uninstall stops and removes all of it: the units, the drop-ins, the TV
 # volume drop-in, the patched cecd and the installed files, then unloads
 # pulse8-cec and serport unless in use.
@@ -226,7 +228,7 @@ probe_binary() {
 # source of --ref), or take --archive, and run its installer with the other
 # arguments
 fetch_and_run() {
-	local ref='' from_source=0 archive='' probe=0 dry_run=0 uninstall=0 patch_cecd=0 args=() tmp url base commit='' status=0
+	local ref='' from_source=0 archive='' probe=0 dry_run=0 uninstall=0 patch_cecd=0 unpatch_cecd=0 args=() tmp url base commit='' status=0
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--ref)
@@ -256,6 +258,10 @@ fetch_and_run() {
 			patch_cecd=1
 			args+=("$1")
 			;;
+		--unpatch-cecd)
+			unpatch_cecd=1
+			args+=("$1")
+			;;
 		-h | --help)
 			if [ -n "$HERE" ]; then
 				awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
@@ -268,8 +274,8 @@ fetch_and_run() {
 		esac
 		shift
 	done
-	if [ "$probe" = 1 ] && [ "$uninstall" = 1 ]; then
-		fetch_die "--probe and --uninstall cannot be combined"
+	if [ $((probe + uninstall + patch_cecd + unpatch_cecd)) -gt 1 ]; then
+		fetch_die "--probe, --uninstall, --patch-cecd and --unpatch-cecd cannot be combined"
 	fi
 	if [ -n "$archive" ] && { [ -n "$ref" ] || [ "$from_source" = 1 ]; }; then
 		fetch_die "--archive installs that tarball: it takes no --ref or --from-source"
@@ -365,9 +371,8 @@ UNITS=/etc/systemd/system
 CECD_UNIT=/usr/lib/systemd/user/cecd.service
 CECD_DROPIN=/etc/systemd/user/cecd.service.d/90-nvidia-dp-cec.conf
 CECD_KEEP=/etc/atomic-update.conf.d/nvidia-dp-cec.conf
-# 1: install or update it (--patch-cecd), 0: remove it (--no-patch-cecd),
-# empty: leave cecd as it is
-PATCH_CECD=
+PATCH_CECD=0
+UNPATCH_CECD=0
 UNINSTALL=0
 PROBE=0
 DESKTOP_USER=
@@ -382,7 +387,7 @@ while [ $# -gt 0 ]; do
 	--probe) PROBE=1 n=1 ;;
 	--uninstall) UNINSTALL=1 n=1 ;;
 	--patch-cecd) PATCH_CECD=1 n=1 ;;
-	--no-patch-cecd) PATCH_CECD=0 n=1 ;;
+	--unpatch-cecd) UNPATCH_CECD=1 n=1 ;;
 	--user)
 		[ -n "${2-}" ] || die "--user takes a user name"
 		DESKTOP_USER=$2
@@ -395,9 +400,8 @@ while [ $# -gt 0 ]; do
 	esac
 	shift "$n"
 done
-[ "$PROBE" = 0 ] || [ "$UNINSTALL" = 0 ] || die "--probe and --uninstall cannot be combined"
-[ -z "$PATCH_CECD" ] || [ "$PROBE$UNINSTALL" = 00 ] ||
-	die "--patch-cecd and --no-patch-cecd are for installs (--uninstall removes the patched cecd too)"
+[ $((PROBE + UNINSTALL + PATCH_CECD + UNPATCH_CECD)) -le 1 ] ||
+	die "--probe, --uninstall, --patch-cecd and --unpatch-cecd cannot be combined"
 
 # refuse MESSAGE: stop a real run; a dry run warns and goes on
 refuse() {
@@ -439,15 +443,15 @@ set_layout() {
 # check_cecd: stop when --patch-cecd can't work here (a dry run goes on
 # without it)
 check_cecd() {
+	[ "$PATCH_CECD" = 1 ] || return 0
 	if [ "$LAYOUT" != steamos ]; then
-		[ "$PATCH_CECD" != 1 ] || refuse "--patch-cecd is for SteamOS"
-		PATCH_CECD=
-	elif [ "$PATCH_CECD" = 1 ]; then
-		[ -e "$CECD_UNIT" ] || refuse "this system has no cecd ($CECD_UNIT)"
-		if [ ! -x "$SRCDIR/build/cecd/cecd" ]; then
-			refuse "$SRCDIR has no patched cecd: releases have one, make cecd builds one"
-			PATCH_CECD=
-		fi
+		refuse "--patch-cecd is for SteamOS"
+		PATCH_CECD=0
+	elif [ ! -x "$SRCDIR/build/cecd/cecd" ]; then
+		refuse "$SRCDIR has no patched cecd: releases have one, make cecd builds one"
+		PATCH_CECD=0
+	elif [ ! -e "$CECD_UNIT" ]; then
+		refuse "this system has no cecd ($CECD_UNIT)"
 	fi
 }
 
@@ -685,9 +689,13 @@ restart_cecd() {
 		say "warning: could not restart cecd of $DESKTOP_USER: it changes at the next login"
 }
 
+# cecd_installed: something of the patched cecd is installed
+cecd_installed() {
+	[ -e "$CECD_DROPIN" ] || [ -e "$CECD_KEEP" ] || [ -d "$CECD_DIR" ]
+}
+
 # remove_cecd: the patched cecd, back to SteamOS's
 remove_cecd() {
-	[ -e "$CECD_DROPIN" ] || [ -e "$CECD_KEEP" ] || [ -d "$CECD_DIR" ] || return 0
 	remove "$CECD_DROPIN" "$CECD_KEEP"
 	# the drop-in directory, unless something else is in it
 	[ ! -d "${CECD_DROPIN%/*}" ] || priv rmdir --ignore-fail-on-non-empty "${CECD_DROPIN%/*}"
@@ -766,17 +774,25 @@ install_all() {
 		say "warning: could not start $HOLDER_UNIT $DAEMON_UNIT ${volume_unit}: see journalctl -u $HOLDER_UNIT -u $DAEMON_UNIT"
 	# 5. cecd: SteamOS's or the patched one, and which of them starts
 	[ "$cecd_restart" = 0 ] || restart_cecd
-	if [ "$PATCH_CECD" = 0 ]; then
-		remove_cecd
-	elif [ "$PATCH_CECD" = 1 ] && [ "$DRY_RUN" = 1 ]; then
+	if [ "$PATCH_CECD" = 1 ] && [ "$DRY_RUN" = 1 ]; then
 		say "$("$STAGE$CECD_DIR/start" --check)"
 	elif [ -x "$CECD_DIR/start" ]; then
 		say "$("$CECD_DIR/start" --check)"
 		[ "$PATCH_CECD" = 1 ] ||
-			say "the installed patched cecd was left as it is: --patch-cecd updates it, --no-patch-cecd removes it"
+			say "the installed patched cecd was left as it is: --patch-cecd updates it, --unpatch-cecd removes it"
 	fi
 	finish "installed $NAME $VERSION"
 	[ "$DRY_RUN" = 1 ] || print_checks
+}
+
+unpatch_cecd() {
+	if ! cecd_installed; then
+		say "the patched cecd is not installed: nothing to remove"
+		return 0
+	fi
+	need_root
+	remove_cecd
+	finish "removed the patched cecd: SteamOS's runs again"
 }
 
 uninstall_all() {
@@ -808,7 +824,7 @@ uninstall_all() {
 			priv rmdir --ignore-fail-on-non-empty "$UNITS/$svc.d"
 		fi
 	done
-	[ "$LAYOUT" != steamos ] || remove_cecd
+	! cecd_installed || remove_cecd
 	remove "$DIR"
 	! daemon_outside || remove "$DAEMON"
 	priv systemctl daemon-reload
@@ -862,6 +878,8 @@ if [ "$PROBE" = 1 ]; then
 	probe_all
 elif [ "$UNINSTALL" = 1 ]; then
 	uninstall_all
+elif [ "$UNPATCH_CECD" = 1 ]; then
+	unpatch_cecd
 else
 	install_all
 fi

@@ -883,7 +883,8 @@ are reviewed here, and a release is reproducible from its tag plus Valve's.
   but not `/etc/systemd/user/`. `/etc/atomic-update.conf.d/*.conf` adds paths
   and is itself kept (`holo-sync-var` turns both into an rsync filter).
 - **Opt-in:** only `--patch-cecd` installs or updates it. An install without
-  the option leaves an installed one alone and says so.
+  the option leaves an installed one alone and says so. `--unpatch-cecd`
+  removes it and does nothing else.
 - **Restarts:** cecd is restarted only when `cecd`, `start` or the drop-in
   changed.
 
