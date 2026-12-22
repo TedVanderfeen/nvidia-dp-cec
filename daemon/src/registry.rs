@@ -372,11 +372,8 @@ impl Registry {
             if scanned & gpu_bits(a.gpu) == 0 {
                 return true;
             }
-            let was = core::mem::replace(&mut a.reported, core::mem::take(&mut a.seen));
+            a.reported = core::mem::take(&mut a.seen);
             if a.reported {
-                if !was {
-                    a.io.settle(now);
-                }
                 return true;
             }
             if let Some(h) = a.handle {

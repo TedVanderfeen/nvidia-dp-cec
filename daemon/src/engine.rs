@@ -114,12 +114,6 @@ impl AdapterIo {
         self.clock.tx_end();
         self.tx_abort = false;
     }
-
-    /// The display came back, or the system resumed, at `now`: transmits are spaced for a while
-    /// ([`AdapterClock::tx_hold_ms`]).
-    pub(crate) fn settle(&mut self, now: u64) {
-        self.clock.settle(now);
-    }
 }
 
 /// An inbound request of the CEC framework, other than a transmit ([`adapter_transmit`]).
@@ -299,11 +293,6 @@ impl<R: RmClient> Engine<R> {
                 if resumed {
                     g.resumed();
                 }
-            }
-        }
-        if resumed {
-            for a in &mut reg.adapters {
-                a.io.settle(now);
             }
         }
         let act = activity(&reg.adapters);
@@ -518,7 +507,7 @@ fn service<R: RmClient, H: Host>(
                     host.log(Level::Warn, format_args!("{}: received message dropped (overflow)", who));
                 }
                 if let Some(status) = ev.tx.status() {
-                    if io.clock.tx_result(host.now_ms()) {
+                    if io.clock.tx_end() {
                         out.tx = Some(status);
                     }
                 }
@@ -628,8 +617,7 @@ pub(crate) fn adapter_record(io: &mut AdapterIo, req: Request) {
 
 /// The framework's transmit of `msg` (1..=16 bytes) with `attempts` (at least 1 is used) on the
 /// adapter of display `display_id` on GPU index `gpu`, as [`adapter_request`]: a pending transmit
-/// ends silently (the framework sends one at a time), then, after a wait of at most
-/// [`pump::BROADCAST_GAP_MS`] ([`AdapterClock::tx_hold_ms`]), [`tunnel::transmit_unless`] with
+/// ends silently (the framework sends one at a time), then [`tunnel::transmit_unless`] with
 /// `cancelled`. `Ok(true)`: sent, its result comes from a later run; `Ok(false)`: `cancelled`
 /// said so before the `SEND` write, nothing is pending. On an error the shell answers the
 /// transmit with [`TX_ERROR`] at once.
@@ -650,14 +638,9 @@ pub(crate) fn adapter_transmit<R: RmClient, H: Host>(
     let who = Who { pci: g.pci(), display_id };
     debug(host, format_args!("{}: tx {} ({} attempts)", who, Hex(msg), attempts));
     io.end_tx();
-    let hold = io.clock.tx_hold_ms(host.now_ms());
-    if hold != 0 {
-        debug(host, format_args!("{}: tx held {} ms after a broadcast", who, hold));
-        host.sleep_us(1000 * hold as u32);
-    }
     let sent = tunnel::transmit_unless(&mut g.aux(display_id, host), msg, u32::from(attempts.max(1)), cancelled)?;
     if sent {
-        io.clock.tx_begin(host.now_ms(), msg);
+        io.clock.tx_begin(host.now_ms(), msg.len());
     } else {
         debug(host, format_args!("{}: tx cancelled before SEND", who));
     }
