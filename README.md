@@ -66,6 +66,20 @@ This installs the latest prebuilt static release (x86_64) on SteamOS, Fedora
 options (`--dry-run`, `--from-source`, `--uninstall`), the Arch `makepkg`
 package, or manual installs, see [`docs/install.md`](docs/install.md).
 
+#### SteamOS: with the patched `cecd` (optional)
+
+`cecd` is SteamOS's own CEC service. Some problems with TV remote keys, waking
+the TV and turning it off are bugs in `cecd` itself. To install `nvidia-dp-cec`
+together with a `cecd` that fixes the ones we know of, use this command instead
+(or run it later, on top of an existing install):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --patch-cecd
+```
+
+SteamOS's own files stay untouched, and `--unpatch-cecd` goes back to SteamOS's
+`cecd`. See [Patched cecd](docs/install.md#patched-cecd) for what it fixes.
+
 ### 3. Verify
 
 Confirm both services are running and `/dev/cec0` appeared (no `sudo` needed):
@@ -87,6 +101,10 @@ Re-run the install command at any time to update in place to the latest release
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash
 ```
+
+If you use the [patched `cecd`](#steamos-with-the-patched-cecd-optional), add
+`--patch-cecd` again, as in its install command. Without it, the patched `cecd`
+stays at the version you have.
 
 OS and kernel updates (including SteamOS updates) need nothing — no rebuild or
 reinstall is required. For the Arch `makepkg` package, see
@@ -162,9 +180,9 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
   suspend, but a node created while no session is active (for example, a holder
   restart during a VT switch) needs `systemctl --user restart cecd`.
 - **Bugs in SteamOS's `cecd`:** some problems with remote keys, waking the TV
-  and standby are in `cecd` itself. Releases hold an optional
-  [patched `cecd`](docs/install.md#patched-cecd) for SteamOS that fixes those we
-  know of.
+  and standby are in `cecd` itself. The optional
+  [patched `cecd`](#steamos-with-the-patched-cecd-optional) fixes those we know
+  of.
 - **Drivers with their own DisplayPort CEC:** negativo17's NVIDIA packages
   (`nvidia-kmod`: Bazzite, and Fedora with negativo17's repository) patch
   `nvidia-drm` to run the kernel's own DisplayPort CEC support, which registers
