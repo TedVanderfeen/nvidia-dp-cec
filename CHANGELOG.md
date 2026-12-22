@@ -2,6 +2,42 @@
 
 What changes for users in each release. The release workflow publishes a version's section as its release notes.
 
+## v0.2.1
+
+Fixes for the optional, patched `cecd` for SteamOS. We checked it against the public CEC specification and corrected what didn't follow it. Without the patched `cecd`, nothing changes for you.
+
+### Fixed in the patched `cecd`
+
+**Which device is on screen**
+
+- When the PC goes to sleep while the TV shows another device, it no longer tells the TV that its picture is gone. A TV could react to that by switching inputs.
+- After waking the TV, the PC no longer claims to be on screen once another device has taken over.
+- After the PC wakes the TV from Steam's main menu, putting the PC to sleep turns the TV off, if that is enabled in Steam. Before, the TV could stay on.
+- Behind a receiver or an HDMI switch with CEC, the PC notices when it is selected.
+
+**What the PC answers**
+
+- It accepts a late answer from the TV, for example about the volume, instead of telling the TV that it isn't supported.
+- It ignores key presses from devices without a CEC address, and no longer sends refusals to every device at once.
+- It announces itself as a playback device. Before, it left its device type empty.
+
+**Starting**
+
+- The patched `cecd` also starts with debug logging on. Before, SteamOS's own `cecd` started instead.
+
+### Updating
+
+To update the patched `cecd`, pass `--patch-cecd` again:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --patch-cecd
+```
+
+### Known limits
+
+- Pressing the volume buttons in quick succession can lose a press. SteamOS's audio system drops a press that comes while the last one is still being sent.
+- Waking the TV within about half a minute of turning it off can fail. On our TCL TV it once restarted the TV, which took about 16 seconds. This is the TV's own fault; wait a little before waking it again.
+
 ## v0.2.0
 
 The main addition is an optional, patched `cecd` for SteamOS, which fixes problems with the TV remote and with waking and turning off the TV. The other changes are small.
