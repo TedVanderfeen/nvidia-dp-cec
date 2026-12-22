@@ -6,5 +6,7 @@ target/
 /packaging/src/
 /packaging/pkg/
 /packaging/*.pkg.tar.*
+# Specifications to read, not ours to pass on (AGENTS.md, rule 11)
+/docs/reference/
 # pixi environment
 /.pixi/

@@ -200,12 +200,19 @@ git history. File-level detail:
     writing code for a new feature, or for a change to which CEC messages are
     sent, when, in what order, from which address or how one is answered,
     read what the specification says about it.
-    - The newest version open to the public is HDMI 1.3a, Supplement 1 (CEC).
-      A local, untracked copy with its text and source is in `local/spec/`,
-      if present; never commit it. What is newer (1.4b, and CEC 2.0 in
-      HDMI 2.0) is for HDMI Adopters only: use the kernel's CEC
-      documentation, `include/uapi/linux/cec.h` and `cec-compliance` for it,
-      and say so where 1.3a may be out of date.
+    - It must be in `docs/reference/` before you start. If
+      `docs/reference/HDMI-CEC-1.3a.pdf` is missing, get it from
+      <https://clueless.abris.no/wp-content/uploads/2024/12/HDMI-CEC-v1.3a-Specifications.pdf>
+      (sha256 `697cd76428d7a153df12f8b8a468e1a6632b067bb17720ee38e70e179a60f363`);
+      if that is gone, ask the user for the official HDMI 1.3a from
+      <https://www.hdmi.org/docs/Hdmi13aSpecs>, which needs a form and a
+      license agreement. `pdftotext -layout` makes it searchable.
+    - **Never commit it**, or parts of it: its license doesn't allow passing
+      it on. Git ignores `docs/reference/`.
+    - 1.3a (Supplement 1, CEC) is the newest version open to the public. What
+      is newer (1.4b, and CEC 2.0 in HDMI 2.0) is for HDMI Adopters only: use
+      the kernel's CEC documentation, `include/uapi/linux/cec.h` and
+      `cec-compliance` for it, and say so where 1.3a may be out of date.
     - Name the sections that apply in the proposal and in the commit message
       or the patch.
     - A design outside the specification is not implemented until the user
