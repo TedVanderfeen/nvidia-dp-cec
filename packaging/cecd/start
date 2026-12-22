@@ -13,9 +13,10 @@ THEIRS=/usr/bin/cecd
 UNIT=/usr/lib/systemd/user/cecd.service
 ISSUES=https://github.com/TedVanderfeen/nvidia-dp-cec/issues
 
-# version CECD: X.Y.Z of "cecd X.Y.Z"; empty when it doesn't run
+# version CECD: X.Y.Z of "cecd X.Y.Z"; empty when it doesn't run. cecd logs to
+# stdout too: with RUST_LOG=debug in its unit, before the version.
 version() {
-	"$1" --version 2>/dev/null | sed -n '1s/^cecd //p'
+	RUST_LOG=off "$1" --version 2>/dev/null | sed -n 's/^cecd \([0-9]\)/\1/p'
 }
 
 ours=$(version "$OURS")
