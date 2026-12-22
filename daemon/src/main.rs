@@ -60,9 +60,10 @@ mod sys;
 mod tunnel;
 mod version;
 
+use std::env;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use dpcd::DP_CEC_TUNNELING_IRQ_FLAGS;
@@ -88,7 +89,8 @@ Commands:
           After a system resume: wait (at most 2 s) until the re-created
           /dev/cecN are configured again by their consumer (cecd);
           always exits 0
-  status  Show the holder's protocol, build and ports
+  status  Show the holder's protocol, build and ports, and on SteamOS with
+          the patched cecd which cecd starts
   bench [INTERVAL_MS [SECONDS]]
           Benchmark the poll loop: one 1-byte read of DPCD 0x3004 per
           interval (default 20 ms for 30 s) on the first CEC-capable adapter,
@@ -108,7 +110,7 @@ fn usage_error() -> u8 {
 }
 
 fn main() -> ExitCode {
-    ExitCode::from(cli(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())))
+    ExitCode::from(cli(env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())))
 }
 
 /// Parses the arguments as `getopt("vh")` with GNU argument permutation does, and runs the
@@ -177,7 +179,11 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
         ("test-tx", []) => test_tx(&host),
         ("hold", []) => holder::main(Path::new(holder_proto::SOCKET_PATH)),
         ("resume-barrier", []) => holder::barrier(),
-        ("status", []) => holder::status(),
+        ("status", []) => {
+            let code = holder::status();
+            print_cecd();
+            code
+        }
         ("run", []) => run::run(
             &host,
             unregister_delay.unwrap_or((discover::UNREGISTER_DELAY_MS / 1000) as u32),
@@ -186,6 +192,17 @@ fn cli(mut args: impl Iterator<Item = String>) -> u8 {
         (other, []) => {
             host.log(Level::Err, format_args!("unknown command '{other}'"));
             usage_error()
+        }
+    }
+}
+
+/// `status`'s last line where `install.sh --patch-cecd` installed the patched cecd: which cecd
+/// starts, and why, from the script that decides it (`packaging/cecd/start`). Nothing elsewhere.
+fn print_cecd() {
+    let start = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("cecd/start")));
+    if let Some(start) = start.filter(|s| s.is_file()) {
+        if let Err(e) = Command::new(&start).arg("--check").status() {
+            eprintln!("status: {}: {e}", start.display());
         }
     }
 }

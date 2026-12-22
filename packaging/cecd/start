@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Usage: start [--check]
+#
+# Starts cecd on SteamOS for cecd.service (90-nvidia-dp-cec.conf): the patched
+# cecd beside this script, or SteamOS's own when that is newer than the
+# patched one or the patched one doesn't run here. It decides at every
+# start, so a SteamOS update that brings a newer cecd gets it at once.
+# --check prints the decision and starts nothing.
+OURS=${0%/*}/cecd
+THEIRS=/usr/bin/cecd
+UNIT=/usr/lib/systemd/user/cecd.service
+ISSUES=https://github.com/TedVanderfeen/nvidia-dp-cec/issues
+
+# version CECD: X.Y.Z of "cecd X.Y.Z"; empty when it doesn't run
+version() {
+	"$1" --version 2>/dev/null | sed -n '1s/^cecd //p'
+}
+
+ours=$(version "$OURS")
+theirs=$(version "$THEIRS")
+if [ -z "$ours" ]; then
+	run=theirs
+	why="cecd: SteamOS's ${theirs:-(unknown version)}, because the patched cecd doesn't run on this system. Please open an issue: $ISSUES"
+elif [ -n "$theirs" ] && [ "$theirs" != "$ours" ] &&
+	[ "$(printf '%s\n' "$ours" "$theirs" | sort -V | tail -n 1)" = "$theirs" ]; then
+	run=theirs
+	why="cecd: SteamOS's $theirs, because it is newer than the patched $ours. If updating nvidia-dp-cec doesn't bring a newer patched cecd, please open an issue: $ISSUES"
+else
+	run=ours
+	why="cecd: patched $ours from nvidia-dp-cec (SteamOS has ${theirs:-none})"
+fi
+
+if [ "${1-}" = --check ]; then
+	echo "$why"
+	exit 0
+fi
+echo "$why" >&2
+[ "$run" = theirs ] || exec "$OURS" -e
+# SteamOS's cecd gets the arguments its own unit gives it
+# shellcheck disable=SC2046 # split into arguments
+set -- $(sed -n 's/^ExecStart=//p' "$UNIT" | tail -n 1)
+[ "${1-}" = "$THEIRS" ] || set -- "$THEIRS" -e
+exec "$@"

@@ -1,0 +1,5 @@
+# The cecd release the patches in patches/ are made for (sourced by build.sh)
+# shellcheck shell=bash disable=SC2034 # read by build.sh
+CECD_URL=https://gitlab.steamos.cloud/holo/linux-cec.git
+CECD_TAG=cecd-0.4.0
+CECD_COMMIT=2efe9da10b2e0bb97fb2a93c2db1d217645e2625

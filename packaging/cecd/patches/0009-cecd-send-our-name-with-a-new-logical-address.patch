@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:51:08 +1000
+Subject: [PATCH] cecd: send our name with a new logical address
+
+When the TV is turned on by its remote, the video link drops and comes back,
+and the TV's first <Report Physical Address> arrives before a logical address
+is claimed again, so cecd never saw it and sent the name with the TV's next
+one, seconds later. Send it as soon as there is an address, too.
+---
+ cecd/src/device.rs | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 70e23bf..5016ceb 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -340,6 +340,10 @@ impl DeviceTask {
+                                 warn!("{e}");
+                             }
+                         }
++                        // The TV may have announced itself before we could hear it.
++                        if let Err(e) = self.send_osd_name().await {
++                            debug!("Couldn't send the OSD name: {e}");
++                        }
+                         self.query_audio_system();
+                         if self.system.lock().await.config.request_active_source {
+                             self.with_logical_address(Box::new(|this| {
+@@ -554,6 +558,16 @@ impl DeviceTask {
+         Ok(Message::SetOsdName { name })
+     }
+ 
++    async fn send_osd_name(&mut self) -> Result<()> {
++        let message = self.osd_name_message().await?;
++        self.device
++            .lock()
++            .await
++            .tx_message(&message, LogicalAddress::Tv)
++            .await?;
++        Ok(())
++    }
++
+     /// Wakes the TV: `<Image View On>` and the first `<Active Source>` now, the
+     /// rest from the main loop ([`DeviceTask::wake_step`]), which handles
+     /// messages meanwhile. While the TV stays silent the wake starts over up to
+@@ -2789,6 +2803,24 @@ mod test {
+         assert_eq!(test.dev.lock().await.wake_count().await, 1);
+     }
+ 
++    #[tokio::test]
++    async fn test_name_sent_with_a_new_logical_address() {
++        let test = setup_basic_test().await.unwrap();
++        {
++            let dev = test.dev.lock().await;
++            dev.clear_logical_addresses().await.unwrap();
++        }
++        sent_within(&test, Duration::from_millis(100)).await;
++        test.dev
++            .lock()
++            .await
++            .set_logical_address(LogicalAddressType::Playback)
++            .await
++            .unwrap();
++        let sent = sent_within(&test, Duration::from_millis(300)).await;
++        assert_eq!(count(&sent, Opcode::SetOsdName), 1);
++    }
++
+     #[tokio::test]
+     async fn test_stream_path_to_us_ends_a_wake() {
+         let test = setup_basic_test().await.unwrap();

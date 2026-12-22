@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:57:01 +1000
+Subject: [PATCH] cecd: keep handling configuration reloads after a queue
+ overflow
+
+The configuration task ended when it fell behind the system message queue, as
+the device task did (holo/linux-cec#8). Its D-Bus properties then no longer
+followed a reload. It now goes on, and reads the configuration again, as one
+of the skipped messages may have been a reload.
+---
+ cecd/src/dbus.rs   | 30 +++++++++++++++++++++++++++++-
+ cecd/src/system.rs | 13 ++++++++-----
+ 2 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/cecd/src/dbus.rs b/cecd/src/dbus.rs
+index 2b440fa..b8e6a42 100644
+--- a/cecd/src/dbus.rs
++++ b/cecd/src/dbus.rs
+@@ -740,13 +740,15 @@ impl CecDevice {
+ mod test {
+     use super::*;
+ 
+-    use crate::system::System;
++    use crate::system::{ConfigTask, System};
+     use crate::testing::{DBusTest, setup_basic_test, setup_dbus_test};
+     use cecd_proxy::Config1Proxy;
+     use input_linux::Key;
+     use linux_cec::VendorId;
+     use linux_cec::device::Capabilities;
+     use nix::unistd::gethostname;
++    use std::time::Duration;
++    use tokio::time::sleep;
+     use tokio_stream::StreamExt;
+ 
+     async fn setup_config_test(
+@@ -841,6 +843,32 @@ mod test {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn test_reload_after_a_flood_of_system_messages() {
++        let test = setup_basic_test().await.unwrap();
++        let _task = ConfigTask::start(test.system.clone()).await.unwrap();
++        let config_proxy = Config1Proxy::builder(&test.connection)
++            .build()
++            .await
++            .unwrap();
++        // Lets the task subscribe to its object, then sends more than the
++        // channel holds before it runs again.
++        sleep(Duration::from_millis(100)).await;
++        for _ in 0..40 {
++            test.system.wake_all().await;
++        }
++        sleep(Duration::from_millis(100)).await;
++
++        let config = Config {
++            uinput: false,
++            osd_name: Some(String::from("CEC3")),
++            ..Config::default()
++        };
++        test.system.lock().await.set_config(config).await.unwrap();
++        sleep(Duration::from_millis(200)).await;
++        assert_eq!(config_proxy.osd_name().await.unwrap(), "CEC3");
++    }
++
+     #[tokio::test]
+     async fn test_osd_name_config_reconfig() {
+         let config = Config {
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index 0f682bb..e23d849 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -17,6 +17,7 @@ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ use tokio::fs::read_dir;
+ use tokio::spawn;
++use tokio::sync::broadcast::error::RecvError;
+ use tokio::sync::broadcast::{Receiver, Sender, channel};
+ use tokio::sync::{Mutex, MutexGuard};
+ use tokio::task::JoinHandle;
+@@ -716,15 +717,17 @@ impl ConfigTask {
+             .interface::<_, CecConfig>(format!("{PATH}/Daemon"))
+             .await?;
+         loop {
+-            let message = match self.channel.recv().await {
+-                Ok(message) => message,
++            match self.channel.recv().await {
++                Ok(SystemMessage::ReloadConfig) => (),
++                Ok(_) => continue,
++                // One of the skipped messages may have been a reload.
++                Err(RecvError::Lagged(n)) => {
++                    debug!("Too busy for {n} system messages; reading the configuration again");
++                }
+                 Err(e) => {
+                     warn!("Error receiving message: {e}");
+                     return Err(e.into());
+                 }
+-            };
+-            if !matches!(message, SystemMessage::ReloadConfig) {
+-                continue;
+             }
+             let emitter = config_obj.signal_emitter();
+             config_obj.get_mut().await.reconfigure(emitter).await;

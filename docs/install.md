@@ -14,6 +14,7 @@ Requirements (kernel, NVIDIA driver, adapter, toolchain) are in the
 - [Verify the install](#verify-the-install)
 - [What gets installed](#what-gets-installed)
 - [SteamOS notes](#steamos-notes)
+  - [Patched cecd](#patched-cecd)
   - [TV volume](#tv-volume)
   - [TV off suspends the PC](#tv-off-suspends-the-pc)
   - [Multiple HDMI displays on SteamOS](#multiple-hdmi-displays-on-steamos)
@@ -147,7 +148,9 @@ bash install.sh [OPTIONS]
 | `--ref TAG` | Install release `TAG` (e.g. `v0.1.1`) instead of `latest`; with `--from-source`, a tag, branch, or commit (default `main`). |
 | `--archive FILE` | Install from an already-downloaded `nvidia-dp-cec-x86_64.tar.gz` without network access; verifies `FILE.sha256` if present beside it. |
 | `--from-source` | Download source instead of a prebuilt release and build it ([Building from source](#building-from-source)). |
-| `--user NAME` | Desktop user for [TV volume](#tv-volume) (default: the user invoking the script). |
+| `--patch-cecd` | SteamOS, releases only: also install the [patched cecd](#patched-cecd). |
+| `--no-patch-cecd` | Remove the [patched cecd](#patched-cecd) and go back to SteamOS's. |
+| `--user NAME` | Desktop user for [TV volume](#tv-volume) and the [patched cecd](#patched-cecd) (default: the user invoking the script). |
 | `--probe` | Check kernel modules (`serport`, `pulse8-cec`) and run `nvidia-dp-cecd probe` (read-only; asks for `sudo`) without installing anything. |
 | `--uninstall` | Remove everything ([Uninstalling](#uninstalling)). |
 
@@ -302,6 +305,50 @@ single `nvidia-dp-cecd` binary:
   [TV volume](#tv-volume).
 
 ## SteamOS notes
+
+### Patched cecd
+
+`cecd` is the SteamOS service that turns Steam's HDMI-CEC settings and the TV
+remote's keys into CEC messages. Each `nvidia-dp-cec` release holds a build of
+Valve's `cecd` 0.4.0 with fixes for problems seen with TVs. It is optional:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TedVanderfeen/nvidia-dp-cec/main/packaging/install.sh | bash -s -- --patch-cecd
+```
+
+What it changes:
+
+- Remote keys arrive at once while the PC is waking the TV, instead of late and
+  all together, and a key whose release message gets lost doesn't stay pressed.
+- After a resume, the TV is woken first, and again if it doesn't answer.
+- When the PC goes to sleep, it waits until the TV's standby message is sent.
+- The TV is told the PC's name when it comes up, so its input list shows it.
+- `cecd` keeps working after a burst of system messages, and stops using CPU
+  time after a short key press.
+
+Steam's HDMI-CEC settings and files under `~/.config/cecd/` work as before.
+
+- **SteamOS's files stay untouched.** The patched `cecd` lives in
+  `/home/.nvidia-dp-cec/cecd/`, and a drop-in for `cecd.service`
+  (`/etc/systemd/user/cecd.service.d/90-nvidia-dp-cec.conf`) starts it. An
+  entry in `/etc/atomic-update.conf.d/` makes SteamOS updates keep the drop-in.
+- **Updating `nvidia-dp-cec` updates it too**, without the option.
+- **SteamOS's `cecd` takes over by itself** when a SteamOS update brings a
+  version newer than the patched one, or when the patched one doesn't run on
+  that system. Update `nvidia-dp-cec` then; if the latest release still has an
+  older `cecd`, please
+  [open an issue](https://github.com/TedVanderfeen/nvidia-dp-cec/issues).
+- **Which one is in use:** the installer says it at the end, `cecd` logs it when
+  it starts (`journalctl --user -u cecd -g '^cecd:'`), and so does the last line
+  of `sudo /home/.nvidia-dp-cec/bin/nvidia-dp-cecd status`.
+- **To go back** to SteamOS's `cecd`, run the installer with `--no-patch-cecd`.
+  `--uninstall` removes it as well.
+
+Problems with the patched `cecd` belong in
+[this project's issues](https://github.com/TedVanderfeen/nvidia-dp-cec/issues),
+not Valve's. It is free software under the LGPL-2.1-or-later: each release has
+its source as `cecd-nvidia-dp-cec-source.tar.xz`, and the licenses of
+everything in it are in `/home/.nvidia-dp-cec/cecd/LICENSES`.
 
 ### TV volume
 
@@ -467,6 +514,7 @@ per minute. Revert the drop-in afterwards.
   `nvidia-dp-cec-holder` (removing every `/dev/cecN`), deletes the units, resume
   barrier drop-ins, and installed files (`/home/.nvidia-dp-cec` on SteamOS;
   `/usr/local/bin/nvidia-dp-cecd` and `/usr/local/lib/nvidia-dp-cec` elsewhere),
+  puts SteamOS's `cecd` back if the [patched one](#patched-cecd) is installed,
   and unloads `pulse8-cec` and `serport` if unused.
 
 - **Installed with the Arch package:**

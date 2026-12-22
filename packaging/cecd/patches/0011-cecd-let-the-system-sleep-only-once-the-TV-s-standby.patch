@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:01:22 +1000
+Subject: [PATCH] cecd: let the system sleep only once the TV's standby is sent
+
+At PrepareForSleep(true) cecd queued the standby for its devices and released
+its sleep lock at once. The system then slept while the message was still on
+its way, or waiting for the adapter, and the TV stayed on. The lock is now
+kept until every device has handled the message, for 3 s at most; logind
+itself waits 5 s by default.
+---
+ cecd/src/device.rs |  11 ++++-
+ cecd/src/system.rs | 104 ++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 107 insertions(+), 8 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 5016ceb..0731261 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -714,7 +714,11 @@ impl DeviceTask {
+                 }
+                 Ok(())
+             }
+-            SystemMessage::Standby { standby_tv, force } => {
++            SystemMessage::Standby {
++                standby_tv,
++                force,
++                done: _done,
++            } => {
+                 // Another <Active Source> would turn the TV back on.
+                 self.wake = None;
+                 self.awaiting_wake = false;
+@@ -1286,6 +1290,7 @@ mod test {
+             dev.send_system_message(SystemMessage::Standby {
+                 standby_tv: true,
+                 force: false,
++                done: None,
+             })
+             .await
+             .unwrap();
+@@ -1321,6 +1326,7 @@ mod test {
+             dev.send_system_message(SystemMessage::Standby {
+                 standby_tv: true,
+                 force: false,
++                done: None,
+             })
+             .await
+             .unwrap();
+@@ -1361,6 +1367,7 @@ mod test {
+             dev.send_system_message(SystemMessage::Standby {
+                 standby_tv: true,
+                 force: true,
++                done: None,
+             })
+             .await
+             .unwrap();
+@@ -1396,6 +1403,7 @@ mod test {
+             dev.send_system_message(SystemMessage::Standby {
+                 standby_tv: false,
+                 force: false,
++                done: None,
+             })
+             .await
+             .unwrap();
+@@ -2734,6 +2742,7 @@ mod test {
+             SystemMessage::Standby {
+                 standby_tv: true,
+                 force: true,
++                done: None,
+             },
+         )
+         .await;
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index e23d849..8bf31ff 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -19,9 +19,9 @@ use tokio::fs::read_dir;
+ use tokio::spawn;
+ use tokio::sync::broadcast::error::RecvError;
+ use tokio::sync::broadcast::{Receiver, Sender, channel};
+-use tokio::sync::{Mutex, MutexGuard};
++use tokio::sync::{Mutex, MutexGuard, mpsc};
+ use tokio::task::JoinHandle;
+-use tokio::time::sleep;
++use tokio::time::{sleep, timeout};
+ use tokio_stream::StreamExt;
+ use tokio_util::sync::CancellationToken;
+ use tracing::{debug, info, warn};
+@@ -36,6 +36,9 @@ use crate::device::DrmConnector;
+ use crate::message_handler::{MessageHandler, MessageHandlerTask};
+ 
+ const RESUME_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
++/// How long the system's sleep waits for the TV's standby to be sent, at most.
++/// logind itself waits 5 s by default.
++const STANDBY_TIMEOUT: Duration = Duration::from_secs(3);
+ 
+ #[derive(Debug)]
+ pub(crate) struct System {
+@@ -71,8 +74,17 @@ trait LoginManager {
+ 
+ #[derive(Debug, Clone)]
+ pub(crate) enum SystemMessage {
+-    Wake { wake_tv: bool, from_standby: bool },
+-    Standby { standby_tv: bool, force: bool },
++    Wake {
++        wake_tv: bool,
++        from_standby: bool,
++    },
++    Standby {
++        standby_tv: bool,
++        force: bool,
++        /// Dropped once a device has handled the message, for whoever waits
++        /// for all of them.
++        done: Option<mpsc::Sender<()>>,
++    },
+     ReloadConfig,
+     ReconfigureConnector(ConnectorInfo),
+ }
+@@ -571,17 +583,25 @@ impl SystemHandle {
+                     "Entering standby. {} TV in standby.",
+                     if standby_tv { "Putting" } else { "Not putting" }
+                 );
++                let (done, mut all_done) = mpsc::channel(1);
+                 system
+                     .send_message(SystemMessage::Standby {
+                         standby_tv,
+                         force: false,
++                        done: Some(done),
+                     })
+                     .await;
+ 
+                 system.standby = true;
+ 
+-                // Close the fd, release the lock
+-                system.inhibit_fd.take();
++                // The system sleeps as soon as the lock is released: keep it
++                // until every device has sent its message.
++                let inhibit_fd = system.inhibit_fd.take();
++                drop(system);
++                if timeout(STANDBY_TIMEOUT, all_done.recv()).await.is_err() {
++                    warn!("Still sending the standby; not delaying the sleep any longer");
++                }
++                drop(inhibit_fd);
+             }
+         }
+     }
+@@ -678,6 +698,7 @@ impl SystemHandle {
+             .send_message(SystemMessage::Standby {
+                 standby_tv: true,
+                 force,
++                done: None,
+             })
+             .await;
+     }
+@@ -748,11 +769,14 @@ mod test {
+     use linux_cec::message::{Message, Opcode};
+     use linux_cec::operand::AbortReason;
+     use linux_cec::{LogicalAddress, PhysicalAddress};
++    use std::io::Read;
++    use std::os::fd::OwnedFd;
++    use std::os::unix::net::UnixStream;
+     use std::time::Duration;
+     use tokio::time::sleep;
+     use zbus::{OwnedObjectPath, fdo, interface};
+ 
+-    use crate::testing::{setup_dbus_test, wait_timeout};
++    use crate::testing::{DBusTest, rx_message, setup_basic_test, setup_dbus_test, wait_timeout};
+ 
+     #[derive(Debug, PartialEq)]
+     struct RemoteMessage {
+@@ -826,6 +850,72 @@ mod test {
+         assert!(test.system.list_handled_messages().await.is_empty());
+     }
+ 
++    /// The test's logind, whose `PrepareForSleep` the system's task gets, and
++    /// the other end of the system's sleep lock.
++    async fn setup_sleep_test(test: &DBusTest<'_>) -> (Connection, UnixStream) {
++        let logind = test.dbus.new_connection().await.unwrap();
++        logind.request_name("org.freedesktop.login1").await.unwrap();
++        let (lock, held) = UnixStream::pair().unwrap();
++        held.set_nonblocking(true).unwrap();
++        test.system.lock().await.inhibit_fd = Some(OwnedFd::from(lock).into());
++        let mut system = test.system.clone();
++        spawn(async move { system.run().await });
++        sleep(Duration::from_millis(200)).await;
++        (logind, held)
++    }
++
++    async fn prepare_for_sleep(logind: &Connection) {
++        logind
++            .emit_signal(
++                None::<&str>,
++                "/org/freedesktop/login1",
++                "org.freedesktop.login1.Manager",
++                "PrepareForSleep",
++                &(true,),
++            )
++            .await
++            .unwrap();
++    }
++
++    fn released(mut held: &UnixStream) -> bool {
++        held.read(&mut [0]).is_ok_and(|n| n == 0)
++    }
++
++    #[tokio::test]
++    async fn test_sleep_waits_for_the_standby() {
++        let test = setup_basic_test().await.unwrap();
++        test.system.lock().await.config.suspend_tv = true;
++        let (logind, held) = setup_sleep_test(&test).await;
++        assert!(!released(&held));
++        {
++            // The adapter is busy.
++            let dev = test.dev.lock().await;
++            prepare_for_sleep(&logind).await;
++            sleep(Duration::from_millis(500)).await;
++            assert!(!released(&held), "nothing sent yet");
++            while dev.dequeue_tx_message().await.is_some() {}
++        }
++        sleep(Duration::from_millis(100)).await;
++        assert!(released(&held));
++        // Not the active source here, so no <Standby>.
++        assert!(matches!(
++            rx_message(&test.dev).await,
++            Some((Message::InactiveSource { .. }, LogicalAddress::Tv))
++        ));
++    }
++
++    #[tokio::test]
++    async fn test_a_stuck_standby_does_not_block_the_sleep() {
++        let test = setup_basic_test().await.unwrap();
++        let (logind, held) = setup_sleep_test(&test).await;
++        let _dev = test.dev.lock().await;
++        prepare_for_sleep(&logind).await;
++        sleep(STANDBY_TIMEOUT - Duration::from_millis(500)).await;
++        assert!(!released(&held));
++        sleep(Duration::from_millis(1000)).await;
++        assert!(released(&held));
++    }
++
+     #[tokio::test]
+     async fn test_resume_wake_deadline_set_on_resume() {
+         for wake_tv in [true, false] {

@@ -4,11 +4,14 @@
 #   make          build/nvidia-dp-cecd, dynamically linked (glibc)
 #   make static   build/nvidia-dp-cecd, static (musl; needs that rustup target or rust-musl)
 #   make test     every host test, warnings as errors
-#   make dist     the release tarball and its checksum in dist/ (docs/development.md,
-#                 "Releases"): git archive HEAD plus the stripped static daemon and
-#                 build/VERSION; needs git and the musl target. VERSION=v0.1.0 sets the
-#                 version (default: git describe --tags --always --dirty). Uncommitted
-#                 changes are not in it.
+#   make cecd     build/cecd/, the patched cecd for SteamOS, and its source in dist/ (clones
+#                 Valve's source; needs what packaging/cecd/build.sh lists)
+#   make dist     the release's files in dist/ (docs/development.md, "Releases"): the
+#                 tarball, git archive HEAD plus the stripped static daemon, make cecd's
+#                 cecd and build/VERSION, with its checksum; and cecd's source. Needs git,
+#                 the musl target and make cecd's needs. VERSION=v0.1.0 sets the version
+#                 (default: git describe --tags --always --dirty). Uncommitted changes are
+#                 not in it.
 #   make vmtest   builds the daemon, then runs the holder's two VM suites on the host kernel,
 #                 a debug kernel, Debian 6.12 and Ubuntu 5.15: the main suite (the real
 #                 holder, a fake daemon and bus) and the systemd suite (packaging/'s units)
@@ -28,7 +31,7 @@ DIST_TAR := $(DIST)/nvidia-dp-cec-$(shell uname -m).tar.gz
 DIST_WORK = $(abspath $(TARGET_DIR))/dist
 DIST_NAME = nvidia-dp-cec-$(VERSION)
 
-.PHONY: all static test vmtest dist clean
+.PHONY: all static test vmtest cecd dist clean
 
 all:
 	$(CARGO_BUILD)
@@ -47,6 +50,10 @@ test:
 vmtest: all
 	tests/vm/run.sh
 
+cecd: VERSION ?= $(shell git describe --tags --always --dirty)
+cecd:
+	CARGO="$(CARGO)" STRIP="$(STRIP)" packaging/cecd/build.sh $(TARGET_DIR)/cecd $(BUILD)/cecd $(DIST) "$(VERSION)"
+
 # Builds the archived tree, not the working tree, so the binary matches the sources beside
 # it. Reproducible from the same commit and toolchain: the paths of the build are remapped,
 # and every member gets the commit's time, owner 0 and a fixed order.
@@ -60,6 +67,8 @@ dist:
 	RUSTFLAGS="$$RUSTFLAGS --remap-path-prefix=$(DIST_WORK)/$(DIST_NAME)=$(DIST_NAME) --remap-path-prefix=$(DIST_WORK)/target=target" \
 		$(MAKE) -C $(DIST_WORK)/$(DIST_NAME) static CARGO="$(CARGO)" CARGO_TARGET_DIR=$(DIST_WORK)/target
 	$(STRIP) $(DIST_WORK)/$(DIST_NAME)/$(DAEMON)
+	CARGO="$(CARGO)" STRIP="$(STRIP)" SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH) $(DIST_WORK)/$(DIST_NAME)/packaging/cecd/build.sh \
+		$(DIST_WORK)/cecd $(DIST_WORK)/$(DIST_NAME)/$(BUILD)/cecd $(DIST) "$(VERSION)"
 	echo "$(VERSION)" >$(DIST_WORK)/$(DIST_NAME)/$(BUILD)/VERSION
 	tar -C $(DIST_WORK) --sort=name --owner=0 --group=0 --numeric-owner --format=gnu \
 		--mtime=@$(SOURCE_DATE_EPOCH) --mode=u+rwX,go+rX,go-w -cf $(DIST_TAR:.gz=) $(DIST_NAME)

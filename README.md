@@ -161,6 +161,10 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
   holder waits for an active `seat0` session before re-creating nodes after
   suspend, but a node created while no session is active (for example, a holder
   restart during a VT switch) needs `systemctl --user restart cecd`.
+- **Bugs in SteamOS's `cecd`:** some problems with remote keys, waking the TV
+  and standby are in `cecd` itself. Releases hold an optional
+  [patched `cecd`](docs/install.md#patched-cecd) for SteamOS that fixes those we
+  know of.
 - **Drivers with their own DisplayPort CEC:** negativo17's NVIDIA packages
   (`nvidia-kmod`: Bazzite, and Fedora with negativo17's repository) patch
   `nvidia-drm` to run the kernel's own DisplayPort CEC support, which registers
@@ -207,3 +211,5 @@ Full internals: [`docs/development.md`](docs/development.md#architecture).
 
 GPL-2.0-or-later, see [`LICENSE`](LICENSE). The RM declarations mirror NVIDIA's
 `open-gpu-kernel-modules` headers, which are MIT-licensed (noted where declared).
+The [patched `cecd`](docs/install.md#patched-cecd) and its patches
+(`packaging/cecd/patches/`) are LGPL-2.1-or-later, like Valve's `cecd`.

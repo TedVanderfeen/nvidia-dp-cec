@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:26:25 +1000
+Subject: [PATCH] cecd: tell the TV our name when it comes up
+
+A TV that was in standby shows a placeholder such as "Playback_1" until it
+knows the device's name, and a TCL asks for it only 4 to 11 s after a wake.
+set_osd_name() can send <Set OSD Name>, but configure_dev() calls it while no
+logical address is claimed, so it never does. The name is now sent when the
+TV announces itself with <Report Physical Address>, the first sign that its
+CEC software runs.
+---
+ cecd/src/device.rs | 50 +++++++++++++++++++++++++++++++++++++++++++++-
+ cecd/src/system.rs |  2 +-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 3c373df..6642bfc 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -6,13 +6,14 @@
+ use anyhow::{Result, anyhow, bail};
+ use linux_cec::device::{ConnectorInfo, Envelope, MessageData, PollResult, PollStatus};
+ use linux_cec::message::{Message, Opcode};
+-use linux_cec::operand::{AbortReason, OperandEncodable, PowerStatus, UiCommand};
++use linux_cec::operand::{AbortReason, BufferOperand, OperandEncodable, PowerStatus, UiCommand};
+ use linux_cec::{Error, LogicalAddress, PhysicalAddress, TxError};
+ use std::ffi::OsStr;
+ use std::future::Future;
+ use std::io::{self, ErrorKind};
+ use std::mem::{drop, take};
+ use std::path::{Path, PathBuf};
++use std::str::FromStr;
+ use std::time::Duration;
+ use tokio::fs::{read, read_dir, read_to_string};
+ use tokio::select;
+@@ -483,6 +484,14 @@ impl DeviceTask {
+                 }
+                 None
+             }
++            // The TV has just come up. It may show a placeholder until it knows
++            // our name, and some TVs take seconds to ask for it.
++            MessageData::Valid(Message::ReportPhysicalAddr { .. })
++                if initiator == LogicalAddress::Tv =>
++            {
++                let name = BufferOperand::from_str(self.system.lock().await.trimmed_osd_name())?;
++                Some((Message::SetOsdName { name }, LogicalAddress::Tv))
++            }
+             MessageData::Valid(Message::FeatureAbort { .. }) => None,
+             _ if envelope.destination != LogicalAddress::Broadcast => {
+                 let opcode = envelope.message.opcode();
+@@ -1117,6 +1126,7 @@ mod test {
+     use input_linux::{EventKind, Key, KeyEvent, KeyState};
+     use linux_cec::device::Capabilities;
+     use linux_cec::message::Opcode;
++    use linux_cec::operand::PrimaryDeviceType;
+     use linux_cec::{LogicalAddressType, PhysicalAddress};
+     use std::iter::repeat_n;
+     use std::num::ParseIntError;
+@@ -1379,6 +1389,44 @@ mod test {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn test_name_sent_when_the_tv_comes_up() {
++        let test = setup_basic_test().await.unwrap();
++        test.system
++            .lock()
++            .await
++            .set_config(Config {
++                uinput: false,
++                osd_name: Some(String::from("Boiler")),
++                ..Config::default()
++            })
++            .await
++            .unwrap();
++        let up = Message::ReportPhysicalAddr {
++            physical_address: PhysicalAddress::from(0x0000),
++            device_type: PrimaryDeviceType::Tv,
++        };
++        while rx_message(&test.dev).await.is_some() {}
++
++        tx_message(&test.dev, up, LogicalAddress::Tv).await;
++        assert_eq!(
++            rx_message(&test.dev).await,
++            Some((
++                Message::SetOsdName {
++                    name: BufferOperand::from_str("Boiler").unwrap()
++                },
++                LogicalAddress::Tv
++            ))
++        );
++
++        // Not for another device.
++        tx_message(&test.dev, up, LogicalAddress::PlaybackDevice3).await;
++        assert!(!matches!(
++            rx_message(&test.dev).await,
++            Some((Message::SetOsdName { .. }, _))
++        ));
++    }
++
+     #[tokio::test]
+     async fn test_key_repeat_none() {
+         let mut test = setup_basic_test().await.unwrap();
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index b838d85..0f682bb 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -313,7 +313,7 @@ impl System {
+         self.channel.subscribe()
+     }
+ 
+-    fn trimmed_osd_name(&self) -> &str {
++    pub(crate) fn trimmed_osd_name(&self) -> &str {
+         if self.osd_name.len() <= 14 {
+             return self.osd_name.as_str();
+         }

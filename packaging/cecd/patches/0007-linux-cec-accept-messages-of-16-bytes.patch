@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:27:06 +1000
+Subject: [PATCH] linux-cec: accept messages of 16 bytes
+
+A CEC message is at most 16 bytes with its header, and the kernel reports
+that length. Receiving one failed with InvalidData ("Failed to handle
+status: The provided data was not valid" from cecd) and lost the event. The
+test for a too long message used 16 bytes; it now uses 17.
+---
+ linux-cec/src/device.rs | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/linux-cec/src/device.rs b/linux-cec/src/device.rs
+index 22d7645..a5f7c19 100644
+--- a/linux-cec/src/device.rs
++++ b/linux-cec/src/device.rs
+@@ -114,7 +114,7 @@ impl TryFrom<cec_msg> for Envelope {
+         if message.rx_status.contains(CEC_RX_STATUS::FEATURE_ABORT) {
+             return Err(RxError::FeatureAbort.into());
+         }
+-        if !(2..=15).contains(&message.len) {
++        if !(2..=16).contains(&message.len) {
+             return Err(Error::InvalidData);
+         }
+         let bytes = &message.msg[1..message.len as usize];
+@@ -230,7 +230,8 @@ mod test_envelope {
+     }
+ 
+     #[test]
+-    fn decode_too_long() {
++    fn decode_longest() {
++        // The header and 15 bytes: the longest CEC message.
+         let msg = cec_msg {
+             tx_ts: 0,
+             rx_ts: 0,
+@@ -238,6 +239,32 @@ mod test_envelope {
+             timeout: 0,
+             sequence: 1,
+             flags: CEC_MSG_FL::empty(),
++            msg: *b"\x04\x4712345678901234",
++            reply: 0,
++            rx_status: CEC_RX_STATUS::OK,
++            tx_status: CEC_TX_STATUS::empty(),
++            tx_arb_lost_cnt: 0,
++            tx_nack_cnt: 0,
++            tx_low_drive_cnt: 0,
++            tx_error_cnt: 0,
++        };
++
++        let envelope = Envelope::try_from(msg).unwrap();
++        assert!(matches!(
++            envelope.message,
++            MessageData::Valid(Message::SetOsdName { .. })
++        ));
++    }
++
++    #[test]
++    fn decode_too_long() {
++        let msg = cec_msg {
++            tx_ts: 0,
++            rx_ts: 0,
++            len: 17,
++            timeout: 0,
++            sequence: 1,
++            flags: CEC_MSG_FL::empty(),
+             msg: [
+                 0xF,
+                 Opcode::Standby as u8,

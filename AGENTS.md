@@ -81,7 +81,7 @@ invariants:
 |`daemon/`|The cargo crate `nvidia-dp-cecd`: holder, daemon, protocol, emulator, engine, RM display logic, AUX/tunneling/EDID/pump/scan, FFI|
 |`tests/host/`|The one host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`pixi run vmtest`)|
-|`packaging/`|The two units and the resume barrier drop-in, `install.sh` (the installer: SteamOS and every other system), `PKGBUILD` (Arch), `lib/` (install logic shared by the installer and the Arch package), `arch/`, `steamos/` (SteamOS's source build)|
+|`packaging/`|The two units and the resume barrier drop-in, `install.sh` (the installer: SteamOS and every other system), `PKGBUILD` (Arch), `lib/` (install logic shared by the installer and the Arch package), `arch/`, `steamos/` (SteamOS's source build), `cecd/` (the patched cecd for SteamOS: patches, build, launcher)|
 |`.github/workflows/`|`ci.yml` (`pixi run check`, `make static`) and `release.yml` (`make dist` on a `v*` tag)|
 |`tools/`|`nvaux-probe.py`|
 |`docs/`|Human documentation|
@@ -158,6 +158,10 @@ git history. File-level detail:
      checks. Binaries pixi builds carry an RPATH into `.pixi/` and are for
      development only; release builds (`make dist`, `makepkg`,
      `steamos/build.sh`) never use pixi.
+   - The patched cecd (`packaging/cecd/`) is Valve's program with its own
+     crates, built outside the workspace: nothing of it goes into `daemon/`,
+     and the daemon and the holder work the same without it. It is LGPL: a
+     release with its binary always has its complete source and `LICENSES`.
 8. **Keep responsibilities clean.**
    - The CEC protocol (logical-address claiming, core messages, retries,
      timing) belongs to `drivers/media/cec`, `pulse8-cec` and the adapter's
@@ -175,6 +179,9 @@ git history. File-level detail:
      not a CEC decision. Registration policy is the daemon's
      (`daemon/src/registry.rs`); the holder only keeps ports alive and
      re-creates them.
+   - cecd is a CEC client and does make CEC decisions; the patches in
+     `packaging/cecd/patches/` may change them. A fix goes there only when
+     the fault is cecd's, never to work around the holder or the daemon.
 9. **Testing on real hardware.**
    - Read-only probes are always fine.
    - Writing DPCD, loading kernel modules (`serport`, `pulse8-cec`),
@@ -232,9 +239,11 @@ git history. File-level detail:
     scripts and `python3 tools/nvaux-probe.py --help`.
   - `make static` builds the musl binary warning-free (outside pixi:
     conda-forge's Rust has no musl target).
-  - `make dist` for changes to it or to what a release holds: both files in
-    `dist/`, and the tarball unpacks to a prebuilt tree (`build/VERSION`,
-    `build/nvidia-dp-cecd`).
+  - `make dist` for changes to it or to what a release holds: the three
+    files in `dist/`, and the tarball unpacks to a prebuilt tree
+    (`build/VERSION`, `build/nvidia-dp-cecd`, `build/cecd/cecd`).
+  - `make cecd` for changes in `packaging/cecd/` (clones Valve's source,
+    runs cecd's tests, builds it).
   - `pixi run vmtest`: the holder against the kernel's `serport` and
     `pulse8-cec` in VMs, plus the systemd suite with the real units, no GPU
     needed ([`tests/vm/README.md`](tests/vm/README.md)). Run it for changes

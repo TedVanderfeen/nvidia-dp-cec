@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:26:51 +1000
+Subject: [PATCH] cecd: close /dev/uinput with its device
+
+UInputDevice gave the file descriptor away with into_raw_fd() and nothing
+closed it, so each CEC device that came and went, such as an adapter
+re-created at every resume, leaked one.
+---
+ cecd/src/uinput.rs | 14 ++++++--------
+ 1 file changed, 6 insertions(+), 8 deletions(-)
+
+diff --git a/cecd/src/uinput.rs b/cecd/src/uinput.rs
+index 4efd4b2..b4364ab 100644
+--- a/cecd/src/uinput.rs
++++ b/cecd/src/uinput.rs
+@@ -18,16 +18,14 @@ use std::collections::HashMap;
+ #[cfg(test)]
+ use std::collections::VecDeque;
+ #[cfg(not(test))]
+-use std::fs::OpenOptions;
+-#[cfg(not(test))]
+-use std::os::fd::{IntoRawFd, RawFd};
++use std::fs::{File, OpenOptions};
+ use std::time::SystemTime;
+ use tracing::{debug, warn};
+ 
+ pub(crate) struct UInputDevice {
+     mappings: HashMap<UiCommand, Key>,
+     #[cfg(not(test))]
+-    handle: UInputHandle<RawFd>,
++    handle: UInputHandle<File>,
+     #[cfg(test)]
+     queue: VecDeque<InputEvent>,
+     name: String,
+@@ -37,18 +35,18 @@ pub(crate) struct UInputDevice {
+ impl UInputDevice {
+     #[cfg(not(test))]
+     pub(crate) fn new() -> Result<UInputDevice> {
+-        let rawfd = OpenOptions::new()
++        let file = OpenOptions::new()
+             .write(true)
+             .create(false)
+             .open("/dev/uinput")?;
+ 
+-        let mut flags = OFlag::from_bits_retain(fcntl(&rawfd, FcntlArg::F_GETFL)?);
++        let mut flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
+         flags.set(OFlag::O_NONBLOCK, true);
+-        fcntl(&rawfd, FcntlArg::F_SETFL(flags))?;
++        fcntl(&file, FcntlArg::F_SETFL(flags))?;
+ 
+         Ok(UInputDevice {
+             mappings: HashMap::new(),
+-            handle: UInputHandle::new(rawfd.into_raw_fd()),
++            handle: UInputHandle::new(file),
+             name: String::new(),
+             open: false,
+         })

@@ -26,7 +26,8 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
   [commands](#commands), [the engine](#the-engine), [MST](#mst)
 - [Sharing the AUX channel with NVIDIA's DisplayPort
   library](#sharing-the-aux-channel-with-nvidias-displayport-library)
-- [Packaging](#packaging): [releases](#releases)
+- [Packaging](#packaging): [the patched cecd](#the-patched-cecd),
+  [releases](#releases)
 - [Contributing](#contributing)
 - [Further reading](#further-reading)
 
@@ -37,7 +38,7 @@ over the DP AUX channel through RM's `NV0073_CTRL_CMD_DP_AUXCH_CTRL` on
 |`daemon/`|The `nvidia-dp-cecd` crate, holder and daemon ([The daemon](#the-daemon))|
 |`tests/host/`|The host test crate, with every fake|
 |`tests/vm/`|The holder's VM test (`pixi run vmtest`)|
-|`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build) ([packaging](#packaging))|
+|`packaging/`|The units and the resume barrier, `install.sh` (the installer of every system but the Arch package), `PKGBUILD` (Arch), `lib/` (install logic shared by both), `arch/`, `steamos/` (SteamOS's source build), `cecd/` (SteamOS's patched cecd) ([packaging](#packaging))|
 |`.github/workflows/`|`ci.yml` (the checks on code pushes) and `release.yml` (releases) ([Releases](#releases))|
 |`tools/`|`nvaux-probe.py` (read-only RM/AUX check in Python, no build needed)|
 |`Cargo.toml`, `Cargo.lock`|Workspace of `daemon` and `tests/host`; `panic = "abort"`; lints `unreachable_pub`, `rust_2018_idioms`, `unsafe_op_in_unsafe_fn`|
@@ -850,12 +851,52 @@ tree as it is, a source tree built.
 The Arch package is not on the AUR, so there is no `.SRCINFO`; its version
 follows `HEAD`. It stays a source build.
 
+### The patched cecd
+
+`install.sh --patch-cecd` ([user side](install.md#patched-cecd)) installs a
+build of Valve's cecd with our fixes. It is a separate LGPL program that
+shares nothing with the daemon or the holder: neither needs it, and none of
+its code is in the workspace. We ship patches, not a fork's repository: they
+are reviewed here, and a release is reproducible from its tag plus Valve's.
+
+`packaging/cecd/`:
+
+|File|Contents|
+|---|---|
+|`upstream`|Valve's repository, the tag and the commit the patches are for|
+|`patches/`|`git format-patch` of our changes, LGPL-2.1-or-later as cecd is|
+|`build.sh`|`make cecd` and `make dist`: clones the tag, stops unless it is that commit, applies the patches, vendors the crates and packs that tree as the source release; then runs its tests and builds cecd from it offline. Writes `cecd`, `version` and `LICENSES` (every linked crate's license texts), and stops when the binary needs a glibc newer than 2.39|
+|`start`|What `cecd.service` runs: picks the patched cecd or SteamOS's|
+|`90-nvidia-dp-cec.conf`|The drop-in for `cecd.service`, a user unit|
+|`atomic-update.conf`|The entry for SteamOS's keep list|
+
+- **`start` decides at every start**, not the installer: a SteamOS update
+  can bring a newer cecd without any of our code running. SteamOS's cecd runs
+  when its version is higher than the patched one's, or when the patched one's
+  `--version` fails (a library it needs is gone). An equal version is the
+  patched one: Valve's of that number lacks the fixes. SteamOS's cecd gets the
+  arguments its own unit has, which the drop-in's `ExecStart=` hides.
+  `start --check` prints the decision, for `install.sh` and
+  `nvidia-dp-cecd status`. The binary is named `cecd`, because the resume
+  barrier looks for a process of that name.
+- **The keep list:** SteamOS updates keep `/etc/systemd/system/*.service.d/`
+  but not `/etc/systemd/user/`. `/etc/atomic-update.conf.d/*.conf` adds paths
+  and is itself kept (`holo-sync-var` turns both into an rsync filter).
+- **Restarts:** cecd is restarted only when `cecd`, `start` or the drop-in
+  changed.
+
+To change it: work in a clone of Valve's repository at the tag with the
+patches applied (`git am`), then replace `patches/` with
+`git format-patch --zero-commit --no-signature -N <tag>..`, and test with
+`make cecd`. For a new cecd release, rebase onto its tag, drop what Valve
+fixed, and update `upstream`.
+
 ### Releases
 
 A release is a tag `vX.Y.Z` pushed to GitHub: `.github/workflows/release.yml`
 runs `make test` and `make dist VERSION=<tag>` on `ubuntu-latest` (rustup's
 Rust 1.100.1, the version `pixi.lock` gives CI, and its musl target) and
-publishes the two files of `dist/` as the release of that tag with
+publishes the three files of `dist/` as the release of that tag with
 `gh release create --generate-notes`; a tag with a suffix (`v0.2.0-rc.1`)
 makes a prerelease, which `releases/latest` (the installer's default) skips.
 It also attests their build provenance (`actions/attest-build-provenance`,
@@ -863,18 +904,24 @@ a step that runs only while the repository is public; `gh attestation
 verify nvidia-dp-cec-x86_64.tar.gz --repo TedVanderfeen/nvidia-dp-cec`
 checks it).
 Run by hand (`workflow_dispatch`), the workflow builds and uploads `dist/` as
-a workflow artifact for a week, and publishes nothing. Every action is
+a workflow artifact for a week, and publishes nothing: do that before
+tagging, because only this workflow builds [the patched
+cecd](#the-patched-cecd), from Valve's GitLab. Every action is
 pinned to a commit, with its version in a comment.
 
-`make dist` (needs git and the musl target) writes:
+`make dist` (needs git, the musl target, the network and what
+`packaging/cecd/build.sh` lists) writes:
 
 - `dist/nvidia-dp-cec-x86_64.tar.gz`: one directory,
   `nvidia-dp-cec-<VERSION>/`, holding `git archive HEAD` plus
-  `build/nvidia-dp-cecd` (`make static` of that archived tree, stripped)
-  and `build/VERSION` (one line, the version). The asset name carries no
+  `build/nvidia-dp-cecd` (`make static` of that archived tree, stripped),
+  `build/cecd/` (the patched cecd) and `build/VERSION` (one line, the
+  version). The asset name carries no
   version, so `releases/latest/download/nvidia-dp-cec-x86_64.tar.gz` always
   names the latest release.
 - `dist/nvidia-dp-cec-x86_64.tar.gz.sha256`, in `sha256sum`'s format.
+- `dist/cecd-nvidia-dp-cec-source.tar.xz`: the patched cecd's complete
+  source with its crates, which the LGPL requires beside the binary.
 
 `VERSION` defaults to `git describe --tags --always --dirty`. The binary is
 built from the archived tree in `target/dist/`, not from the working tree,

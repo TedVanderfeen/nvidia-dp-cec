@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:25:28 +1000
+Subject: [PATCH] cecd: keep the device when the system message queue overflows
+
+System messages go through a broadcast channel; a receiver that falls behind
+gets RecvError::Lagged once and can go on. The device task took any receive
+error as the end and deregistered the device, which then stayed gone until
+cecd restarted or the node was re-created (holo/linux-cec#8). Only a closed
+channel ends it now.
+---
+ cecd/src/device.rs | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 65e9705..2c67d1e 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -17,6 +17,7 @@ use std::time::Duration;
+ use tokio::fs::{read, read_dir, read_to_string};
+ use tokio::select;
+ use tokio::sync::broadcast::Receiver;
++use tokio::sync::broadcast::error::RecvError;
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ use tokio::task::spawn;
+ use tokio::time::{Instant, sleep, sleep_until};
+@@ -212,8 +213,13 @@ impl DeviceTask {
+                     }
+                 }
+                 message = self.broadcast_channel.recv() => {
+-                    let Ok(message) = message else {
+-                        break;
++                    let message = match message {
++                        Ok(message) => message,
++                        Err(RecvError::Lagged(n)) => {
++                            warn!("Too busy for {n} system messages; skipping them");
++                            continue;
++                        }
++                        Err(RecvError::Closed) => break,
+                     };
+                     if let Err(err) = self.handle_system_message(message).await {
+                         error!("Message handling failed: {err}");
+@@ -2517,6 +2523,25 @@ mod test {
+         assert_eq!(test.dev.lock().await.wake_count().await, 2);
+     }
+ 
++    #[tokio::test]
++    async fn test_a_flood_of_system_messages_keeps_the_device() {
++        let test = setup_basic_test().await.unwrap();
++        // More than the channel holds, before the device task runs again.
++        for _ in 0..40 {
++            test.system.wake_all().await;
++        }
++        sent_within(&test, Duration::from_millis(300)).await;
++        assert_eq!(test.proxy.physical_address().await.unwrap(), 0x1000);
++        tx_message(
++            &test.dev,
++            Message::GiveDevicePowerStatus {},
++            LogicalAddress::Tv,
++        )
++        .await;
++        let (reply, _) = rx_message(&test.dev).await.unwrap();
++        assert_eq!(reply.opcode(), Opcode::ReportPowerStatus);
++    }
++
+     #[tokio::test]
+     async fn test_standby_ends_a_wake() {
+         let test = setup_basic_test().await.unwrap();

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:25:53 +1000
+Subject: [PATCH] cecd: release a key whose release never comes
+
+Only <User Control Released>, another key or the device going away released a
+key. A release that was lost on the bus, or late, left it pressed, and the
+desktop repeated it for as long. A key is now released 550 ms after its last
+<User Control Pressed>, as the kernel's CEC remote input does; a TV repeats
+the press while the key is held.
+---
+ cecd/src/device.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 2c67d1e..c79ad91 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -36,6 +36,9 @@ const LOG_ADDR_RETRIES: i32 = 20;
+ const WAKE_TRIES: i32 = 2;
+ const WAKE_DELAY: Duration = Duration::from_millis(1000);
+ const REPLY_RETRIES: i32 = 4;
++/// A key is released this long after its last `<User Control Pressed>` if no
++/// `<User Control Released>` came: the kernel's CEC remote input uses the same.
++const KEY_TIMEOUT: Duration = Duration::from_millis(550);
+ 
+ type CallbackFut<'a> = Box<dyn Future<Output = Result<()>> + Send + 'a>;
+ type Callback = dyn for<'a> FnOnce(&'a mut DeviceTask) -> CallbackFut<'a> + Send;
+@@ -94,6 +97,8 @@ struct UInputKeyTask {
+     active_key: Option<UiCommand>,
+     up_debounce: Option<Instant>,
+     down_debounce: Option<Instant>,
++    /// The held key is released then ([`KEY_TIMEOUT`]).
++    timeout: Option<Instant>,
+     interface: InterfaceRef<CecDevice>,
+     channel: UnboundedReceiver<UInputKeyCommand>,
+     system: SystemHandle,
+@@ -978,6 +983,7 @@ impl UInputKeyTask {
+             active_key: None,
+             up_debounce: None,
+             down_debounce: None,
++            timeout: None,
+             interface,
+             channel,
+             token,
+@@ -1003,6 +1009,7 @@ impl UInputKeyTask {
+     }
+ 
+     async fn down(&mut self, ui_command: UiCommand) -> Result<()> {
++        self.timeout = Some(Instant::now() + KEY_TIMEOUT);
+         let up_debounce = self.up_debounce.take();
+         let debounce = self.system.lock().await.config.uinput_debounce;
+         let now = Instant::now();
+@@ -1032,6 +1039,7 @@ impl UInputKeyTask {
+     }
+ 
+     async fn up(&mut self) -> Result<()> {
++        self.timeout = None;
+         self.down_debounce = None;
+         if let Some(old_key) = self.active_key {
+             let debounce = self.system.lock().await.config.uinput_debounce;
+@@ -1061,7 +1069,8 @@ impl UInputKeyTask {
+ 
+     async fn run(&mut self) -> Result<()> {
+         loop {
+-            if let Some(up) = self.up_debounce.as_ref() {
++            // At most one of them is set.
++            if let Some(up) = self.up_debounce.or(self.timeout) {
+                 select! {
+                     _ = self.token.cancelled() => break,
+                     command = self.channel.recv() => {
+@@ -1071,7 +1080,8 @@ impl UInputKeyTask {
+                             break;
+                         }
+                     }
+-                    _ = sleep_until(*up) => {
++                    _ = sleep_until(up) => {
++                        self.timeout = None;
+                         let Some(old_key) = self.active_key.take() else  {
+                             continue;
+                         };
+@@ -1673,6 +1683,52 @@ mod test {
+         is_key_event(uinput, Key::Enter, KeyState::RELEASED).unwrap();
+     }
+ 
++    #[tokio::test]
++    async fn test_key_without_release_times_out() {
++        async fn cb(dev: ArcDevice) -> anyhow::Result<()> {
++            let mut dev = dev.lock().await;
++            dev.set_caps(Capabilities::LOG_ADDRS | Capabilities::TRANSMIT);
++            dev.set_phys_addr(PhysicalAddress::from(0x1000)).await;
++            Ok(())
++        }
++        let config = Config {
++            uinput: true,
++            mappings: [(UiCommand::Enter, Key::Enter)].into(),
++            logical_address: LogicalAddressType::Playback,
++            ..Config::default()
++        };
++        let test = setup_dbus_test(cb, Some(config)).await.unwrap();
++        let interface: InterfaceRef<CecDevice> = test
++            .connection
++            .object_server()
++            .interface("/com/steampowered/CecDaemon1/Devices/Null")
++            .await
++            .unwrap();
++
++        // Held: the TV repeats the press, which keeps the key down.
++        for _ in 0..3 {
++            queue_rx_key_down(&test, UiCommand::Enter).await;
++            sleep(Duration::from_millis(400)).await;
++        }
++        {
++            let mut dbus_obj = interface.get_mut().await;
++            let uinput = dbus_obj.uinput.as_mut().unwrap();
++            is_key_event(uinput, Key::Enter, KeyState::PRESSED).unwrap();
++            is_key_event(uinput, Key::Enter, KeyState::AUTOREPEAT).unwrap();
++            is_key_event(uinput, Key::Enter, KeyState::AUTOREPEAT).unwrap();
++            assert!(uinput.get_next_event().is_none());
++        }
++
++        // No repeat and no release: released once.
++        sleep(Duration::from_millis(300)).await;
++        queue_rx_key_up(&test).await;
++        sleep(Duration::from_millis(50)).await;
++        let mut dbus_obj = interface.get_mut().await;
++        let uinput = dbus_obj.uinput.as_mut().unwrap();
++        is_key_event(uinput, Key::Enter, KeyState::RELEASED).unwrap();
++        assert!(uinput.get_next_event().is_none());
++    }
++
+     #[tokio::test]
+     async fn test_unmapped_keys() {
+         async fn cb(dev: ArcDevice) -> anyhow::Result<()> {

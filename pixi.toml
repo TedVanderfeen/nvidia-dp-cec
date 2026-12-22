@@ -18,7 +18,7 @@ shellcheck = ">=0.10"
 [tasks]
 build = "make"
 test = "make test"
-lint-shell = "shellcheck -x packaging/install.sh packaging/lib/*.sh packaging/steamos/*.sh packaging/PKGBUILD && shellcheck -s bash packaging/arch/*.install"
+lint-shell = "shellcheck -x packaging/install.sh packaging/lib/*.sh packaging/steamos/*.sh packaging/cecd/build.sh packaging/cecd/start packaging/PKGBUILD && shellcheck -s bash packaging/arch/*.install"
 probe-help = "python3 tools/nvaux-probe.py --help > /dev/null"
 lint-rust = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
 check = { depends-on = ["build", "test", "lint-rust", "lint-shell", "probe-help"] }

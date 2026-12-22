@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:25:19 +1000
+Subject: [PATCH] cecd: don't block the device task while waking the TV
+
+wake() slept a second after each of its two <Active Source> messages inside
+the device task, so for about 2.3 s nothing else was handled: remote keys
+arrived late and together, their releases later still, and wakes queued up
+behind each other (holo/linux-cec#6). Steam asks for a wake each time its
+main menu opens.
+
+The wait is now a deadline in the main loop, which handles messages
+meanwhile. A wake requested while one is running is covered by it. A standby
+ends a wake: with the wait outside wake(), another <Active Source> could
+otherwise follow the <Standby> and turn the TV back on. <Set Stream Path> to
+us ends it too, as <Routing Change> does: some TVs (TCL) send only that.
+---
+ cecd/src/device.rs      | 221 ++++++++++++++++++++++++++++++++++------
+ cecd/src/testing/mod.rs |  17 +++-
+ 2 files changed, 203 insertions(+), 35 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 0eb0845..65e9705 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -51,6 +51,7 @@ pub struct DeviceTask {
+     path: OwnedObjectPath,
+     log_addr_try: i32,
+     awaiting_wake: bool,
++    wake: Option<PendingWake>,
+     pending_resume_wake: bool,
+     poller: AsyncDevicePoller,
+     active: bool,
+@@ -59,6 +60,14 @@ pub struct DeviceTask {
+     with_logical_address_queue: Vec<Box<Callback>>,
+ }
+ 
++/// A wake whose `<Active Source>` is sent again at `next`, until the TV has
++/// switched to us or no tries are left.
++#[derive(Debug, Copy, Clone)]
++struct PendingWake {
++    next: Instant,
++    tries: i32,
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct DrmConnector {
+     pub card: u32,
+@@ -145,6 +154,7 @@ impl DeviceTask {
+             path,
+             log_addr_try: LOG_ADDR_RETRIES,
+             awaiting_wake: false,
++            wake: None,
+             pending_resume_wake,
+             poller,
+             active: false,
+@@ -166,7 +176,15 @@ impl DeviceTask {
+                 .await;
+         }
+         loop {
++            let next_wake_step = self.wake.map(|wake| wake.next);
+             select! {
++                () = sleep_until(next_wake_step.unwrap_or_else(Instant::now)),
++                    if next_wake_step.is_some() =>
++                {
++                    if let Err(err) = self.wake_step().await {
++                        error!("Wake failed: {err}");
++                    }
++                }
+                 status = self.poller.poll(Duration::from_secs(2).try_into().unwrap()) => {
+                     let Ok(status) = status else {
+                         continue
+@@ -385,6 +403,7 @@ impl DeviceTask {
+             MessageData::Valid(Message::SetStreamPath { address }) => {
+                 let this_address = self.device.lock().await.get_physical_address().await?;
+                 if address == this_address {
++                    self.awaiting_wake = false;
+                     self.set_active(true).await?;
+                     Some((
+                         Message::ActiveSource {
+@@ -489,46 +508,69 @@ impl DeviceTask {
+         Ok(())
+     }
+ 
++    /// Wakes the TV: `<Image View On>` and the first `<Active Source>` now, the
++    /// rest from the main loop ([`DeviceTask::wake_step`]), which handles
++    /// messages meanwhile. A wake that is still running covers a new one.
+     async fn wake(&mut self) -> Result<()> {
++        if self.wake.is_some() {
++            debug!("Already waking the TV");
++            return Ok(());
++        }
+         self.device.lock().await.wake(false, false).await?;
+         self.awaiting_wake = true;
+-        for _ in 0..WAKE_TRIES {
+-            let result = self.device.lock().await.set_active_source(None).await;
+-            match result {
+-                Ok(()) => {
+-                    if !self.awaiting_wake {
+-                        return Ok(());
+-                    }
+-                }
+-                Err(Error::NoLogicalAddress) => {
+-                    debug!("Lost logical address. Retrying configuring.");
+-                    match self
+-                        .system
+-                        .lock()
+-                        .await
+-                        .configure_dev(self.device.clone(), self.connector.as_ref())
+-                        .await
+-                    {
+-                        Ok(connector) => self.connector = connector,
+-                        Err(err) => {
+-                            if matches!(err.downcast::<Error>(), Ok(Error::Disconnected)) {
+-                                self.awaiting_wake = false;
+-                                debug!("Device was disconnected.");
+-                                return Err(Error::Disconnected.into());
+-                            }
++        self.wake = Some(PendingWake {
++            next: Instant::now(),
++            tries: WAKE_TRIES,
++        });
++        self.wake_step().await
++    }
++
++    /// The next step of a wake: `<Active Source>` once more, or its end.
++    async fn wake_step(&mut self) -> Result<()> {
++        let Some(wake) = self.wake.take() else {
++            return Ok(());
++        };
++        if !self.awaiting_wake {
++            return Ok(());
++        }
++        if wake.tries == 0 {
++            info!("TV did not respond to wake immediately");
++            return Ok(());
++        }
++        let mut delay = WAKE_DELAY;
++        let result = self.device.lock().await.set_active_source(None).await;
++        match result {
++            Ok(()) => (),
++            Err(Error::NoLogicalAddress) => {
++                debug!("Lost logical address. Retrying configuring.");
++                match self
++                    .system
++                    .lock()
++                    .await
++                    .configure_dev(self.device.clone(), self.connector.as_ref())
++                    .await
++                {
++                    Ok(connector) => self.connector = connector,
++                    Err(err) => {
++                        if matches!(err.downcast::<Error>(), Ok(Error::Disconnected)) {
++                            self.awaiting_wake = false;
++                            debug!("Device was disconnected.");
++                            return Err(Error::Disconnected.into());
+                         }
+                     }
+-                    continue;
+                 }
+-                Err(Error::Disconnected) => {
+-                    self.awaiting_wake = false;
+-                    result?;
+-                }
+-                Err(e) => warn!("Failed to activate source: {e}"),
++                delay = Duration::ZERO;
++            }
++            Err(Error::Disconnected) => {
++                self.awaiting_wake = false;
++                result?;
+             }
+-            sleep(WAKE_DELAY).await;
++            Err(e) => warn!("Failed to activate source: {e}"),
+         }
+-        info!("TV did not respond to wake immediately");
++        self.wake = Some(PendingWake {
++            next: Instant::now() + delay,
++            tries: wake.tries - 1,
++        });
+         Ok(())
+     }
+ 
+@@ -576,6 +618,9 @@ impl DeviceTask {
+                 Ok(())
+             }
+             SystemMessage::Standby { standby_tv, force } => {
++                // Another <Active Source> would turn the TV back on.
++                self.wake = None;
++                self.awaiting_wake = false;
+                 let device = self.device.lock().await;
+                 let address = device.get_physical_address().await?;
+                 if force || (self.active && standby_tv) {
+@@ -2398,6 +2443,118 @@ mod test {
+         }
+     }
+ 
++    async fn send_system_message(test: &DBusTest<'_>, message: SystemMessage) {
++        let interface: InterfaceRef<CecDevice> = test
++            .connection
++            .object_server()
++            .interface("/com/steampowered/CecDaemon1/Devices/Null")
++            .await
++            .unwrap();
++        let dev = interface.get().await;
++        dev.send_system_message(message).await.unwrap();
++    }
++
++    const WAKE: SystemMessage = SystemMessage::Wake {
++        wake_tv: true,
++        from_standby: false,
++    };
++
++    /// Everything sent within `time`.
++    async fn sent_within(test: &DBusTest<'_>, time: Duration) -> Vec<Message> {
++        let end = Instant::now() + time;
++        let mut sent = Vec::new();
++        while Instant::now() < end {
++            if let Some((message, _)) = rx_message(&test.dev).await {
++                sent.push(message);
++            }
++        }
++        sent
++    }
++
++    fn count(sent: &[Message], opcode: Opcode) -> usize {
++        sent.iter().filter(|m| m.opcode() == opcode).count()
++    }
++
++    #[tokio::test]
++    async fn test_wake_does_not_block_messages() {
++        let test = setup_basic_test().await.unwrap();
++        send_system_message(&test, WAKE).await;
++        let sent = sent_within(&test, Duration::from_millis(300)).await;
++        assert_eq!(count(&sent, Opcode::ImageViewOn), 1);
++        assert_eq!(count(&sent, Opcode::ActiveSource), 1);
++
++        // Answered while the wake waits for the TV.
++        let asked = Instant::now();
++        tx_message(
++            &test.dev,
++            Message::GiveDevicePowerStatus {},
++            LogicalAddress::Tv,
++        )
++        .await;
++        let (reply, _) = rx_message(&test.dev).await.unwrap();
++        assert_eq!(reply.opcode(), Opcode::ReportPowerStatus);
++        assert!(asked.elapsed() < Duration::from_millis(500));
++
++        // The second <Active Source> still goes out, and no third.
++        let sent = sent_within(&test, Duration::from_millis(2500)).await;
++        assert_eq!(count(&sent, Opcode::ActiveSource), 1);
++        assert_eq!(count(&sent, Opcode::ImageViewOn), 0);
++    }
++
++    #[tokio::test]
++    async fn test_wakes_are_merged() {
++        let test = setup_basic_test().await.unwrap();
++        for _ in 0..5 {
++            send_system_message(&test, WAKE).await;
++        }
++        let sent = sent_within(&test, Duration::from_millis(2500)).await;
++        assert_eq!(test.dev.lock().await.wake_count().await, 1);
++        assert_eq!(count(&sent, Opcode::ActiveSource), 2);
++
++        // A wake after the end of the last one is a new one.
++        send_system_message(&test, WAKE).await;
++        sent_within(&test, Duration::from_millis(100)).await;
++        assert_eq!(test.dev.lock().await.wake_count().await, 2);
++    }
++
++    #[tokio::test]
++    async fn test_standby_ends_a_wake() {
++        let test = setup_basic_test().await.unwrap();
++        send_system_message(&test, WAKE).await;
++        sent_within(&test, Duration::from_millis(200)).await;
++        send_system_message(
++            &test,
++            SystemMessage::Standby {
++                standby_tv: true,
++                force: true,
++            },
++        )
++        .await;
++        let sent = sent_within(&test, Duration::from_millis(2000)).await;
++        assert_eq!(count(&sent, Opcode::Standby), 1);
++        assert_eq!(count(&sent, Opcode::ActiveSource), 0);
++    }
++
++    #[tokio::test]
++    async fn test_stream_path_to_us_ends_a_wake() {
++        let test = setup_basic_test().await.unwrap();
++        send_system_message(&test, WAKE).await;
++        sent_within(&test, Duration::from_millis(200)).await;
++        test.dev
++            .lock()
++            .await
++            .queue_rx_message(
++                Message::SetStreamPath {
++                    address: PhysicalAddress::from(0x1000),
++                },
++                LogicalAddress::Broadcast,
++            )
++            .await;
++        // The answer to the TV, and nothing from the wake after it.
++        let sent = sent_within(&test, Duration::from_millis(2000)).await;
++        assert_eq!(count(&sent, Opcode::ActiveSource), 1);
++    }
++
+     #[tokio::test]
+     async fn test_wake_from_standby_deferred() {
+         let test = setup_basic_test().await.unwrap();
+diff --git a/cecd/src/testing/mod.rs b/cecd/src/testing/mod.rs
+index a94a532..213fd7d 100644
+--- a/cecd/src/testing/mod.rs
++++ b/cecd/src/testing/mod.rs
+@@ -373,13 +373,24 @@ impl AsyncDevice {
+         Ok(ConnectorInfo::None)
+     }
+ 
+-    pub async fn set_active_source(&self, _address: Option<PhysicalAddress>) -> Result<()> {
+-        todo!();
++    pub async fn set_active_source(&self, address: Option<PhysicalAddress>) -> Result<()> {
++        let address = match address {
++            Some(address) => address,
++            None => self.get_physical_address().await?,
++        };
++        self.tx_message(
++            &Message::ActiveSource { address },
++            LogicalAddress::Broadcast,
++        )
++        .await?;
++        Ok(())
+     }
+ 
+     pub async fn wake(&self, _set_active: bool, _text_view: bool) -> Result<()> {
+         self.state.write().await.wake_count += 1;
+-        Err(Error::Unsupported)
++        self.tx_message(&Message::ImageViewOn {}, LogicalAddress::Tv)
++            .await?;
++        Ok(())
+     }
+ 
+     pub(crate) async fn wake_count(&self) -> usize {

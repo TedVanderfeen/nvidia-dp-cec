@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:04:31 +1000
+Subject: [PATCH] cecd: wake the TV before anything else after a resume
+
+A CEC device that is re-created during a resume, such as a USB adapter, first
+asked for an audio system, with retries when there is none, then for the
+active source; the wake, which comes a few ms later, waited behind them, and
+sent <Report Power Status> and <Request Active Source> before <Image View
+On>. On a Pulse-Eight type adapter that is 0.4 s.
+
+A device that appears while the system resumes now sends nothing until the
+wake arrives, and a wake starts with the TV; the questions follow it. A
+suspend that logind refuses no longer leaves cecd thinking the system sleeps.
+---
+ cecd/src/device.rs | 99 +++++++++++++++++++++++++++++++++++-----------
+ cecd/src/system.rs | 17 +++++++-
+ 2 files changed, 91 insertions(+), 25 deletions(-)
+
+diff --git a/cecd/src/device.rs b/cecd/src/device.rs
+index 0731261..da9b8a4 100644
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -67,6 +67,9 @@ pub struct DeviceTask {
+     /// last wake started: the TV isn't in standby.
+     tv_awake: bool,
+     pending_resume_wake: bool,
++    /// The system resumes and its wake is still to come. The TV comes first:
++    /// nothing else is sent until then.
++    resuming: bool,
+     poller: AsyncDevicePoller,
+     active: bool,
+     connector: Option<DrmConnector>,
+@@ -152,10 +155,12 @@ impl DeviceTask {
+         let poller = device.lock().await.get_poller().await?;
+         let connector;
+         let pending_resume_wake;
++        let resuming;
+         {
+             let mut system = system.lock().await;
+             connector = system.configure_dev(device.clone(), None).await?;
+             pending_resume_wake = system.take_resume_wake();
++            resuming = system.standby();
+         }
+         let (tx, rx) = unbounded_channel();
+         let mut ui_key_task =
+@@ -177,6 +182,7 @@ impl DeviceTask {
+             wake: None,
+             tv_awake: false,
+             pending_resume_wake,
++            resuming,
+             poller,
+             active: false,
+             connector,
+@@ -188,13 +194,15 @@ impl DeviceTask {
+     }
+ 
+     pub async fn run(mut self) -> Result<()> {
+-        // On startup, we should try to figure out if there's an audio system attached
+-        self.query_audio_system();
+         if self.pending_resume_wake {
+             self.replay_resume_wake().await;
+-        } else if self.system.lock().await.config.request_active_source {
+-            self.with_logical_address(Box::new(|this| Box::new(this.pending_activate())))
+-                .await;
++        } else if !self.resuming {
++            // On startup, we should try to figure out if there's an audio system attached
++            self.query_audio_system();
++            if self.system.lock().await.config.request_active_source {
++                self.with_logical_address(Box::new(|this| Box::new(this.pending_activate())))
++                    .await;
++            }
+         }
+         loop {
+             let next_wake_step = self.wake.map(|wake| wake.next);
+@@ -340,6 +348,9 @@ impl DeviceTask {
+                                 warn!("{e}");
+                             }
+                         }
++                        if self.resuming {
++                            return Ok(());
++                        }
+                         // The TV may have announced itself before we could hear it.
+                         if let Err(e) = self.send_osd_name().await {
+                             debug!("Couldn't send the OSD name: {e}");
+@@ -676,6 +687,17 @@ impl DeviceTask {
+                 wake_tv,
+                 from_standby,
+             } => {
++                self.resuming = false;
++                if wake_tv {
++                    let rounds = if from_standby { WAKE_ROUNDS } else { 0 };
++                    self.with_logical_address(Box::new(move |task| {
++                        Box::new(async move {
++                            task.wake(rounds).await?;
++                            Ok(())
++                        })
++                    }))
++                    .await;
++                }
+                 if from_standby {
+                     let device = self.device.clone();
+                     self.with_logical_address(Box::new(|_| {
+@@ -701,16 +723,7 @@ impl DeviceTask {
+                         }))
+                         .await;
+                     }
+-                }
+-                if wake_tv {
+-                    let rounds = if from_standby { WAKE_ROUNDS } else { 0 };
+-                    self.with_logical_address(Box::new(move |task| {
+-                        Box::new(async move {
+-                            task.wake(rounds).await?;
+-                            Ok(())
+-                        })
+-                    }))
+-                    .await;
++                    self.query_audio_system();
+                 }
+                 Ok(())
+             }
+@@ -2626,15 +2639,15 @@ mod test {
+                 test.dev.lock().await.wake_count().await,
+                 if wake_tv { 1 } else { 0 }
+             );
+-            assert_eq!(
+-                rx_message(&test.dev).await,
+-                Some((
+-                    Message::ReportPowerStatus {
+-                        status: PowerStatus::On,
+-                    },
+-                    LogicalAddress::Broadcast,
+-                ))
+-            );
++            let mut expected = vec![Opcode::ReportPowerStatus];
++            if wake_tv {
++                // The TV first.
++                expected.splice(..0, [Opcode::ImageViewOn, Opcode::ActiveSource]);
++            }
++            for opcode in expected {
++                let (message, _) = rx_message(&test.dev).await.unwrap();
++                assert_eq!(message.opcode(), opcode);
++            }
+             assert!(!task.pending_resume_wake);
+         }
+     }
+@@ -2850,6 +2863,44 @@ mod test {
+         assert_eq!(count(&sent, Opcode::ActiveSource), 1);
+     }
+ 
++    #[tokio::test]
++    async fn test_a_device_that_appears_during_a_resume_waits_for_the_wake() {
++        let test = setup_basic_test().await.unwrap();
++        let dev = {
++            let mut system = test.system.lock().await;
++            system.set_standby_for_test(true);
++            // Off in Config::default(), on for a configuration that is read.
++            system.config.request_active_source = true;
++            system.find_dev("/dev/zero").await.unwrap()
++        };
++        let arc_dev = dev.device.clone();
++        {
++            let mut dev = arc_dev.lock().await;
++            dev.set_caps(Capabilities::LOG_ADDRS | Capabilities::TRANSMIT);
++            dev.set_phys_addr(PhysicalAddress::from(0x1000)).await;
++        }
++        dev.register(test.connection.clone(), test.system.clone())
++            .await
++            .unwrap();
++        assert_eq!(rx_message(&arc_dev).await, None);
++
++        test.system.lock().await.channel.send(RESUME_WAKE).unwrap();
++        for opcode in [
++            Opcode::ImageViewOn,
++            Opcode::ActiveSource,
++            Opcode::ReportPowerStatus,
++        ] {
++            let (message, _) = rx_message(&arc_dev).await.unwrap();
++            assert_eq!(message.opcode(), opcode);
++        }
++        let mut rest = Vec::new();
++        while let Some((message, _)) = rx_message(&arc_dev).await {
++            rest.push(message);
++        }
++        assert_eq!(count(&rest, Opcode::RequestActiveSource), 1);
++        assert_eq!(count(&rest, Opcode::GiveSystemAudioModeStatus), 1);
++    }
++
+     #[tokio::test]
+     async fn test_wake_from_standby_deferred() {
+         let test = setup_basic_test().await.unwrap();
+diff --git a/cecd/src/system.rs b/cecd/src/system.rs
+index 8bf31ff..fd76059 100644
+--- a/cecd/src/system.rs
++++ b/cecd/src/system.rs
+@@ -453,6 +453,17 @@ impl System {
+         Instant::now() < deadline
+     }
+ 
++    /// The system is going to sleep, sleeps, or resumes: until its
++    /// `PrepareForSleep(false)`.
++    pub(crate) fn standby(&self) -> bool {
++        self.standby
++    }
++
++    #[cfg(test)]
++    pub(crate) fn set_standby_for_test(&mut self, standby: bool) {
++        self.standby = standby;
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_resume_wake_deadline_for_test(&mut self, deadline: Option<Instant>) {
+         self.resume_wake_deadline = deadline;
+@@ -616,7 +627,11 @@ impl SystemHandle {
+         }
+ 
+         let login_manager = LoginManagerProxy::new(&self.lock().await.system_bus).await?;
+-        login_manager.suspend(false).await
++        let result = login_manager.suspend(false).await;
++        if result.is_err() {
++            self.lock().await.standby = false;
++        }
++        result
+     }
+ 
+     pub(crate) async fn setup_dbus(&self) -> Result<()> {
