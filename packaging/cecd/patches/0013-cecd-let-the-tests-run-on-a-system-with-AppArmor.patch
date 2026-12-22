@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ted Vanderfeen <32367500+TedVanderfeen@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:44:13 +1000
+Subject: [PATCH] cecd: let the tests run on a system with AppArmor
+
+The test bus listens on TCP. With AppArmor enabled, as on Ubuntu, dbus-daemon
+asks for the label of each peer, which a TCP connection doesn't have, and
+drops the connection ("Failed to get AppArmor confinement information of
+socket peer"): every test that uses the bus failed. The bus of the tests
+doesn't use AppArmor now. A dbus-daemon without AppArmor ignores the setting.
+---
+ cecd/data/test/dbus.conf | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/cecd/data/test/dbus.conf b/cecd/data/test/dbus.conf
+index aeb6ef3..f3e91a0 100644
+--- a/cecd/data/test/dbus.conf
++++ b/cecd/data/test/dbus.conf
+@@ -2,6 +2,8 @@
+  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+ <busconfig>
+   <type>session</type>
++  <!-- TCP connections carry no AppArmor label, and dbus-daemon drops those without one -->
++  <apparmor mode="disabled"/>
+   <keep_umask/>
+   <listen>tcp:host=localhost,port=0</listen>
+   <auth>EXTERNAL</auth>
